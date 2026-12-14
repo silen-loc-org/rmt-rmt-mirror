@@ -419,6 +419,7 @@ pub(crate) fn lower_reference_invoke<'a>(
     facades: &Module<'a>,
     lambda: &Lambda<'a>,
     checked: bool,
+    void_return: bool,
 ) -> Result<String, String> {
     let (params, ret) = function_types(&lambda.ty)?;
     // A reference's body has no lines of its own, and no `nop` after the expansion of its call.
@@ -461,7 +462,13 @@ pub(crate) fn lower_reference_invoke<'a>(
     let lambda_result = lambda_return(&ret)?;
     code.line(lambda.line);
     let pushed = expression(code, facades, &lambda.body)?;
-    let return_descriptor = if lambda_result.starts_with('L') || lambda_result == UNIT {
+    // A `void` invoke (a library function with a primitive parameter) returns the call's `void` itself.
+    let return_descriptor = if void_return {
+        if pushed != "V" {
+            return Err(format!("a void reference body pushes {pushed}"));
+        }
+        "V".to_owned()
+    } else if lambda_result.starts_with('L') || lambda_result == UNIT {
         lambda_result
     } else {
         crate::lambda::box_value(code, &pushed);

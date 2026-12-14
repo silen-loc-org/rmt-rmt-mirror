@@ -289,7 +289,7 @@ pub fn is_library_reference(function: &FunctionSymbol<'_>) -> bool {
             !parameter.has_default
                 && parameter.vararg_element.is_none()
                 && code::parameter_descriptor(parameter)
-                    .is_ok_and(|d| java_static || is_reference(&d))
+                    .is_ok_and(|d| java_static || library_top_level || is_reference(&d))
         })
 }
 
@@ -2003,7 +2003,11 @@ fn reference_class<'a>(
         member_return.clone()
     } else if let Some(specialized) = &specialized_return {
         specialized.clone()
-    } else if member_return == "V" && class.body.is_none() {
+    // A library function with a primitive parameter (`println(Int)`) is a class whose `invoke` returns `void`, as its
+    // bridge returns `Unit.INSTANCE` (derived from kotlinc output, probe `p2`: `invoke(I)V`).
+    } else if member_return == "V"
+        && (class.body.is_none() || parameters.iter().any(|(d, _)| !is_reference(d)))
+    {
         "V".to_owned()
     } else {
         invoked_result(&member_return)
@@ -2190,7 +2194,13 @@ fn reference_class<'a>(
     if let Some(lambda) = class.body {
         // A Java method's platform parameters are not checked for null.
         let checked = !matches!(class.function.origin, kt_front::symbols::Origin::Java);
-        crate::lambda::lower_reference_invoke(&mut invoke, facades, lambda, checked)?;
+        crate::lambda::lower_reference_invoke(
+            &mut invoke,
+            facades,
+            lambda,
+            checked,
+            invoked_return == "V",
+        )?;
     }
     if body_slots {
         let mut slots = Vec::new();

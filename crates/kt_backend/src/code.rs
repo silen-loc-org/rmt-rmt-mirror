@@ -705,6 +705,10 @@ pub struct Code<'a> {
     pub(crate) as_statement: bool,
     /// Whether the safe access lowered next is the left side of an elvis statement.
     pub(crate) safe_discard: bool,
+    /// Whether the call lowered next is a safe inline call (`x?.let { }`) that is a statement.
+    pub(crate) safe_statement: bool,
+    /// Whether the safe access lowered next is a safe inline call that is a statement, with no elvis.
+    pub(crate) safe_drop: bool,
     /// Whether the call being lowered is the value of a statement, whose value is discarded.
     pub(crate) call_discarded: bool,
     /// The key of the receiver in `receiver` (a receiver lambda's own key, or `None` for a method's).
@@ -2396,6 +2400,34 @@ impl<'a> Code<'a> {
         false
     }
 
+    /// Removes a trailing boxing (`invokestatic Integer.valueOf(I)`, labels and optional `nop`s after it
+    /// aside), leaving the primitive; the primitive's descriptor, if there was one.
+    pub fn drop_box(&mut self) -> Option<String> {
+        let at = self
+            .insns
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_) | Insn::Op(OPTIONAL_NOP)))?;
+        let Insn::Method(op::INVOKESTATIC, owner, name, desc, _) = &self.insns[at] else {
+            return None;
+        };
+        let primitive = match owner.as_str() {
+            "java/lang/Integer" => "I",
+            "java/lang/Long" => "J",
+            "java/lang/Double" => "D",
+            "java/lang/Float" => "F",
+            "java/lang/Short" => "S",
+            "java/lang/Byte" => "B",
+            "java/lang/Character" => "C",
+            "java/lang/Boolean" => "Z",
+            _ => return None,
+        };
+        if name != "valueOf" || *desc != format!("({primitive})L{owner};") {
+            return None;
+        }
+        self.insns.remove(at);
+        Some(primitive.to_owned())
+    }
+
     pub fn drop_checkcast(&mut self) -> bool {
         // The cast is the last instruction, with only labels after it.
         let Some(at) = self
@@ -3082,6 +3114,19 @@ impl<'a> Code<'a> {
     /// the lambda's parameter in slot 19 is free; `ServerFilters$Cors`: result 22 after the spill in 22).
     pub fn result_temporary(&mut self, descriptor: &str) -> u16 {
         let slot = self.skip_holes().max(self.frame_high);
+        let size = width(descriptor);
+        self.next_slot = self.slot_end(slot, size);
+        self.frame_high = self.frame_high.max(self.next_slot.saturating_sub(1));
+        slot
+    }
+
+    /// The slot of a local that takes a lambda's value in an inlined body: the slot above the highest one used so
+    /// far, the lambda's marker included (derived from kotlinc output, `guard`: `$i$a` is slot 2, `r$iv` slot 3).
+    pub fn lambda_value_local(&mut self, descriptor: &str) -> u16 {
+        let slot = self
+            .skip_holes()
+            .max(self.frame_high + 1)
+            .max(self.marker_max + 1);
         let size = width(descriptor);
         self.next_slot = self.slot_end(slot, size);
         self.frame_high = self.frame_high.max(self.next_slot.saturating_sub(1));
@@ -6411,7 +6456,9 @@ fn expression_inner<'a>(
             args,
             in_operator,
             ..
-        } if int_range_contains(&function.name, range, args, *in_operator).is_some() => {
+        } if int_range_contains(&function.name, range, args, *in_operator).is_some()
+            || indices_contains(&function.name, range, args, *in_operator).is_some() =>
+        {
             condition_value(code, facades, expr)
         }
         Expr::Const { value, line, .. } => {
@@ -18434,6 +18481,19 @@ fn remove_boxed_locals_once(
         }
         // Each load and how many instructions after it its unboxing takes.
         let mut loads: Vec<(usize, Vec<usize>)> = Vec::new();
+        // A label that a jump reaches is a join of paths, so the instruction after it is not the load's own.
+        let jump_targets: HashSet<usize> = insns
+            .iter()
+            .filter_map(|insn| match insn {
+                Insn::Jump(_, target) => Some(*target),
+                _ => None,
+            })
+            .collect();
+        let skip_labels = |from: usize| {
+            (from..insns.len())
+                .find(|at| !matches!(&insns[*at], Insn::Label(label) if !jump_targets.contains(label)))
+                .unwrap_or(insns.len())
+        };
         // The unboxing calls that become a conversion of the primitive (`Number.intValue` of a `Double` box: `d2i`).
         let mut converted: Vec<(usize, i32)> = Vec::new();
         let mut ok = true;
@@ -18441,16 +18501,17 @@ fn remove_boxed_locals_once(
             match insn {
                 Insn::Var(op::ASTORE, s) if *s == slot && at == store_at => {}
                 Insn::Var(op::ALOAD, s) if *s == slot => {
-                    let next = at + 1;
+                    // Labels do not take bytes: the unboxing follows the load past them.
+                    let next = skip_labels(at + 1);
                     match insns.get(next) {
                         Some(Insn::Type(op::CHECKCAST, class))
                             if (*class == wrapper || class == "java/lang/Number")
-                                && matches!(insns.get(next + 1), Some(Insn::Method(op::INVOKEVIRTUAL, owner, method, unboxed, _))
+                                && matches!(insns.get(skip_labels(next + 1)), Some(Insn::Method(op::INVOKEVIRTUAL, owner, method, unboxed, _))
                                     if (*owner == wrapper || owner == "java/lang/Number")
                                         && method == unbox
                                         && *unboxed == format!("(){primitive}")) =>
                         {
-                            loads.push((at, vec![next, next + 1]));
+                            loads.push((at, vec![next, skip_labels(next + 1)]));
                         }
                         Some(Insn::Method(op::INVOKEVIRTUAL, owner, method, unboxed, _))
                             if (*owner == wrapper || owner == "java/lang/Number")
@@ -24929,6 +24990,18 @@ fn condition_value<'a>(
         in_operator,
         ..
     } = expr
+        && let Some((value, receiver, sized)) =
+            indices_contains(function.name.as_ref(), range, args, *in_operator)
+    {
+        return indices_contains_value(code, facades, value, receiver, sized);
+    }
+    if let Expr::Call {
+        function,
+        dispatch: Some(range),
+        args,
+        in_operator,
+        ..
+    } = expr
         && int_range_contains(function.name.as_ref(), range, args, *in_operator).is_some()
     {
         let (value, low, high) =
@@ -25368,6 +25441,142 @@ fn int_range_value<'a>(
     Ok("Z".to_owned())
 }
 
+/// `x in c.indices` / `x !in a.indices` on an `Int` value, with a `Collection` or an array receiver: the value and
+/// the receiver. `indices` is `0 until size` on the JVM (`preferJavaLikeCounterLoop`), so the test is `0 <= x && x < size`.
+/// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/RangeContainsLowering.kt:buildContainsComparison
+/// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/IndicesHandlers.kt:IndicesHandler
+fn indices_contains<'r, 'a>(
+    name: &str,
+    range: &'r Expr<'a>,
+    args: &'r [Argument<'a>],
+    in_operator: bool,
+) -> Option<(&'r Expr<'a>, &'r Expr<'a>, Sized)> {
+    if name != "contains" || !in_operator {
+        return None;
+    }
+    let [Argument::Value(value)] = args else {
+        return None;
+    };
+    if descriptor(&value.ty()).as_deref() != Ok("I")
+        || int_constant(value).is_some_and(|constant| constant < 0)
+    {
+        return None;
+    }
+    let Expr::GetProperty {
+        property: kt_front::fir::PropertyTarget::Property(symbol),
+        extension: Some(receiver),
+        ..
+    } = range
+    else {
+        return None;
+    };
+    if symbol.name != "indices" || !matches!(symbol.origin, Origin::Builtin | Origin::Kotlin) {
+        return None;
+    }
+    let sized = match symbol
+        .receiver
+        .as_ref()
+        .and_then(erased_class)
+        .map(|class| class.internal_name())
+        .as_deref()
+    {
+        Some("kotlin/collections/Collection") => Sized::Collection,
+        Some(name) if name.starts_with("kotlin/") && name.ends_with("Array") => Sized::Array,
+        _ => return None,
+    };
+    Some((value, receiver, sized))
+}
+
+/// `x in c.indices` as a value: kotlinc's `RangeContainsLowering` writes `iconst_0; x; if_icmpgt` (below),
+/// then `x; size; if_icmpge` (above), `1` or `0`. The size is read in place, so it is not a temporary, unless the
+/// value is computed: then the size is stored first and the value second (upstream `containsUpper` before
+/// `containsArg`). Derived from kotlinc output (fixture indicesin15u43k1, probes in `target/probe-15u43k1/`).
+fn indices_contains_value<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    value: &Expr<'a>,
+    receiver: &Expr<'a>,
+    sized: Sized,
+) -> Result<String, String> {
+    // A constant is read in place, and its `0 <= c` test is folded away (`0 in a.indices` is `iconst_0; aload;
+    // arraylength; if_icmpge`, derived from kotlinc output, sweep `s15u43k1`). `indices_contains` refuses a negative one.
+    let constant = int_constant(value);
+    let value_plain = matches!(value, Expr::GetLocal { .. })
+        || constant.is_some()
+        || (matches!(value, Expr::This { .. }) && !code.is_lambda);
+    let saved = code.save_slots();
+    let size_slot = if value_plain {
+        None
+    } else {
+        push_size(code, facades, receiver, sized)?;
+        let slot = code.temporary("I");
+        code.store("I", slot);
+        Some(slot)
+    };
+    let value_slot = if value_plain {
+        None
+    } else {
+        let pushed = expression(code, facades, value)?;
+        if pushed != "I" {
+            return Err(
+                "an `indices` test of a value that is not an Int is not lowered yet".to_owned(),
+            );
+        }
+        let slot = code.temporary("I");
+        code.store("I", slot);
+        Some(slot)
+    };
+    let push_value = |code: &mut Code<'a>| -> Result<(), String> {
+        match value_slot {
+            Some(slot) => {
+                code.load("I", slot);
+                Ok(())
+            }
+            None => expression(code, facades, value).map(|_| ()),
+        }
+    };
+    let push_size_bound = |code: &mut Code<'a>| -> Result<(), String> {
+        match size_slot {
+            Some(slot) => {
+                code.load("I", slot);
+                Ok(())
+            }
+            None => push_size(code, facades, receiver, sized),
+        }
+    };
+    let above = code.new_label();
+    let end = code.new_label();
+    if constant.is_some() {
+        // `c >= 0`: only `c < size` is tested, `iconst_1` or `iconst_0` at `above`, falling through.
+        push_value(code)?;
+        push_size_bound(code)?;
+        compare_and_jump(code, "I", op::IF_ICMPGE, above);
+        code.push_int(1);
+        code.insn(Insn::Jump(op::GOTO, end));
+        code.mark(above);
+        code.push_int(0);
+        code.mark(end);
+    } else {
+        let below = code.new_label();
+        code.push_int(0);
+        push_value(code)?;
+        compare_and_jump(code, "I", op::IF_ICMPGT, below);
+        push_value(code)?;
+        push_size_bound(code)?;
+        compare_and_jump(code, "I", op::IF_ICMPGE, above);
+        code.push_int(1);
+        code.insn(Insn::Jump(op::GOTO, end));
+        code.mark(above);
+        code.push_int(0);
+        code.insn(Insn::Jump(op::GOTO, end));
+        code.mark(below);
+        code.push_int(0);
+        code.mark(end);
+    }
+    code.free_temporaries(saved);
+    Ok("Z".to_owned())
+}
+
 /// The lower bound of a range value (`lo` of `lo..hi`), when it is a `rangeTo` call.
 fn range_low<'r, 'a>(range: &'r Expr<'a>) -> &'r Expr<'a> {
     match int_range_bounds(range) {
@@ -25499,7 +25708,9 @@ fn jump<'a>(
             args,
             in_operator,
             ..
-        } if int_range_contains(function.name.as_ref(), range, args, *in_operator).is_some() => {
+        } if int_range_contains(function.name.as_ref(), range, args, *in_operator).is_some()
+            || indices_contains(function.name.as_ref(), range, args, *in_operator).is_some() =>
+        {
             condition_value(code, facades, condition)?;
             code.insn(Insn::Jump(
                 if when_true { op::IFNE } else { op::IFEQ },
@@ -27211,8 +27422,11 @@ fn statement_after<'a>(
                     .value_popped_bodies
                     .contains(&(std::ptr::from_ref(expr) as usize));
             // A safe inline call is nullable, so a wide value of its lambda is boxed (`body?.use { it.copyTo(o) }`).
-            code.boxed_branch |=
+            // A discarded safe inline call is not boxed: its value is popped where it is (see `safe_call_with`).
+            code.safe_statement =
                 matches!(expr, Expr::Call { safe: true, function, .. } if function.flags.inline);
+            code.boxed_branch |= !code.safe_statement
+                && matches!(expr, Expr::Call { safe: true, function, .. } if function.flags.inline);
             code.elvis_statement = matches!(expr, Expr::Elvis { .. });
             code.as_statement = matches!(
                 expr,
@@ -27230,6 +27444,7 @@ fn statement_after<'a>(
             code.statement_increment = false;
             code.boxed_branch = false;
             code.elvis_statement = false;
+            code.safe_statement = false;
             let pushed = pushed?;
             let pushed = if matches!(expr, Expr::Call { function, .. } if !function.flags.inline) {
                 // The discarded result of a function value's `invoke` is popped as its erased `Object`:
@@ -27881,10 +28096,24 @@ fn statement_after<'a>(
                     code.free_temporaries(slot + kept);
                 }
                 (None, None) => {
-                    let slot = code.skip_holes();
+                    // A lambda's value in an inlined body: the local takes the slot after the lambda's marker, which
+                    // kotlinc keeps reserved (derived from kotlinc output, `guard`: `$i$a` slot 2, `r$iv` slot 3).
+                    let lambda_value = !code.frames.is_empty()
+                        && matches!(code.types.get(id), Some(Type::Param { .. }))
+                        && matches!(value, Expr::Call { function, dispatch: Some(dispatch), .. }
+                            if function.name == "invoke" && matches!(dispatch.as_ref(), Expr::GetLocal { .. }));
+                    let slot = if lambda_value {
+                        code.lambda_value_local(&descriptor)
+                    } else {
+                        code.skip_holes()
+                    };
                     code.store(&descriptor, slot);
                     let start = code.here();
-                    code.declare(*id, &descriptor, start, false);
+                    if lambda_value {
+                        code.declare_at(*id, &descriptor, slot, start);
+                    } else {
+                        code.declare(*id, &descriptor, start, false);
+                    }
                     if array_call {
                         code.hole_local(slot);
                         code.free_temporaries(array_start);
@@ -29686,8 +29915,11 @@ fn push_size<'a>(
             true,
         ));
     } else {
-        // The size of a collection is read through `Collection`, as kotlinc's inlined `indices` does.
-        code.insn(Insn::Type(op::CHECKCAST, "java/util/Collection".to_owned()));
+        // The size of a collection is read through `Collection`, as kotlinc's inlined `indices` does. A receiver typed
+        // `Collection` is read without the cast (`fun f(xs: Collection<Int>)`: `aload_0; invokeinterface size`).
+        if pushed != "Ljava/util/Collection;" {
+            code.insn(Insn::Type(op::CHECKCAST, "java/util/Collection".to_owned()));
+        }
         code.insn(Insn::Method(
             op::INVOKEINTERFACE,
             "java/util/Collection".to_owned(),
@@ -33934,6 +34166,7 @@ fn safe_access_link<'a>(
     let builder_access = std::mem::take(&mut code.safe_builder_access);
     // The left side of an elvis statement is discarded, and its right side runs on the null path.
     let discarding = std::mem::take(&mut code.safe_discard) && fallback.is_some();
+    let dropping = std::mem::take(&mut code.safe_drop) && fallback.is_none();
     let receiver_start = expr_start_line(receiver);
     // A safe access on a line of its own (`r.header("h")\n?.let { }`): the line entries between the
     // receiver's temporary's store and its loads keep kotlinc from folding the temporary into `dup`s
@@ -34579,6 +34812,28 @@ fn safe_access_link<'a>(
         _ => None,
     };
     let Some(fallback) = fallback else {
+        // A safe inline call that is a statement (`s?.let { println(it) }`): its value is popped on the
+        // not-null path, and the null path only pops the receiver, with no `null` pushed for a discard.
+        // Derived from kotlinc output (probe `p6`, `f`: `dup; ifnull L; ..; length; pop; goto E; L: pop; nop; E:`).
+        // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt
+        // A `Unit` lambda result is not pushed at all, as before (`v3` of fixture `takeletslot15s8s`).
+        if dropping
+            && chain_null.is_none()
+            && !chained
+            && !is_nothing(&plain.ty())
+            && result != "Lkotlin/Unit;"
+        {
+            // The expansion boxes the lambda's value (its `R` is erased); kotlinc pops the primitive.
+            let popped = code.drop_box().unwrap_or_else(|| result.clone());
+            discard(code, &popped);
+            code.insn(Insn::Jump(op::GOTO, end));
+            code.mark(null);
+            if temporary_slot.is_none() && !local_receiver && !builder_in_place {
+                code.op(op::POP);
+            }
+            code.mark(end);
+            return Ok("V".to_owned());
+        }
         // A nullable value class over a reference (`o?.email` of `Email?` over `String`) is its underlying value on
         // both paths: kotlinc has `getEmail; goto` with `aconst_null` on the null path and no `box-impl`, the
         // value is boxed where a consumer wants the box (`show(o): Email? = o?.email` is `areturn` of `String`;
@@ -35040,6 +35295,7 @@ fn safe_call_with<'a>(
     expr: &Expr<'a>,
     fallback: Option<&Expr<'a>>,
 ) -> Result<String, String> {
+    let statement = std::mem::take(&mut code.safe_statement);
     let Expr::Call {
         function,
         dispatch,
@@ -35125,6 +35381,7 @@ fn safe_call_with<'a>(
         code.safe_fused = false;
     }
     code.safe_inline_access = function.flags.inline;
+    code.safe_drop = statement && fallback.is_none() && function.flags.inline;
     code.safe_builder_access = on_dispatch_string_plus(function, args, extension.is_some());
     // `x?.let { } ?: y` in an inlined lambda's body: kotlinc's IR temporaries of the elvis, of the
     // safe call and the `let`'s receiver take slots of the lambda's frame before the `let`'s own

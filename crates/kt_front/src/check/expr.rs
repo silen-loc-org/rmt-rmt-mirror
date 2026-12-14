@@ -4428,6 +4428,24 @@ impl<'s, 'a> Checker<'s, 'a> {
         Ok(())
     }
 
+    /// Whether `function`'s declared parameters are each a subtype of `other`'s (the same count), so that
+    /// `function` is the more specific overload of a callable reference.
+    fn params_more_specific(
+        &self,
+        function: &FunctionSymbol<'a>,
+        other: &FunctionSymbol<'a>,
+    ) -> Result<bool, String> {
+        if function.params.len() != other.params.len() {
+            return Ok(false);
+        }
+        for (mine, theirs) in function.params.iter().zip(&other.params) {
+            if !self.session.is_subtype(&mine.ty, &theirs.ty)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Whether a callable reference to a function can take the expected parameters: each parameter that
     /// the function declares must accept the expected type, where a type parameter must accept it within
     /// its bounds (`L.of()` with `L : LensBuilder` does not take a `String`).
@@ -4900,7 +4918,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let chosen = match &expected_parts {
             Some((expected_receiver, params, _)) => {
                 let wanted = params.len() + usize::from(expected_receiver.is_some());
-                let mut fitting = None;
+                let mut fitting_all = Vec::new();
                 for candidate in &candidates {
                     if candidate.0.params.len() + usize::from(candidate.1) == wanted
                         && self.reference_fits(
@@ -4911,6 +4929,26 @@ impl<'s, 'a> Checker<'s, 'a> {
                             params,
                         )?
                     {
+                        fitting_all.push(candidate.clone());
+                    }
+                }
+                // Of the fitting overloads the most specific one is chosen (`forEach(::println)` over `Int` is
+                // `println(Int)`, not `println(Any?)`, which also fits). Derived from kotlinc output (probe
+                // `p1`, `foreachref15u43d2`); the overload resolution is the most-specific rule of kotlinc's
+                // `ConeOverloadConflictResolver`, not fetched at the pinned commit.
+                let mut fitting = fitting_all.first().cloned();
+                for candidate in &fitting_all {
+                    let mut most_specific = true;
+                    for other in &fitting_all {
+                        if std::ptr::eq(candidate.0.as_ref(), other.0.as_ref()) {
+                            continue;
+                        }
+                        if !self.params_more_specific(&candidate.0, &other.0)? {
+                            most_specific = false;
+                            break;
+                        }
+                    }
+                    if most_specific {
                         fitting = Some(candidate.clone());
                         break;
                     }
