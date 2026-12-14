@@ -1292,14 +1292,23 @@ pub fn invoke_lambda<'a>(
     }
     // A lambda with a `return@label` ends at its value, which the jumps reach: kotlinc writes no `nop` there
     // (derived from kotlinc output, `inlinelabel15u35h3`).
-    if !returned_to {
+    // A lambda whose body value is discarded (`{ online.remove(it.user) }` for a `Unit` lambda) has no `nop` on
+    // its end line. A copy of an inline function's lambda (`copied`) has none on the call's line, and on its end
+    // line only when its last expression is an inline call (`println`, an `@InlineOnly` expansion): a call of a
+    // function of the program ends the copy's `invoke` with no `nop` (`ledger.on(it)`). Derived from kotlinc
+    // output: probes `p3`, `p5` (copies 1-4), `p4` (`m7`, a plain expansion with a discarded value), sweep `a31`.
+    let discarded = !unit_body(&lambda.body);
+    let ends_inline = inline_tail(&lambda.body)
+        .is_some_and(|tail| matches!(tail, Expr::Call { function, .. } if function.flags.inline))
+        || tail_is_lambda_call(&lambda.body);
+    if !returned_to && !discarded && (!copied || ends_inline) {
         code.line_forced(lambda_end);
         code.op(op::NOP);
     }
     let middle = code.here();
     code.close_scope(scope, middle);
     code.line_forced(call_virtual);
-    if !returned_to {
+    if !returned_to && !copied {
         code.op(op::NOP);
     }
     code.swap_with_caller();
@@ -1370,6 +1379,11 @@ fn lower_value<'a>(
 }
 
 /// The body of a lambda whose value is discarded: its statements, or its expression and its value.
+/// Whether a lambda's body has the `Unit` type, so that its value is not discarded by the lambda's `Unit` result.
+fn unit_body(body: &Expr<'_>) -> bool {
+    matches!(body.ty(), kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Unit")
+}
+
 fn lower_discarded<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,

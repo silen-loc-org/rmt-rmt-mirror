@@ -4803,6 +4803,16 @@ fn expand_call<'a>(
         }
         _ => false,
     };
+    // An `@InlineOnly` receiver (`text.lowercase()`) is stored after its expansion: the source inline call that
+    // follows it starts with a `nop` on the call's line too (probe `p1`, row 15u37z).
+    let receiver_is_inline_only_call = match passed.first() {
+        Some(Passed::Value(Expr::Call { function, .. })) => {
+            function.flags.inline
+                && function.name != "enumValues"
+                && is_inline_only(facades, function)
+        }
+        _ => false,
+    };
     // A pure constant or a (non-inline) call receiver of a 1-arg `@InlineOnly` function (`"...".toRegex()`,
     // `greet().uppercase()`) loaded once in the body is pushed in-place at its `aload` instead of being stored in a
     // temporary local.
@@ -6114,6 +6124,11 @@ fn expand_call<'a>(
             // (`map { }.fold(this) { }`).
             if index == 0 && receiver_is_inline_call && !library.inline_only {
                 code.line(call_line);
+                code.optional_nop();
+            }
+            if index == 0 && receiver_is_inline_only_call && !library.inline_only {
+                code.drop_repeated_last_line();
+                code.line_again(call_line);
                 code.optional_nop();
             }
             // A source inline function's expansion as the receiver of an `@InlineOnly` body without

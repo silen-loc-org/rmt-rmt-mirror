@@ -2296,8 +2296,16 @@ fn initialize_block_statements<'a>(
                 code.line_mark(mapped);
                 // The end gets a `nop` only when the code after it is on another line (derived from
                 // kotlinc output: `OneLine`, `init { .. }` and `val b` both on line 7, has none;
-                // `InitOrder`, with `val b` on line 4, has one; `WithCompanion`, last, has none).
-                if next_line.is_some_and(|next| next != *end_line) {
+                // `InitOrder`, with `val b` on line 4, has one; `WithCompanion`, last, has none). A block on one
+                // line has it only when its last statement is an inline call (`init { println(..) }`, `Gap`); `init
+                // { total += 1 }` has none (probes `c1` `A` and `C`; sweep `s15u37d`, `Acc`).
+                let ends_inline = matches!(
+                    statements.last(),
+                    Some(kt_front::fir::Statement::Expr(Expr::Call { function, .. })) if function.flags.inline
+                );
+                if next_line.is_some_and(|next| next != *end_line)
+                    && (*line != *end_line || ends_inline)
+                {
                     code.op(op::NOP);
                 }
             }

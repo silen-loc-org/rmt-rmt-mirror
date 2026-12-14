@@ -1324,6 +1324,18 @@ impl<'a> Code<'a> {
     /// same as the one before it is not written again, as kotlinc does.
     /// A line entry at the current position even when the line is the last one, as kotlinc writes
     /// the return of an inline expansion on the call's line again.
+    /// Drops the line entry of an `@InlineOnly` receiver's expansion end when it repeats the line before it
+    /// (kotlinc does not write it): the entry right before the last one, or the last one when it repeats
+    /// the entry before it. The next `line_again` marks the boundary instead.
+    pub fn drop_repeated_last_line(&mut self) {
+        let n = self.lines.len();
+        if n >= 3 && self.lines[n - 2].1 == self.lines[n - 3].1 {
+            self.lines.remove(n - 2);
+        } else if n >= 2 && self.lines[n - 1].1 == self.lines[n - 2].1 {
+            self.lines.pop();
+        }
+    }
+
     pub fn line_again(&mut self, line: u32) {
         let label = self.here();
         let mapped = self.map_line(line);
@@ -21107,10 +21119,16 @@ fn println<'a>(
     // `gapinit15u14a3j1`: `astore_1` receiver, `istore_0` result).
     // The first value (the receiver, or `with`'s receiver argument) is stored in a temporary: a local read in
     // place (`xs.first { }`) and a function value inlined as it is (`runIt(c::code)`) are not.
+    // A call result as the receiver takes no result temporary first: kotlinc's result takes the first slot the
+    // receiver's temporaries free (`println(listOf(1, 2).let { it.size })`: the `listOf` vararg array `astore_0`,
+    // the receiver `astore_1`, the `Int` `istore_0`; `println(with(listOf(1, 2)) { size })` alike; probes `q2c`, `q2d`).
     let stored_first = |first: &Expr| {
         !matches!(
             first,
-            Expr::GetLocal { .. } | Expr::CallableReference { .. } | Expr::Lambda { .. }
+            Expr::GetLocal { .. }
+                | Expr::CallableReference { .. }
+                | Expr::Lambda { .. }
+                | Expr::Call { .. }
         )
     };
     let result_first = matches!(value, Expr::Call { function, dispatch, extension, args, .. }
