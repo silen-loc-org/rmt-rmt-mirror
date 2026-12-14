@@ -384,6 +384,25 @@ impl<'a> Module<'a> {
             })
             .collect();
         crate::code::set_value_classes(value_classes);
+        crate::code::set_non_null_underlying_classes(
+            check
+                .classes
+                .iter()
+                .flatten()
+                .filter(|class| class.symbol.is_value)
+                .filter_map(|class| {
+                    let property = class.symbol.properties.first()?;
+                    matches!(
+                        property.ty,
+                        Type::Class {
+                            nullable: false,
+                            ..
+                        }
+                    )
+                    .then(|| class.symbol.id.internal_name())
+                })
+                .collect(),
+        );
         crate::code::set_class_type_params(
             check
                 .classes

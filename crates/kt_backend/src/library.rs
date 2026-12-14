@@ -4129,6 +4129,23 @@ fn result_list_getter(receiver: Option<&Expr<'_>>, name: &str) -> bool {
                 if !code::is_module_value_class(value) && code::descriptor(value).is_ok_and(|d| d.starts_with('L') || d.starts_with('['))))
 }
 
+/// Whether a call is `getOrThrow()` of a `kotlin.Result` receiver: the Kotlin inline function of `kotlin/ResultKt`
+/// (`throwOnFailure(value); value as T`). kotlinc copies its receiver and writes the return's line again at the
+/// return instruction (derived from kotlinc output, probe `p1` of row 15u39e12b1).
+pub(crate) fn is_result_get_or_throw(receiver: Option<&Expr<'_>>, name: &str) -> bool {
+    name == "getOrThrow" && is_result_receiver(receiver)
+}
+
+/// Whether a call is `getOrThrow()` or `getOrDefault(..)` of a `kotlin.Result` receiver: the Kotlin inline functions of
+/// `kotlin/ResultKt`, whose erased value is cast at the return (`code::closing_line_of`).
+pub(crate) fn is_result_erased_member(receiver: Option<&Expr<'_>>, name: &str) -> bool {
+    matches!(name, "getOrThrow" | "getOrDefault") && is_result_receiver(receiver)
+}
+
+fn is_result_receiver(receiver: Option<&Expr<'_>>) -> bool {
+    matches!(receiver.map(Expr::ty), Some(Type::Class { id, .. }) if id.internal_name() == "kotlin/Result")
+}
+
 /// The value class of the module that `Result<Email>.getOrThrow()` and `getOrDefault(..)` return: a non-null value
 /// class over a reference (`Email(val raw: String)`). The erased value is cast to the class and unboxed, as kotlinc
 /// does (`checkcast Email; unbox-impl`; derived from kotlinc output, probe `p1` of row 15u39e10i9c). A primitive
@@ -4641,12 +4658,17 @@ fn expand_call<'a>(
     // constant (`e.lowercase(ROOT)`: kotlinc stores `e` into the expansion's `$this` temp first).
     // In a method whose in-place pass is rejected (`code::inplace_blocked`), kotlinc stores every argument of an
     // `@InlineOnly` call, the receiver too (`m["b"] = 2` is `aload_0; astore_1; ldc "b"; astore_2; ..`).
-    let copied_receiver = passed.len() > 1
+    let copied_receiver = (passed.len() > 1
         && (library.inline_only && (code::inplace_blocked(code) || !code.operands.is_empty())
             || passed.iter().skip(1).any(|parameter| {
                 matches!(parameter, Passed::Value(value)
                     if !matches!(value, Expr::GetLocal { .. } | Expr::Const { .. }))
-            }));
+            })))
+        // `Result<T>.getOrThrow()` is a Kotlin inline function (`kotlin/ResultKt`, not an `-impl` member): kotlinc
+        // stores its receiver in the body's own local, even when it is a local of the caller, because the body
+        // reads it twice (`aload_0; astore_1; aload_1; throwOnFailure; aload_1; checkcast`). Derived from kotlinc
+        // output (probe `p1` of row 15u39e12b1: `g`, `h`, and the lambda `it.getOrThrow()` of `e`).
+        || is_result_get_or_throw(receiver, function.name.as_str());
     for (index, parameter) in passed.iter().enumerate() {
         if let Passed::Value(Expr::GetLocal { id, .. }) = parameter
             && !has_defaults
@@ -5354,24 +5376,31 @@ fn expand_call<'a>(
         code.reserve(1);
     }
     let base = code.reserve(block);
+    // The frame base as a `u16` slot, saturated: `reserve` returns a slot that the counter holds, so
+    // this only differs past 65535, where the overflow is already latched (row 15r44c7e2a).
+    let base16 = u16::try_from(base).unwrap_or(u16::MAX);
     // The slot of a local that lies over a freed temporary (`hole_local`: `val split =
     // s.split(",")` in a `let`, whose `vararg` array's slot is reused) is skipped by the frame of an
     // inline call after it: the call's parameters, spilled values and body locals take the next
     // slots that are not holes. Derived from kotlinc output (http4k `Cacheability.invoke`: `split`
     // in slot 5, `$this$map$iv` in the array's slot 4, the spilled `listOf(name)` in slot 6).
-    let frame_holes = code.holes_from(base as u16);
+    let frame_holes = code.holes_from(base);
     let past_holes = |slot: u32| -> u16 {
-        let mut actual = slot as u16;
+        let mut actual = slot;
         for hole in &frame_holes {
-            if *hole <= actual {
+            if u32::from(*hole) <= actual {
                 actual += 1;
             }
         }
-        actual
+        // Saturated: a slot past 65535 is past the frame's `reserve`, which latched `slot_overflow` (row 15r44c7e2a).
+        u16::try_from(actual).unwrap_or(u16::MAX)
     };
     if block > 0 {
-        let last = past_holes(base + block - 1);
-        let holes_in_block = frame_holes.iter().filter(|hole| **hole < last).count() as u16;
+        let last = u32::from(past_holes(base + block - 1));
+        let holes_in_block = frame_holes
+            .iter()
+            .filter(|hole| u32::from(**hole) < last)
+            .count();
         code.reserve_more(holes_in_block);
     }
     // The width of the values spilled under a call inside an inlined lambda, which take the slots
@@ -7019,9 +7048,9 @@ fn expand_call<'a>(
                         .map(|slot| new_slot(slot) + if stored_wide(slot) { 2 } else { 1 }),
                 )
                 .chain(std::iter::once(bound_end))
-                .filter(|end| *end > base as u16)
+                .filter(|end| *end > base16)
                 .max()
-                .unwrap_or(base as u16);
+                .unwrap_or(base16);
             let reserved_next = code.next_slot();
             // An inline-only body's later lambda starts after the previous lambda's frame, which the body's
             // locals do not show (the previous marker and parameters; `minOf` over `Double`, `s15u13b`).

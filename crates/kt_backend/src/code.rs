@@ -2608,7 +2608,7 @@ impl<'a> Code<'a> {
     /// (`max_locals` is a `u2`, JVMS 4.11). Past that the slot stays at 65535 and `slot_overflow` is
     /// set (row 15r44c7e1), so no slot wraps.
     fn advance(&mut self, by: u32) {
-        let end = u32::from(self.next_slot) + by;
+        let end = u32::from(self.next_slot).saturating_add(by);
         if end > MAX_SLOTS {
             self.slot_overflow = true;
             self.next_slot = MAX_SLOTS as u16;
@@ -2640,7 +2640,8 @@ impl<'a> Code<'a> {
     pub fn close_scope(&mut self, scope: Scope, label: usize) {
         for mut node in self.open.split_off(scope.open) {
             node.end = label;
-            self.holes.retain(|slot| *slot != node.index as u16);
+            // Compared widened: a wrapping cast of `node.index` could drop a hole of another slot (row 15r44c7e2a).
+            self.holes.retain(|slot| i32::from(*slot) != node.index);
             self.closed.push(node);
         }
         self.next_slot = scope.slot;
@@ -2654,7 +2655,8 @@ impl<'a> Code<'a> {
             } else {
                 unread
             };
-            self.holes.retain(|slot| *slot != node.index as u16);
+            // Compared widened: a wrapping cast of `node.index` could drop a hole of another slot (row 15r44c7e2a).
+            self.holes.retain(|slot| i32::from(*slot) != node.index);
             self.closed.push(node);
         }
         self.next_slot = scope.slot;
@@ -2700,7 +2702,8 @@ impl<'a> Code<'a> {
         ordered.append(&mut params);
         for mut node in ordered {
             node.end = label;
-            self.holes.retain(|slot| *slot != node.index as u16);
+            // Compared widened: a wrapping cast of `node.index` could drop a hole of another slot (row 15r44c7e2a).
+            self.holes.retain(|slot| i32::from(*slot) != node.index);
             self.closed.push(node);
         }
         self.next_slot = scope.slot;
@@ -2974,20 +2977,21 @@ impl<'a> Code<'a> {
 
     /// The slots at or after `base` that a local keeps over a freed temporary below it
     /// (`hole_local`), in order: an inline call's frame from `base` skips them.
-    pub fn holes_from(&self, base: u16) -> Vec<u16> {
+    pub fn holes_from(&self, base: u32) -> Vec<u16> {
         let mut holes: Vec<u16> = self
             .holes
             .iter()
             .copied()
-            .filter(|slot| *slot >= base)
+            .filter(|slot| u32::from(*slot) >= base)
             .collect();
         holes.sort_unstable();
         holes
     }
 
     /// Advances the first free slot past `count` more slots of a frame that skips `holes`.
-    pub fn reserve_more(&mut self, count: u16) {
-        self.advance(count.into());
+    pub fn reserve_more(&mut self, count: usize) {
+        // A count past `u32` latches the overflow in `advance` (row 15r44c7e2a).
+        self.advance(u32::try_from(count).unwrap_or(u32::MAX));
     }
 
     /// Adds a local variable whose range has ended, to the table in the order of its ending.
@@ -3034,10 +3038,20 @@ impl<'a> Code<'a> {
 
     /// The placeholder slot of a wide `var` that an inlined lambda writes (`captured_wide`): `finish` gives it the
     /// slot after the method's `maxLocals`, so it takes no slot of the scope now.
-    pub fn captured_wide_slot(&mut self) -> u16 {
-        let slot = CAPTURED_WIDE_BASE + self.captured_wide.len() as u16;
+    /// A wide captured `var` past `CAPTURED_WIDE_LIMIT` is an error: the placeholders are recognized
+    /// by `is_captured_wide_slot`, a range of that many slots (row 15r44c7e2a). No placeholder wraps.
+    pub fn captured_wide_slot(&mut self) -> Result<u16, String> {
+        let slot = u16::try_from(self.captured_wide.len())
+            .ok()
+            .filter(|index| usize::from(*index) < CAPTURED_WIDE_LIMIT)
+            .and_then(|index| CAPTURED_WIDE_BASE.checked_add(index))
+            .ok_or_else(|| {
+                format!(
+                    "more than {CAPTURED_WIDE_LIMIT} wide `var`s captured by inlined lambdas in one method are not lowered (rmt limit, row 15r44c7e2a)"
+                )
+            })?;
         self.captured_wide.push(slot);
-        slot
+        Ok(slot)
     }
 
     /// The slot of an inline marker: a temporary that does not count in `frame_high`.
@@ -3638,8 +3652,20 @@ impl<'a> Code<'a> {
         let (insns, locals) = widen_wide_boxes(insns, locals, &shift);
         // The wide captured `var`s take the slots after `maxLocals`, in their declaration order.
         // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/CapturedVarsOptimizationMethodTransformer.kt:assignLocalVars
-        let (mut insns, locals) =
-            place_captured_wide(insns, locals, &self.captured_wide, max_locals);
+        let Some((mut insns, locals)) =
+            place_captured_wide(insns, locals, &self.captured_wide, max_locals)
+        else {
+            // The placed wide `var`s pass 65535 slots: the class writer refuses the method (row 15r44c7e2a).
+            return CodeNode {
+                label_count: self.label_count,
+                insns: Vec::new(),
+                handlers: Vec::new(),
+                lines: Vec::new(),
+                locals: Vec::new(),
+                inline_refs: Vec::new(),
+                slot_overflow: true,
+            };
+        };
         // The body's locals are numbered by now: the top-level spills start above them too.
         let spill_base = (self.marker_max + 1)
             .max(pre_max_locals)
@@ -3775,6 +3801,9 @@ impl<'a> Code<'a> {
 /// The most slots a method holds: `max_locals` is a `u2` (JVMS 4.11).
 const MAX_SLOTS: u32 = 65_535;
 const CAPTURED_WIDE_BASE: u16 = 0xFE00;
+/// The most wide captured `var`s one method holds: the placeholder range of `is_captured_wide_slot`. Past it the
+/// placeholders would not be recognized, so the method is refused (rmt reason, row 15r44c7e2a).
+const CAPTURED_WIDE_LIMIT: usize = 0x100;
 
 /// Whether a `var` of `zero`'s kind that an inlined lambda writes, initialized with `value`, keeps one store: an `Int`,
 /// `Long` or `Double` initialized with the constant zero (kotlinc writes the zero store and the initializer's identical
@@ -3859,26 +3888,34 @@ pub(crate) fn is_captured_wide_slot(slot: i32) -> bool {
 /// Gives each placeholder slot of a wide captured `var` its slot: after `max_locals`, one after another in
 /// declaration order, each two slots wide.
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/CapturedVarsOptimizationMethodTransformer.kt:assignLocalVars
+///
+/// `None` when the placed slots pass the JVM's 65535 slots (JVMS 4.11, row 15r44c7e2a); the caller
+/// latches `slot_overflow`.
 fn place_captured_wide(
     insns: Vec<Insn>,
     locals: Vec<LocalVariableNode>,
     placeholders: &[u16],
     max_locals: u16,
-) -> (Vec<Insn>, Vec<LocalVariableNode>) {
+) -> Option<(Vec<Insn>, Vec<LocalVariableNode>)> {
     if placeholders.is_empty() {
-        return (insns, locals);
+        return Some((insns, locals));
     }
     let mut placed: HashMap<i32, i32> = HashMap::new();
-    let mut next = max_locals;
+    // Widened: `max_locals + 2` in `u16` overflows at 65534 (row 15r44c7e2a).
+    let mut next = u32::from(max_locals);
     for placeholder in placeholders {
-        placed.insert(i32::from(*placeholder), i32::from(next));
+        if next + 2 > MAX_SLOTS {
+            return None;
+        }
+        placed.insert(i32::from(*placeholder), next as i32);
         next += 2;
     }
     let insns = insns
         .into_iter()
         .map(|insn| match insn {
+            // A real slot that falls in the placeholder range is not a placeholder: it keeps its number.
             Insn::Var(opcode, slot) if is_captured_wide_slot(slot) => {
-                Insn::Var(opcode, placed[&slot])
+                Insn::Var(opcode, placed.get(&slot).copied().unwrap_or(slot))
             }
             other => other,
         })
@@ -3892,7 +3929,7 @@ fn place_captured_wide(
             local
         })
         .collect();
-    (insns, locals)
+    Some((insns, locals))
 }
 
 fn wide_op(opcode: i32) -> bool {
@@ -4621,6 +4658,8 @@ thread_local! {
     /// Set by `set_value_classes`; a non-null value of such a class is that descriptor.
     static VALUE_CLASSES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     static OBJECT_CLASSES: RefCell<HashMap<String, (String, String)>> = RefCell::new(HashMap::new());
+    /// The module's value classes whose underlying value is declared non-null (`val raw: String`).
+    static NON_NULL_UNDERLYING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
 /// Sets the singleton classes of the module: an `object` is its own `INSTANCE`, and a companion is
@@ -4643,6 +4682,29 @@ pub fn is_object_class(internal: &str) -> bool {
 /// Sets the value classes of the module: each with the descriptor of its underlying value.
 pub fn set_value_classes(classes: HashMap<String, String>) {
     VALUE_CLASSES.with(|table| *table.borrow_mut() = classes);
+}
+
+/// Sets the module's value classes whose underlying value is declared non-null.
+pub fn set_non_null_underlying_classes(classes: HashSet<String>) {
+    NON_NULL_UNDERLYING.with(|table| *table.borrow_mut() = classes);
+}
+
+/// Whether a link's declared type (before its `?.`) is a non-null value class of the module over a non-null
+/// reference: its getter returns the reference, which kotlinc does not test for `null`, so a link after it tests
+/// only its own receiver (`it?.email?.let { }`: `getEmail; astore`, no `dup; ifnull`; derived from kotlinc output,
+/// row 15u39e10i9b2a).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/nullCheck/RedundantNullCheckMethodTransformer.kt
+fn declared_non_null_value_link(link: &Expr<'_>) -> bool {
+    let declared = match link {
+        Expr::Call { function, .. } => &function.return_type,
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            ..
+        } => &symbol.ty,
+        _ => return false,
+    };
+    matches!(declared, Type::Class { id, nullable: false, .. }
+        if NON_NULL_UNDERLYING.with(|table| table.borrow().contains(&id.internal_name())))
 }
 
 /// Sets the number of type parameters of each class of the module.
@@ -15182,16 +15244,16 @@ fn increment_package<'a>(
     let private = symbol.visibility == kt_front::symbols::Visibility::Private;
     let delta: i32 = if function == "inc" { 1 } else { -1 };
     let direct = code.owner == facade;
-    // A private delegated property has no field here: from another class of its file it goes through the
-    // facade's `access$getX` and `access$setX`, which call its private `getX`/`setX` (derived from kotlinc
-    // output, probe `p1`: `bump` is `access$getCount; istore; iload; iconst_1; iadd; access$setCount`). Its
-    // own facade and a public delegate are not measured yet (row 15r44a1a2d1a1a).
-    if delegated && (direct || !private) {
-        return Err(refused("15r44a1a2d1a1a"));
-    }
+    // A delegated property has no field. Its own facade calls `getX`/`setX` directly, as a private or a public
+    // one (derived from kotlinc output, probes `own`, `priv`: `invokestatic getCount; istore; iload; iconst_1;
+    // iadd; invokestatic setCount`). From another class of its file a private one goes through the facade's
+    // `access$getX` and `access$setX`, which call its private `getX`/`setX` (probe `p1`: `bump` is
+    // `access$getCount; istore; iload; iconst_1; iadd; access$setCount`). A public one is called as
+    // `MainKt.getCount` and `MainKt.setCount` (probe `pub`: `Holder.bump` is `invokestatic MainKt.getCount`).
+    let via_accessor = delegated && !direct && private;
     let name = symbol.name.clone();
     let request_getter = |code: &Code<'a>, facades: &Module<'a>| {
-        if delegated && !direct {
+        if via_accessor {
             facades.request_member_at(
                 &facade,
                 crate::access::Synthetic::StaticCall {
@@ -15202,7 +15264,7 @@ fn increment_package<'a>(
                 code.last_line().unwrap_or(u32::MAX),
                 code.static_initializer,
             );
-        } else if !direct && private {
+        } else if !delegated && !direct && private {
             facades.request_member_at(
                 &facade,
                 crate::access::Synthetic::StaticField {
@@ -15215,7 +15277,7 @@ fn increment_package<'a>(
         }
     };
     let request_setter = |code: &Code<'a>, facades: &Module<'a>| {
-        if delegated && !direct {
+        if via_accessor {
             facades.request_member_at(
                 &facade,
                 crate::access::Synthetic::StaticCall {
@@ -15226,7 +15288,7 @@ fn increment_package<'a>(
                 code.last_line().unwrap_or(u32::MAX),
                 code.static_initializer,
             );
-        } else if !direct && private {
+        } else if !delegated && !direct && private {
             facades.request_member_at(
                 &facade,
                 crate::access::Synthetic::StaticFieldSet {
@@ -15243,7 +15305,7 @@ fn increment_package<'a>(
     }
     let read = |code: &mut Code<'a>, facades: &Module<'a>| {
         request_getter(code, facades);
-        if direct {
+        if direct && !delegated {
             code.insn(Insn::Field(
                 op::GETSTATIC,
                 facade.clone(),
@@ -15251,9 +15313,9 @@ fn increment_package<'a>(
                 descriptor.clone(),
             ));
         } else {
-            let accessor = if delegated {
+            let accessor = if via_accessor {
                 crate::access::call_accessor(&getter_name(&name))
-            } else if private {
+            } else if !delegated && !direct && private {
                 crate::access::field_accessor(&name)
             } else {
                 getter_name(&name)
@@ -15268,7 +15330,7 @@ fn increment_package<'a>(
         }
     };
     let write = |code: &mut Code<'a>| {
-        if direct {
+        if direct && !delegated {
             code.insn(Insn::Field(
                 op::PUTSTATIC,
                 facade.clone(),
@@ -15276,9 +15338,9 @@ fn increment_package<'a>(
                 descriptor.clone(),
             ));
         } else {
-            let accessor = if delegated {
+            let accessor = if via_accessor {
                 crate::access::call_accessor(&setter_name(&name))
-            } else if private {
+            } else if !delegated && !direct && private {
                 crate::access::field_setter_accessor(&name)
             } else {
                 setter_name(&name)
@@ -21119,6 +21181,17 @@ fn println<'a>(
         }
         _ => pushed,
     };
+    // The erased value of a `Result`'s `getOrThrow()` is unboxed into the printed temporary, and the temporary's store
+    // marks no line: the expansion's entry at its unboxing is dropped (kotlinc: `checkcast Number; intValue; istore_1;
+    // getstatic`, probe `p3` of row 15u39e12b1, fixture `15u39e12b1`).
+    if matches!(value, Expr::Call { function, extension, dispatch, .. }
+        if crate::library::is_result_erased_member(extension.as_deref().or(dispatch.as_deref()), function.name.as_str()))
+        && code.lines.len() >= 2
+        && code.last_line() == Some(code.map_line(value.line()))
+    {
+        code.lines.pop();
+        code.line_after_expansion = false;
+    }
     // A call of a platform type of a primitive (`a()` of `Int!`, its declared result the wrapper) is read as
     // the primitive for `println(Int)`, which kotlinc picks: `dup; checkNotNullExpressionValue("a(...)")`,
     // `checkcast Number; intValue`.
@@ -21444,6 +21517,25 @@ pub fn closing_line_of<'a>(code: &mut Code<'a>, value: &Expr<'a>) {
             let mapped = code.map_line(last);
             code.line_mark(mapped);
         }
+    } else if let Expr::Call {
+        function,
+        extension,
+        line,
+        ..
+    } = inner
+        && crate::library::is_result_erased_member(extension.as_deref(), function.name.as_str())
+        && *line != 0
+    {
+        // The `getOrThrow` (or `getOrDefault`) of a `Result` is an inline body whose erased value is cast or unboxed at
+        // the return: kotlinc writes the call's line again at the return instruction, after the cast (`g` and `h` of
+        // probe `p1`, `a` of probe `p2`, row 15u39e12b1: `line 1: 0`, `line 1: 13` for `checkcast Number; intValue; ireturn`).
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitReturn
+        // The expansion's own entry, written at its cast, is moved to the return (kotlinc has the call's start and the return).
+        let mapped = code.map_line(*line);
+        if code.lines.len() >= 2 && code.last_line() == Some(mapped) {
+            code.lines.pop();
+        }
+        code.line_again(*line);
     } else if let Expr::And { left, right, .. } | Expr::Or { left, right, .. } = inner {
         // `a &&\n b.all {\n .. }` returns on the line where its right operand ends (derived from
         // kotlinc output: `HeadersKt.areSameHeadersAs`).
@@ -27299,7 +27391,7 @@ fn statement_after<'a>(
                 let slot = match reserved {
                     Some(slot) => slot,
                     // A wide `var` takes its slot after `maxLocals` (`place_captured_wide`).
-                    None if matches!(zero.as_str(), "J" | "D") => code.captured_wide_slot(),
+                    None if matches!(zero.as_str(), "J" | "D") => code.captured_wide_slot()?,
                     None => code.temporary(&zero),
                 };
                 // An `Int` or `Long` `var` initialized with zero keeps one store: kotlinc writes the zero store and the
@@ -34064,8 +34156,13 @@ fn safe_access_link<'a>(
             let mapped = code.map_line(access_line);
             code.line_mark(mapped);
         }
-        code.op(op::DUP);
-        code.insn(Insn::Jump(op::IFNULL, null));
+        // The value of a link of a chain is a non-null reference when its declared type is a non-null value class over
+        // one: only the receiver's own test is kept (derived from kotlinc output, row 15u39e10i9b2a).
+        if !(chained && receiver_descriptor.starts_with('L') && declared_non_null_value_link(link))
+        {
+            code.op(op::DUP);
+            code.insn(Insn::Jump(op::IFNULL, null));
+        }
     }
     // A smart cast of the receiver to a primitive (`Long?` to `Long`) is unboxed once it is not null.
     // A value class smart cast keeps the box (its access unboxes it, row 15u40k1c).
@@ -34159,7 +34256,7 @@ fn safe_access_link<'a>(
     // The first slot of the access's inlined lambda frame (the `let`'s parameter), if it has one.
     let lambda_frame_start = code.closed[closed_before.min(code.closed.len())..]
         .iter()
-        .map(|node| node.index as u16)
+        .filter_map(|node| u16::try_from(node.index).ok())
         .min();
     if chain_null.is_none() {
         code.chain_from_inline = false;
@@ -36240,5 +36337,85 @@ mod slot_tests {
         assert_eq!(code.next_slot(), 65_535);
         assert!(!code.slot_overflow);
         assert!(!code.finish(0).slot_overflow);
+    }
+
+    /// Row 15r44c7e2a: the placeholders of wide captured `var`s are `CAPTURED_WIDE_LIMIT` (256) slots from
+    /// `CAPTURED_WIDE_BASE`, and the 257th is an error, not a wrapped placeholder.
+    #[test]
+    fn captured_wide_placeholders_stop_at_the_limit() {
+        let mut code = Code::default();
+        let mut slots = Vec::new();
+        for _ in 0..CAPTURED_WIDE_LIMIT {
+            slots.push(code.captured_wide_slot().expect("within the limit"));
+        }
+        assert_eq!(slots.first(), Some(&CAPTURED_WIDE_BASE));
+        assert_eq!(slots.last(), Some(&0xFEFF));
+        assert!(
+            slots
+                .iter()
+                .all(|slot| is_captured_wide_slot(i32::from(*slot)))
+        );
+        let error = code.captured_wide_slot().expect_err("past the limit");
+        assert!(error.contains("row 15r44c7e2a"), "{error}");
+    }
+
+    /// Row 15r44c7e2a: `place_captured_wide` places the wide `var`s after `max_locals` and refuses a
+    /// placement past 65535 slots without the `u16` arithmetic that overflowed at 65534.
+    #[test]
+    fn placed_wide_captured_vars_stop_at_65535_slots() {
+        let placeholders = [CAPTURED_WIDE_BASE];
+        assert!(place_captured_wide(Vec::new(), Vec::new(), &[], 65_535).is_some());
+        let (insns, _) = place_captured_wide(
+            vec![Insn::Var(op::LSTORE, i32::from(CAPTURED_WIDE_BASE))],
+            Vec::new(),
+            &placeholders,
+            65_533,
+        )
+        .expect("the last wide slot ends at 65535");
+        assert!(matches!(insns[0], Insn::Var(op::LSTORE, 65_533)));
+        assert!(
+            place_captured_wide(Vec::new(), Vec::new(), &placeholders, 65_534).is_none(),
+            "a wide slot at 65534 needs a 65536th slot"
+        );
+        assert!(place_captured_wide(Vec::new(), Vec::new(), &placeholders, 65_535).is_none());
+    }
+
+    /// Row 15r44c7e2a: `holes_from` takes the frame base as a `u32`. A base past 65535 has no holes, where
+    /// the old `base as u16` (4464 here) found the hole at 4464.
+    #[test]
+    fn holes_from_does_not_wrap_the_base() {
+        let mut code = Code::default();
+        code.holes.push(4_464);
+        assert_eq!(code.holes_from(4_000), vec![4_464]);
+        assert!(code.holes_from(70_000).is_empty());
+    }
+
+    /// Row 15r44c7e2a: a scope closed at a node whose index is past 65535 does not remove the hole of the
+    /// slot it wraps to (`node.index as u16` made 65541 the slot 5).
+    #[test]
+    fn closing_a_scope_keeps_a_hole_of_a_wrapped_index() {
+        let mut code = Code::default();
+        code.holes.push(5);
+        let scope = code.open_scope();
+        code.open.push(LocalVariableNode {
+            name: "x".to_owned(),
+            descriptor: "I".to_owned(),
+            signature: None,
+            start: 0,
+            end: usize::MAX,
+            index: 65_541,
+        });
+        code.close_scope(scope, 0);
+        assert_eq!(code.holes, vec![5], "the hole of slot 5 stays");
+    }
+
+    /// Row 15r44c7e2a: `reserve_more` takes any count. A count past `u32` latches the overflow rather
+    /// than wrapping or panicking.
+    #[test]
+    fn reserving_a_huge_count_latches_the_overflow() {
+        let mut code = Code::default();
+        code.reserve_more(usize::MAX);
+        assert!(code.slot_overflow);
+        assert_eq!(code.next_slot(), 65_535);
     }
 }
