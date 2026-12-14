@@ -3362,11 +3362,9 @@ fn build_lambda_class<'a>(
             false,
         ));
     }
-    code.insn(Insn::Type(
-        op::CHECKCAST,
-        interface[1..interface.len() - 1].to_owned(),
-    ));
-    Ok(interface)
+    // The new object is passed as its class, not cast to its function interface (derived from kotlinc output, probe
+    // `d`: `Bus.subscribe` has `new Bus$subscribe$1; dup; aload_1; invokespecial; invokeinterface List.add`).
+    Ok(format!("L{name};"))
 }
 
 /// The generic signature of the supertype of a SAM conversion's class: the functional interface, raw, under the
@@ -3647,7 +3645,7 @@ pub fn inline_lambda_instance<'a>(
         return lambda_copy(code, facades, lambda, &owner_class, ordinal).map(Some);
     }
     let name = owner_class;
-    let interface = lambda_interface(lambda, &lambda.ty)?;
+    lambda_interface(lambda, &lambda.ty)?;
     let mut captured = Vec::new();
     for capture in &lambda.captures {
         let Capture::Local { id, .. } = capture else {
@@ -3683,9 +3681,8 @@ pub fn inline_lambda_instance<'a>(
             false,
         ));
     }
-    code.insn(Insn::Type(
-        op::CHECKCAST,
-        interface[1..interface.len() - 1].to_owned(),
-    ));
-    Ok(Some(interface))
+    // The new object is passed as its class: a lambda passed to a generic `add` is not cast to its function
+    // interface (derived from kotlinc output, probe `d`: `Bus.subscribe` has `new Bus$subscribe$1; dup; aload_1;
+    // invokespecial; invokeinterface List.add` with no `checkcast Function1`).
+    Ok(Some(format!("L{name};")))
 }

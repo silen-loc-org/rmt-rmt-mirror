@@ -8950,6 +8950,17 @@ fn lambda_inline_call_value_end(lambda: &Lambda<'_>) -> Option<u32> {
         {
             Some(if *end_line != 0 { *end_line } else { *line })
         }
+        // `Char.code` is an inline getter whose expansion is the receiver alone (`map { it.code }`): kotlinc
+        // ends the lambda with the same `nop` as for an inline call without lambdas (derived from kotlinc
+        // output, probe `a2` of row 15u43e; the upstream source was not fetched).
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            extension: Some(receiver),
+            line,
+            ..
+        } if symbol.name == "code" && code::descriptor(&receiver.ty()).is_ok_and(|d| d == "C") => {
+            Some(*line)
+        }
         _ => None,
     }
 }
@@ -10065,7 +10076,10 @@ fn inline_lambda_body<'a>(
                     line
                 }
             });
+            // A reference inlined as a lambda (`forEach(::println)`) writes no end `nop` of its own: kotlinc has one
+            // `nop` on the loop's line, which the library's pending `nop` gives (derived from kotlinc output, probe `a1`).
             if !returns
+                && !lambda.from_reference
                 && let Some(line) = end
                 && ((code.line_reset_at == Some(code.line_count()) && !branch_returns)
                     || code.last_line() != Some(line))
@@ -10539,7 +10553,17 @@ fn lambda_value<'a>(
     lambda: &Lambda<'a>,
     declared_result: Option<&str>,
 ) -> Result<String, String> {
-    let pushed = lambda_body_value(code, facades, lambda)?;
+    // The reference the lambda's value is coerced to, when it is one: an elvis tail is lowered as that reference
+    // (`compareBy { it.score ?: -1 }` with a `Comparable` result), not as its primitive type.
+    let elvis_wanted = match declared_result {
+        Some(declared) if declared.starts_with('L') && declared != OBJECT => {
+            Some(declared.to_owned())
+        }
+        _ => code::descriptor(&lambda.return_type)
+            .ok()
+            .filter(|d| d.starts_with('L') && d != OBJECT),
+    };
+    let pushed = lambda_body_value(code, facades, lambda, elvis_wanted.as_deref())?;
     // A `null` that the lambda returns is not cast: it is the null of the result, as kotlinc has it
     // (`ifEmpty { null }`).
     let returns_null = matches!(
@@ -10629,6 +10653,7 @@ fn lambda_body_value<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     lambda: &Lambda<'a>,
+    elvis_wanted: Option<&str>,
 ) -> Result<String, String> {
     match lambda.body.as_ref() {
         // An empty body is the `Unit` object, as the value of a lambda whose result is `Unit`.
@@ -10736,7 +10761,12 @@ fn lambda_body_value<'a>(
                 code.line(value.line());
             }
             code.statement_call = discarded_value(lambda, value);
-            let pushed = expression(code, facades, value);
+            let pushed = match (elvis_wanted, value) {
+                (Some(wanted), Expr::Elvis { .. }) => {
+                    crate::code::expression_returning(code, facades, value, wanted)
+                }
+                _ => expression(code, facades, value),
+            };
             code.statement_call = false;
             // A function value's call that ends a `Unit` lambda is coerced to `Unit` and discarded: its erased
             // `Object` is popped, not unboxed (`repeat(2) { step() }` with `val step = { tick(2) }`; derived from

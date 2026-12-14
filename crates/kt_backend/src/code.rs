@@ -23852,7 +23852,8 @@ fn instance_when<'a>(
                         // (operation 3 is `IS`; a reified `T` of a function compiled on its own is a marker and `Object`).
                         Some(ReifiedOperand::Marker(name)) => {
                             emit_reified_marker(code, 3, &name);
-                            code.insn(Insn::Type(op::INSTANCEOF, "java/lang/Object".to_owned()));
+                            let erased = reified_marker_erasure(code, facades, target);
+                            code.insn(Insn::Type(op::INSTANCEOF, erased));
                         }
                         Some(ReifiedOperand::Bound(argument)) if !is_nullable(&argument) => {
                             code.insn(Insn::Type(op::INSTANCEOF, bound_class(&argument)?));
@@ -24141,6 +24142,24 @@ pub fn expression_returning<'a>(
     {
         return elvis_value(code, facades, left, right, wanted, &own, None);
     }
+    // An elvis of a nullable primitive box (`it.score ?: -1` of `Int?`) returned as a reference supertype (a `Comparable`
+    // selector result) keeps each branch a reference: the box is cast on its path, the right value is boxed and cast
+    // after its computation (derived from kotlinc output, fixture cmpsel15u43c: `dup; ifnull; checkcast Comparable;
+    // goto; pop; iconst_m1; Integer.valueOf; checkcast Comparable`).
+    if let Expr::Elvis {
+        left, right, ty, ..
+    } = expr
+        && wanted.starts_with('L')
+        && wanted != OBJECT_DESCRIPTOR
+        && let Ok(own) = descriptor(ty)
+        && !own.starts_with('L')
+        && own != "V"
+        && descriptor(&left.ty()).is_ok_and(|d| d == crate::lambda::boxed(&own))
+        && wanted != crate::lambda::boxed(&own)
+        && !elvis_has_safe_left(expr)
+    {
+        return elvis_boxed_value(code, facades, left, right, wanted, &own);
+    }
     // A smart cast of a source class value to a subtype of the wanted supertype (`if (n is A) return n` in a function
     // of `N`) is read as its own value, with no `checkcast` back to the supertype. Derived from kotlinc output (probe
     // smartret15u41i5e: `pickOne` is `aload_0; areturn`, `pickLocal` is `astore_1; aload_1; areturn` for `val x: N = n`).
@@ -24302,6 +24321,65 @@ fn elvis_value<'a>(
     if outer_end.is_none() {
         code.mark(end);
     }
+    Ok(wanted.to_owned())
+}
+
+/// `left ?: right` of a nullable primitive box `left` (`Integer`) as a reference supertype `wanted`: the non-null box is
+/// cast on its path, the right primitive is boxed and cast after its computation, and the join has no cast. Derived from
+/// kotlinc output (fixture cmpsel15u43c, `compareBy { it.score ?: -1 }`, which kotlinc lowers as `dup; ifnull; checkcast;
+/// goto; pop; iconst_m1; valueOf; checkcast`).
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitWhen
+fn elvis_boxed_value<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    left: &Expr<'a>,
+    right: &Expr<'a>,
+    wanted: &str,
+    own: &str,
+) -> Result<String, String> {
+    let start = expr_start_line(left);
+    if start != 0 {
+        code.line(start);
+    }
+    let inside_condition = std::mem::replace(&mut code.inside_condition, true);
+    let lowered = expression(code, facades, left);
+    code.inside_condition = inside_condition;
+    let mut left_descriptor = lowered?;
+    // An erased left side (`dist[it]` of a `Map<String, Int>`, read as `Object`) is cast to its box first.
+    if left_descriptor == OBJECT_DESCRIPTOR {
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            crate::lambda::boxed(own)[1..]
+                .trim_end_matches(';')
+                .to_owned(),
+        ));
+        left_descriptor = crate::lambda::boxed(own);
+    }
+    if left_descriptor != crate::lambda::boxed(own) {
+        return Err(format!(
+            "line {}: an elvis whose left side is erased is not lowered yet",
+            left.line()
+        ));
+    }
+    if start != 0 {
+        code.line(start);
+    }
+    let null = code.new_label();
+    let end = code.new_label();
+    code.op(op::DUP);
+    code.insn(Insn::Jump(op::IFNULL, null));
+    crate::lambda::checkcast_result(code, &left_descriptor, wanted)?;
+    code.insn(Insn::Jump(op::GOTO, end));
+    code.mark(null);
+    code.op(op::POP);
+    if right.line() != 0 {
+        code.line(right.line());
+    }
+    let right_descriptor = expression(code, facades, right)?;
+    if !is_nothing(&right.ty()) {
+        crate::lambda::checkcast_result(code, &right_descriptor, wanted)?;
+    }
+    code.mark(end);
     Ok(wanted.to_owned())
 }
 
@@ -25823,7 +25901,8 @@ fn instance_test<'a>(
         // (operation 3 is `IS`, the marker names the parameter; `instanceof Object` stays until inlining).
         Some(ReifiedOperand::Marker(name)) => {
             emit_reified_marker(code, 3, &name);
-            code.insn(Insn::Type(op::INSTANCEOF, "java/lang/Object".to_owned()));
+            let erased = reified_marker_erasure(code, facades, target);
+            code.insn(Insn::Type(op::INSTANCEOF, erased));
             return Ok(());
         }
         // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:generateIsCheck
@@ -25902,6 +25981,35 @@ fn reified_operand(code: &Code<'_>, facades: &Module<'_>, target: &Type) -> Opti
         None if facades.is_reified(*id) => Some(ReifiedOperand::Marker(name_of(id))),
         None => None,
     }
+}
+
+/// The class of an `is` check on a marker-form reified type parameter. Inside a lambda's own class (a lambda of an
+/// inline function's body, not copied at a call) the parameter has no type argument, so the check tests its erasure:
+/// the first upper bound (`instanceof Event` for `E : Event`); elsewhere `Object`, which the inlining replaces.
+/// Derived from kotlinc output, probe `m6` (`Bus$subscribe$1.invoke`: `instanceof Event`).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:processReifyMarker
+fn reified_marker_erasure(code: &Code<'_>, facades: &Module<'_>, target: &Type) -> String {
+    let Type::Param { id, .. } = target else {
+        return "java/lang/Object".to_owned();
+    };
+    if !code.is_lambda || code.reified.iter().any(|(param, _)| param == id) {
+        return "java/lang/Object".to_owned();
+    }
+    facades
+        .type_param_bounds(*id)
+        .iter()
+        .find(|bound| {
+            matches!(
+                bound,
+                Type::Class {
+                    nullable: false,
+                    ..
+                }
+            )
+        })
+        .and_then(|bound| bound_class(bound).ok())
+        .filter(|class| class != "java/lang/Object")
+        .unwrap_or_else(|| "java/lang/Object".to_owned())
 }
 
 /// `reifiedOperationMarker(operation, name)`: the operation id (`AS` 1, `SAFE_AS` 2, `IS` 3), then the
