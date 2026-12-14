@@ -3968,8 +3968,11 @@ pub fn lower_function<'a>(
                     .any(unboxed_value))
             // A nullable value class result is not mangled; its signature is written only when its JVM result is
             // the underlying reference, not the boxed class (row 15u40k1d: `Handle?` over `Long` no, `Name?` over `String` yes).
+            // A nullable `kotlin.Result` is returned as its box (`Lkotlin/Result;`, the class itself), so it needs no
+            // signature (derived from kotlinc output, probe `k`: `fun <T> k(xs: List<Result<T>>): Result<T>?`, row 15u39c8a).
             || (crate::mangle::is_value(&symbol.return_type)
                 && match &symbol.return_type {
+                    kt_front::types::Type::Class { id, nullable: true, .. } if id.internal_name() == "kotlin/Result" => false,
                     kt_front::types::Type::Class { id, nullable: true, .. } => {
                         crate::code::value_class_underlying(id)
                             .is_some_and(|underlying| underlying.starts_with('L') || underlying.starts_with('['))

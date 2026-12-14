@@ -1702,13 +1702,28 @@ impl<'a> Module<'a> {
         let in_lambda = self.in_lambda_method.get();
         let mut members = self.members.borrow_mut();
         match members
-            .iter_mut()
-            .find(|(name, existing, _, _, _)| name == owner && *existing == member)
+            .iter()
+            .position(|(name, existing, _, _, _)| name == owner && *existing == member)
         {
-            Some((_, _, first, only_late, only_lambda)) => {
-                *first = (*first).min(line);
-                *only_late &= late;
-                *only_lambda &= in_lambda;
+            Some(index) => {
+                // A first use on an earlier line moves the member after the requests made before it: kotlinc
+                // visits the source in order, while rmt compiled a nested class first, so a tie on the line is
+                // broken by the request that set it (derived from kotlinc output, probe `p3`: `setCount` then
+                // `getCount` on the assignment's line, with a nested class's read on a later line).
+                let (_, _, first, only_late, only_lambda) = members.remove(index);
+                let moved = line < first && self.facades.iter().any(|facade| facade == owner);
+                let entry = (
+                    owner.to_owned(),
+                    member,
+                    first.min(line),
+                    only_late && late,
+                    only_lambda && in_lambda,
+                );
+                if moved {
+                    members.push(entry);
+                } else {
+                    members.insert(index, entry);
+                }
             }
             None => members.push((owner.to_owned(), member, line, late, in_lambda)),
         }

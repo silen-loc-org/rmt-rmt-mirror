@@ -612,6 +612,10 @@ pub struct Code<'a> {
     pub(crate) raw_generic_argument: Option<usize>,
     /// Whether the inline call being lowered is such an argument (`library::expand`).
     pub(crate) erased_result: bool,
+    /// The class of a nullable value class over a reference that an inline member's generic result is (`Email?` of
+    /// `Result<Email>.getOrNull()`): the expansion's cast is `checkcast Email; unbox-impl` null-safely, not a cast to
+    /// the underlying value (`library::expand`). Taken by that expansion.
+    pub(crate) nullable_value_result: Option<String>,
     /// Whether the inline call being lowered is the value of `println` (`erased_result` there writes no
     /// line again after the expansion: kotlinc has the line already).
     pub(crate) erased_println_result: bool,
@@ -5173,6 +5177,26 @@ pub fn expression<'a>(
     Ok(pushed)
 }
 
+/// Whether an inline call that returns a nullable `kotlin.Result` is lowered: `takeIf` of a non-null `Result`
+/// (`r.takeIf { it.isSuccess }`) and `firstOrNull` of a `List<Result<T>>`. kotlinc boxes the receiver with
+/// `Result.box-impl`, unboxes it into the lambda's `it`, and returns the box (derived from kotlinc output,
+/// `tests/fixtures/nullres15u39c8a`; `// Kotlin:` rule of the boxed receiver: `library.rs`, the inline parameter store).
+fn nullable_result_call_lowered(name: &str, receiver: Option<&Expr<'_>>) -> bool {
+    let Some(receiver) = receiver else {
+        return false;
+    };
+    match name {
+        "takeIf" => is_non_null_result(&receiver.ty()),
+        "firstOrNull" => matches!(
+            receiver.ty(),
+            Type::Class { id, args, .. }
+                if id.internal_name() == "kotlin/collections/List"
+                    && matches!(args.first(), Some(TypeArg::Type(_, element)) if is_non_null_result(element))
+        ),
+        _ => false,
+    }
+}
+
 fn expression_lowered<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -5180,12 +5204,45 @@ fn expression_lowered<'a>(
 ) -> Result<String, String> {
     // A nullable `kotlin.Result` that a call returns (`r.takeIf { .. }`) is boxed by kotlinc; rmt passes the unboxed
     // `Object`, which prints other bytes at run time. Refused until the nullable box is lowered (row 15u39c8).
-    if let Expr::Call { function, .. } = expr
+    // `takeIf` of a non-null `Result` and `firstOrNull` of a `List<Result>` are lowered (row 15u39c8a); other
+    // inline calls that return a nullable `Result` are not boxed yet (row 15u39c8).
+    if let Expr::Call {
+        function,
+        extension,
+        ..
+    } = expr
         && function.flags.inline
         && matches!(expr.ty(), kt_front::types::Type::Class { id, nullable: true, .. } if id.internal_name() == "kotlin/Result")
+        && !nullable_result_call_lowered(&function.name, extension.as_deref())
     {
         return Err(format!(
-            "line {}: a nullable `kotlin.Result` returned by a call is not boxed yet (row 15u39c8)",
+            "line {}: a nullable `kotlin.Result` returned by a call is not boxed yet (row 15u39c8a)",
+            expr.line()
+        ));
+    }
+    // A `getOrElse` with a primitive lambda inside another inline lambda (`xs.map { it.getOrElse { 9 } }`): the lambda's
+    // primitive value joins the erased value of the receiver on one path, with no box; the run fails with a
+    // VerifyError (pre-existing, found by the sweep `d04`). Refused until the join is boxed (row 15u39c8a2).
+    if let Expr::Call {
+        function,
+        args,
+        extension,
+        ..
+    } = expr
+        && function.flags.inline
+        && function.name == "getOrElse"
+        && extension.as_deref().is_some_and(|receiver| {
+            matches!(receiver.ty(), kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Result")
+        })
+        && code.inline_depth() > 0
+        && args.iter().any(|argument| {
+            matches!(argument, Argument::Value(Expr::Lambda(lambda))
+                if matches!(&lambda.return_type, kt_front::types::Type::Class { id, nullable: false, .. }
+                    if matches!(id.internal_name().as_str(), "kotlin/Int" | "kotlin/Long" | "kotlin/Double" | "kotlin/Boolean" | "kotlin/Char")))
+        })
+    {
+        return Err(format!(
+            "line {}: a `getOrElse` with a primitive lambda inside an inline lambda is not lowered yet (row 15u39c8a2)",
             expr.line()
         ));
     }
@@ -5523,18 +5580,23 @@ fn expression_value<'a>(
         && is_value_class_type(&receiver.ty())
         && matches!((&function.owner, receiver.ty()), (Owner::Class(class), Type::Class { id, .. }) if class == &id)
     {
-        // A `getOrNull` of a `Result` over a value class of the module returns the erased `T?`. Its reads are not
-        // lowered: a safe read (`getOrNull()?.raw`) lacks kotlinc's cast and unbox before the `null` test
-        // (`ClassCastException`), and a `val` initialised from it is cast to the underlying (`checkcast String`
-        // where kotlinc casts `Email`; derived from kotlinc output, probe `p3`, `p10`). Refused (row 15u39e10i9b).
-        if function.name == "getOrNull"
-            && crate::library::mentions_module_value_class(&receiver.ty())
-        {
-            return Err(format!(
-                "{}: getOrNull of a Result over a value class of the module is not boxed yet (row 15u39e10i9b)",
-                function.name
-            ));
-        }
+        // A `getOrNull` of a `Result` over a nullable value class of the module over a reference (`Email?`) gives the
+        // erased value: the expansion casts it to the class and unboxes it null-safely, as kotlinc does
+        // (`checkcast Email; dup; ifnull; unbox-impl; goto; pop; aconst_null`), so that the safe read and a `val`
+        // initialised from it see the underlying value. Derived from kotlinc output, probes `p1` to `p8` of row
+        // 15u39e10i9b. The class is taken by `library::expand` (`nullable_value_result`).
+        let nullable_value_result = match expr.ty() {
+            Type::Class {
+                id, nullable: true, ..
+            } if function.name == "getOrNull"
+                && is_module_value_class(&expr.ty())
+                && value_class_underlying(&id)
+                    .is_some_and(|underlying| underlying.starts_with('L')) =>
+            {
+                Some(id.internal_name())
+            }
+            _ => None,
+        };
         // An inline member of a library value class (`Result.getOrNull()`) is expanded from the
         // class's static `-impl` method, which takes the underlying value as its first parameter.
         if function.flags.inline
@@ -5577,6 +5639,7 @@ fn expression_value<'a>(
             {
                 code.call_result = descriptor(&expr.ty()).ok();
                 code.erased_result = erased_here;
+                code.nullable_value_result = nullable_value_result;
                 return crate::library::expand(
                     code,
                     facades,
@@ -8433,8 +8496,35 @@ fn expression_inner<'a>(
                 if matches!(function.origin, Origin::Java | Origin::Builtin) && mentions_type_param(&function.return_type))
                 && matches!(left.ty(), Type::Flexible(..));
             code.keep_generic_wrapper = generic_wrapper.then(|| std::ptr::from_ref(left.as_ref()) as usize);
+            // A platform `Int!`/`Long!` left (a Java call, or a platform local) with a primitive right of its own type
+            // (`Integer.getInteger("p") ?: 0`) keeps its wrapper, tested by `dup; ifnull` and unboxed where it is not null
+            // (derived from kotlinc output, probes `a` and `b` of row 15r35aq15f: `invokestatic getInteger; dup; ifnull;
+            // intValue; goto; pop; iconst_0`, and `aload_0; dup; ifnull; intValue; goto; pop; iconst_0` for a local).
+            let platform_call_left = matches!(left.as_ref(), Expr::Call { function, .. }
+                if matches!(function.origin, Origin::Java) && function.name != "valueOf")
+                && matches!(left.ty(), Type::Flexible(..));
+            let platform_local_left = matches!(left.as_ref(), Expr::GetLocal { id, .. }
+                if matches!(code.types.get(id), Some(Type::Flexible(..))));
+            let platform_primitive_elvis = (platform_call_left || platform_local_left)
+                && self::descriptor(&expr.ty()).is_ok_and(|wanted| !wanted.starts_with('L') && wanted != "V")
+                && self::descriptor(&left.ty()) == self::descriptor(&expr.ty())
+                && self::descriptor(&right.ty()) == self::descriptor(&expr.ty());
+            // A nullable value class read from a property declared as a type parameter (`nullable.first ?: "x"` of a
+            // `Pair<Ticket?, Seat?>`) with a reference elvis is the erased `Object` cast to its box: `checkcast Ticket;
+            // dup; ifnonnull`, with no `unbox-impl` (derived from kotlinc output, probe `e`, row 15r35aq15f).
+            let erased_value_class_left = matches!(left.as_ref(), Expr::GetProperty {
+                property: kt_front::fir::PropertyTarget::Property(symbol), safe: false, ..
+            } if matches!(symbol.ty, Type::Param { .. }))
+                && matches!(left.ty(), Type::Class { nullable: true, .. })
+                && is_module_value_class(&left.ty())
+                && self::descriptor(&expr.ty()).is_ok_and(|wanted| wanted.starts_with('L') || wanted.starts_with('['));
+            code.erased_argument = erased_value_class_left;
+            code.keep_platform_wrapper = platform_primitive_elvis && platform_local_left;
+            code.boxed_store = boxed_elvis || (platform_primitive_elvis && platform_call_left);
             let inside_condition = std::mem::replace(&mut code.inside_condition, true);
             let descriptor = expression(code, facades, left);
+            code.erased_argument = false;
+            code.keep_platform_wrapper = false;
             code.keep_generic_wrapper = None;
             code.boxed_store = false;
             code.inside_condition = inside_condition;
@@ -13420,17 +13510,10 @@ fn package_property<'a>(
         symbol.is_lateinit && symbol.visibility != kt_front::symbols::Visibility::Private;
     let computed = computed || lateinit_getter;
     // A `ReadWriteProperty` delegate (`Delegates.observable`) keeps its getter, which a private property has too (probe `rf`).
-    let interface = facades.is_interface_delegate(&facade, &symbol.name);
-    if interface
-        && symbol.visibility == kt_front::symbols::Visibility::Private
-        && code.owner != facade
-    {
-        return Err(format!(
-            "{}: a private top-level `Delegates` property read from another class is not lowered yet (row 15r44a1a2d1a)",
-            symbol.name
-        ));
-    }
-    if delegated && symbol.visibility == kt_front::symbols::Visibility::Private && !interface {
+    // A private `Delegates` property read from another class of its file is read through the same
+    // `access$getX` accessor as a private `Lazy` property (derived from kotlinc output, probe `cc`: the
+    // class's `bump` calls `MainKt.access$getCount()I`, and `main` calls `getLabel()` directly).
+    if delegated && symbol.visibility == kt_front::symbols::Visibility::Private {
         // A private delegated property is read through its private static getter `getX()` of the file
         // facade, which unwraps the `Lazy` field (derived from kotlinc output, probe `privlazy15r44a1a2d1b`:
         // kotlinc's `main` calls `getFixed()`, never the field). The facade's getter is written in
@@ -13964,20 +14047,31 @@ fn set_package_property<'a>(
     // before the accessors of the assigned value: it visits the assignment before its children, so
     // `count = count + 5` asks for `access$setCount$p` before `access$getCount$p` (fixture `accorder15r19q2`).
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/SyntheticAccessorLowering.kt:visitSetField
-    // A private `Delegates` property written from another class of its file needs kotlinc's `access$setX` (probe
-    // `cc`), which is not lowered: refused (row 15r44a1a2d1a).
-    if symbol.visibility == kt_front::symbols::Visibility::Private
+    // A private `Delegates` property written from another class of its file goes through the facade's
+    // `access$setX` (`Synthetic::StaticCall` of the private setter `setX(I)V`, its parameter `<set-?>`; derived
+    // from kotlinc output, probe `cc`: `MainKt.access$setCount(I)V` calls `setCount`, and it is requested before
+    // the value's accessors, as the `count + 1` of fixture `privdelegcls15r44a1a2d1a` shows).
+    let delegate_setter = symbol.visibility == kt_front::symbols::Visibility::Private
         && code.owner != facade
-        && facades.is_interface_delegate(&facade, &symbol.name)
-    {
-        return Err(format!(
-            "{}: a private top-level `Delegates` property written from another class is not lowered yet (row 15r44a1a2d1a)",
-            symbol.name
-        ));
+        && facades.is_interface_delegate(&facade, &symbol.name);
+    if delegate_setter {
+        facades.request_member_at(
+            &facade,
+            crate::access::Synthetic::StaticCall {
+                name: setter_name(&symbol.name),
+                descriptor: format!("({descriptor})V"),
+                names: vec!["<set-?>".to_owned()],
+            },
+            // The assignment's line orders the facade's members: a nested class read before this line
+            // would otherwise take the first place (derived from kotlinc output, probe `p3`: `setCount` then `getCount`).
+            line,
+            code.static_initializer,
+        );
     }
     let through_setter = file == code.file
         && symbol.visibility == kt_front::symbols::Visibility::Private
-        && code.owner != facade;
+        && code.owner != facade
+        && !delegate_setter;
     if through_setter {
         facades.request_member_at(
             &facade,
@@ -14007,7 +14101,15 @@ fn set_package_property<'a>(
     let delegated = symbol
         .declaration
         .is_some_and(|declaration| declaration.delegate.is_some());
-    if through_setter {
+    if delegate_setter {
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            facade,
+            crate::access::call_accessor(&setter_name(&symbol.name)),
+            format!("({descriptor})V"),
+            false,
+        ));
+    } else if through_setter {
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             facade,
@@ -26902,6 +27004,17 @@ fn statement_after<'a>(
             value: Some(value),
             line: declaration_line,
         } => {
+            // A local of a nullable `kotlin.Result` that an inline call returns is not lowered (its reads are not
+            // boxed yet; sweep `s15u39c8a`, `d04`, row 15u39c8a1).
+            if let Expr::Call { function, .. } = value
+                && function.flags.inline
+                && matches!(value.ty(), kt_front::types::Type::Class { id, nullable: true, .. } if id.internal_name() == "kotlin/Result")
+            {
+                return Err(format!(
+                    "line {}: a local of a nullable `kotlin.Result` from an inline call is not lowered yet (row 15u39c8a1)",
+                    value.line()
+                ));
+            }
             // Only a call's value: a constant initializer makes the `val` a smart cast to its type, so the cast is no
             // check (`val s: Any = "str"; s as String`, sweep `s75`).
             if code.val_locals.contains(id) && matches!(value, Expr::Call { .. }) {

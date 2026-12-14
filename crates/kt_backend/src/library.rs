@@ -4195,6 +4195,7 @@ fn expand_call<'a>(
     call_line: u32,
 ) -> Result<String, String> {
     let expected = code.call_result.take();
+    let nullable_value_result = code.nullable_value_result.take();
     let erased_argument = std::mem::take(&mut code.erased_inline_argument);
     let erased_result = std::mem::take(&mut code.erased_result);
     let erased_println = std::mem::take(&mut code.erased_println_result);
@@ -5726,15 +5727,24 @@ fn expand_call<'a>(
                             ..
                         }
                     );
+                // The receiver of a generic inline call that is a non-null `kotlin.Result` is stored boxed
+                // (row 15u39c8a): its slot holds a `Result`, not an erased `Object`.
+                let boxed_result_receiver = index == 0
+                    && receiver.is_some()
+                    && erasure == OBJECT
+                    && pushed == OBJECT
+                    && code::is_non_null_result(&value.ty());
                 source_of.insert(
                     slot_of[index],
                     if stored_erased {
                         ERASED_THIS.to_owned()
+                    } else if boxed_result_receiver {
+                        "Lkotlin/Result;".to_owned()
                     } else {
                         pushed.clone()
                     },
                 );
-                if pushed == OBJECT {
+                if pushed == OBJECT && !boxed_result_receiver {
                     erased_slots.insert(slot_of[index]);
                 }
                 // A primitive value given for an erased type parameter (`fold(0)`) is boxed into the
@@ -5757,6 +5767,12 @@ fn expand_call<'a>(
                 {
                     // A module value class given for an erased local is boxed by its `box-impl` (`fold(Qty(0))`:
                     // `constructor-impl; box-impl; astore`, derived from kotlinc output, probe `e10a`).
+                    code::box_for(code, &pushed, &value.ty());
+                    OBJECT.to_owned()
+                } else if boxed_result_receiver {
+                    // The receiver of a generic inline call that is a non-null `kotlin.Result` is boxed by its
+                    // `box-impl` where it is stored (`r.takeIf { }`: `aload; box-impl; astore`; derived from
+                    // kotlinc output, probe q4 of row 15u39c8a).
                     code::box_for(code, &pushed, &value.ty());
                     OBJECT.to_owned()
                 } else if !pushed.starts_with('L') && !pushed.starts_with('[') && erasure == OBJECT
@@ -8115,7 +8131,14 @@ fn expand_call<'a>(
     } else {
         result_cast.as_deref()
     };
-    if let Some(expected) = receiver_cast.as_deref().or(result_cast_used) {
+    if let (Some(class), None, Some(underlying)) =
+        (&nullable_value_result, &receiver_cast, result_cast_used)
+    {
+        // A nullable value class over a reference is cast to its class and unboxed null-safely (kotlinc's
+        // `checkcast Email; dup; ifnull; unbox-impl; goto; pop; aconst_null`; derived from kotlinc output, probe `p2`
+        // of row 15u39e10i9b).
+        crate::class::nullable_unbox(code, class, underlying);
+    } else if let Some(expected) = receiver_cast.as_deref().or(result_cast_used) {
         let class = if expected.starts_with('[') {
             expected.to_owned()
         } else {
