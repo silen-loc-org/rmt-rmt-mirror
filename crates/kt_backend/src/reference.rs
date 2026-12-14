@@ -2684,6 +2684,23 @@ pub fn lambda_class<'a>(
     build_lambda_class(code, facades, lambda, name, None, ordinal, true)
 }
 
+/// The class of a SAM conversion of a generic `fun interface` whose result is a value class over a reference
+/// (`Maker<Sku> { seed -> Sku(..) }`): kotlinc writes it as a class with `INSTANCE`, the mangled method
+/// (`make-2lwTowY`) and a bridge that boxes its result (derived from kotlinc output, probe `samref15u40c5a`).
+pub fn sam_value_class_instance<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    lambda: &Lambda<'a>,
+    number: u32,
+    ordinal: u32,
+) -> Result<String, String> {
+    let name = invented_name(code, lambda.local_number, &lambda.local_path).map_or_else(
+        || format!("{}${}${number}", code.owner, code.function_name),
+        |(name, _)| name,
+    );
+    build_lambda_class(code, facades, lambda, name, None, ordinal, false)
+}
+
 /// The class of a lambda whose result is `Nothing`, which kotlinc makes a class rather than an `invokedynamic`
 /// method: it is not public, and its interface is raw (no generic signature).
 pub fn nothing_lambda_class<'a>(
@@ -2961,7 +2978,8 @@ fn build_lambda_class<'a>(
     let mangled = crate::mangle::suffix(parameters.iter(), &ret);
     let value = mangled.is_some();
     if let Some(suffix) = &mangled {
-        invoke.name = format!("invoke-{suffix}");
+        // A SAM conversion's method is the SAM's name, mangled (`make-2lwTowY`, row 15u40c5a).
+        invoke.name = format!("{}-{suffix}", lambda_method(lambda));
         invoke.signature = None;
         let unboxed: Vec<Option<String>> = parameters
             .iter()
@@ -2976,15 +2994,35 @@ fn build_lambda_class<'a>(
             .collect();
         let invoke_name = invoke.name.clone();
         methods.push(invoke);
-        methods.push(crate::class::function_bridge_named(
-            &name,
-            code.current_call_line.unwrap_or(lambda.line),
-            &erased,
-            (&invoke_name, &method_descriptor),
-            &descriptors,
-            &unboxed,
-            crate::mangle::is_value(&ret).then_some(&ret),
-        )?);
+        match &lambda.sam {
+            // A SAM conversion's bridge has the SAM's name and erased parameters (`make(I)Object`), and boxes its
+            // value class result (`box-impl`), as the bridge of an override does (derived from kotlinc output, probe
+            // `samref15u40c5a`).
+            Some((_, sam)) => methods.push(crate::class::override_bridge_with(
+                &name,
+                lambda.line,
+                &lambda_method(lambda),
+                &invoke_name,
+                &erased,
+                &method_descriptor,
+                &sam.params
+                    .iter()
+                    .map(|p| p.name.clone())
+                    .collect::<Vec<_>>(),
+                false,
+                &unboxed,
+                crate::mangle::is_value(&ret).then_some(&ret),
+            )?),
+            None => methods.push(crate::class::function_bridge_named(
+                &name,
+                code.current_call_line.unwrap_or(lambda.line),
+                &erased,
+                (&invoke_name, &method_descriptor),
+                &descriptors,
+                &unboxed,
+                crate::mangle::is_value(&ret).then_some(&ret),
+            )?),
+        }
     } else {
         methods.push(invoke);
         if erased != method_descriptor {
@@ -3227,11 +3265,23 @@ fn build_lambda_class<'a>(
             Vec::new()
         },
         fields: if singleton {
+            // A SAM conversion's class with the functional interface's type parameters is generic, so its `INSTANCE`
+            // has the class as its generic type (`LMainKt$main$m$1<TT;>;`; derived from kotlinc output, probe `samref15u40c5a`).
+            let instance_signature = lambda.sam.as_ref().and_then(|(owner, _)| {
+                let scope = facades.class_type_scope(&owner.internal_name());
+                (!scope.is_empty()).then(|| {
+                    let arguments: String = scope
+                        .iter()
+                        .map(|(_, param)| format!("T{param};"))
+                        .collect();
+                    format!("L{name}<{arguments}>;")
+                })
+            });
             vec![FieldNode {
                 access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
                 name: "INSTANCE".to_owned(),
                 descriptor: format!("L{name};"),
-                signature: None,
+                signature: instance_signature,
                 constant: None,
                 visible_annotations: Vec::new(),
                 invisible_annotations: Vec::new(),

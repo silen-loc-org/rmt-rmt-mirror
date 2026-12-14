@@ -646,6 +646,21 @@ pub(crate) fn lower_body<'a>(
 /// The result of a function value's call returned as its wrapper (`{ l(x) }` of a class lambda whose
 /// `invoke` returns `Integer`) is kept boxed: kotlinc does not unbox it to box it again, it casts the
 /// `Object` the call returns to the wrapper (derived from kotlinc output, probe `k1`).
+/// The internal name of a nullable value class of the module over a reference (`Email?` over `String`), whose value is
+/// the underlying `null`-or-value on the stack.
+fn nullable_module_value_class(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Class {
+            id, nullable: true, ..
+        } if code::module_value_class_underlying(&id.internal_name())
+            .is_some_and(|d| d.starts_with('L')) =>
+        {
+            Some(id.internal_name())
+        }
+        _ => None,
+    }
+}
+
 /// A non-null `kotlin.Result` that a lambda returns is boxed by its `box-impl`: the lambda's method hands the boxed
 /// `Result` to its caller, as kotlinc's lambda methods return `kotlin.Result` (`{ s -> mk(s) }` as `(String) -> Result<String>` returns the boxed `Result`; derived from kotlinc
 /// output, probe `c5_orDefault`: `orDefault$lambda$0` returns `kotlin.Result`, and its value is boxed).
@@ -668,6 +683,14 @@ fn box_lambda_result<'a>(
         // A value class over a primitive that a lambda returns as an `Object` is boxed by its `box-impl`, not by its
         // wrapper (`{ it }` for `(Qty) -> Any` returns `Qty`; derived from kotlinc output, probe `u1`).
         crate::code::box_for(code, &pushed, &value.ty())
+    } else if (wanted == "Ljava/lang/Object;"
+        || nullable_module_value_class(&value.ty())
+            .is_some_and(|class| wanted == format!("L{class};")))
+        && crate::code::nullable_reference_value_class(&value.ty(), &pushed)
+    {
+        // A nullable value class over a reference that a lambda returns as an `Object` (`{ it?.email }` of `Email?`) is
+        // boxed null-safely, `dup; ifnull; box-impl; goto; pop; aconst_null` (derived from kotlinc output, probe `p3`).
+        crate::code::box_checked(code, &pushed, &value.ty())
     } else {
         pushed
     }
@@ -1028,6 +1051,19 @@ fn lambda_with<'a>(
     {
         return crate::reference::nothing_lambda_class(code, facades, lambda, number, ordinal);
     }
+    // A SAM conversion of a generic `fun interface` whose result is a value class over a reference is a class
+    // too (row 15u40c5a; derived from kotlinc output, probes `samref15u40c5a`, capturing and nested in an inline
+    // lambda: byte-identical). A primitive underlying (`Qty`) stays the indy with the box in its method (row 15u40c5).
+    let value_sam_result = lambda
+        .sam
+        .as_ref()
+        .is_some_and(|(_, sam)| returns_type_parameter(&sam.return_type))
+        && code::is_module_value_class(&ret)
+        && code::primitive_value_class_box(&ret).is_none()
+        && code::is_value_class_type(&ret);
+    if value_sam_result {
+        return crate::reference::sam_value_class_instance(code, facades, lambda, number, ordinal);
+    }
     let outer_this = outer_this_capture(code, lambda);
     let mut captured_descriptors = Vec::new();
     for capture in &lambda.captures {
@@ -1218,21 +1254,6 @@ fn lambda_with<'a>(
         .sam
         .as_ref()
         .is_some_and(|(_, sam)| returns_type_parameter(&sam.return_type));
-    // A value class of the module returned for the SAM's type parameter (`Maker<Name> { Name("m") }` of
-    // `fun interface Maker<T> { fun make(seed: Int): T }`) must leave boxed, as the call site reads it with
-    // `checkcast Name; unbox-impl`; the method returned the underlying `String` (ClassCastException). Refused
-    // (row 15u40c5a: kotlinc writes a class with `make-<hash>` and a `box-impl` bridge; derived from kotlinc output).
-    // A primitive underlying (`Qty`) is the box in the method, as a lambda's result (row 15u40c5).
-    if generic_sam_result
-        && code::is_module_value_class(&ret)
-        && code::primitive_value_class_box(&ret).is_none()
-        && code::is_value_class_type(&ret)
-    {
-        return Err(format!(
-            "{}: a SAM lambda that returns a value class over a reference for a type parameter is not lowered yet (row 15u40c5a)",
-            code.function_name
-        ));
-    }
     // A SAM method (not generic) that returns `kotlin.Result` is mangled (`h-IoAF18A`): its implementation
     // returns the underlying value, as kotlinc writes it (derived from kotlinc output, probe `p9`).
     let mangled_sam_result = !generic_sam_result
@@ -1247,6 +1268,13 @@ fn lambda_with<'a>(
         class_descriptor
     } else if mangled_sam_result {
         "Ljava/lang/Object;".to_owned()
+    } else if let Some(class) = nullable_module_value_class(&ret) {
+        // A nullable value class of the module over a reference (`{ it?.email }` of `Email?`) is returned as its box
+        // (null or the box), so the implementation hands `Email` to the SAM's `Object` return; the underlying `String`
+        // would reach the caller unboxed (`a`, not `Email(raw=a)`). Derived from kotlinc output, probe `p3`, row
+        // 15u39e10i9b2. kotlinc returns `String` from `invoke-<hash>` and boxes it in its `invoke` bridge; rmt returns
+        // the box from the implementation (same output, other bytes).
+        format!("L{class};")
     } else if generic_sam_result || boxed_result {
         boxed(&lambda_return(&ret)?)
     } else {
@@ -2029,6 +2057,31 @@ pub fn invoke<'a>(
             format!("(){underlying}"),
             false,
         ));
+        return Ok(underlying);
+    }
+    // A nullable value class of the module over a reference comes back as its box or `null`: `checkcast Email; dup;
+    // ifnull; unbox-impl; goto; pop; aconst_null`, the underlying value on both paths (derived from kotlinc output,
+    // row 15u39e10i9b2: `f(o)` of `(Order?) -> Email?` is a `checkcast` of the `Object`, not of `String`).
+    if let Some(class) = nullable_module_value_class(&ret)
+        && let Some(underlying) = code::module_value_class_underlying(&class)
+    {
+        let null = code.new_label();
+        let end = code.new_label();
+        code.insn(Insn::Type(op::CHECKCAST, class.clone()));
+        code.op(op::DUP);
+        code.insn(Insn::Jump(op::IFNULL, null));
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            class.clone(),
+            "unbox-impl".to_owned(),
+            format!("(){underlying}"),
+            false,
+        ));
+        code.insn(Insn::Jump(op::GOTO, end));
+        code.mark(null);
+        code.op(op::POP);
+        code.op(op::ACONST_NULL);
+        code.mark(end);
         return Ok(underlying);
     }
     unbox_result(code, &result)

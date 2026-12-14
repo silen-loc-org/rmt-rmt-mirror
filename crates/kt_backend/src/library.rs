@@ -3448,6 +3448,20 @@ fn scan_boxes(
             _ => None,
         })
         .collect();
+    // A label that a jump before it goes to (the join of a lambda's value and an erased value of another path):
+    // the stack there is merged with the other path's value, which is no box, so no box before it is removed with
+    // its unboxing (derived from kotlinc output, probe `inner15u39c8a2`: `valueOf; checkcast Number; intValue` after
+    // the join of `getOrElse`'s lambda keeps the box).
+    let join_targets: HashSet<usize> = insns
+        .iter()
+        .enumerate()
+        .filter_map(|(position, insn)| match insn {
+            Insn::Jump(_, target) if label_at.get(target).is_some_and(|at| *at > position) => {
+                Some(*target)
+            }
+            _ => None,
+        })
+        .collect();
     let mut stored_since_label: HashSet<i32> = HashSet::new();
     let mut index = 0;
     while index < insns.len() {
@@ -3455,6 +3469,33 @@ fn scan_boxes(
             Insn::Label(label) => {
                 if loop_heads.contains(label) {
                     stored_since_label.clear();
+                }
+                // The stack is only a join when the code before the label falls into it: after a `goto`, a return or
+                // an `athrow` the stack here is the jump's, which the linear scan does not follow.
+                let falls_in = insns[..index]
+                    .iter()
+                    .rev()
+                    .find(|insn| !matches!(insn, Insn::Label(_)))
+                    .is_some_and(|insn| {
+                        !matches!(insn, Insn::Jump(op::GOTO, _))
+                            && !matches!(insn, Insn::Op(opcode) if (op::IRETURN..=op::RETURN).contains(opcode) || *opcode == op::ATHROW)
+                    });
+                if join_targets.contains(label) && falls_in {
+                    // The box just before the join (`valueOf; L: checkcast Number; intValue`) keeps its `valueOf`:
+                    // the other path brings the erased value, so the unboxing after the join is not removed with it.
+                    let direct = insns[..index]
+                        .iter()
+                        .rposition(|insn| !matches!(insn, Insn::Label(_)));
+                    for entry in stack.iter_mut() {
+                        if let Some((_, origin)) = *entry
+                            && origin != usize::MAX
+                            && Some(origin) == direct
+                        {
+                            scan.removed[origin] = false;
+                            scan.boxes = scan.boxes.saturating_sub(1);
+                            *entry = None;
+                        }
+                    }
                 }
             }
             Insn::Op(opcode) => match *opcode {
@@ -3976,7 +4017,9 @@ pub fn expand<'a>(
             );
         }
         if mentions_any
-            && !(mentioned.iter().all(lifted_position) && lifted_function(function.name.as_str()))
+            && !(mentioned.iter().all(lifted_position)
+                && (lifted_function(function.name.as_str())
+                    || unboxed_result_class(receiver, function.name.as_str()).is_some()))
         {
             return Err(format!(
                 "{}: an inline library call over a value class of the module is not boxed yet (row 15u39e10i, 15u39e10a2b1, 15u39e10a2b1g)",
@@ -4055,6 +4098,35 @@ const LIFTED_FUNCTIONS: &[&str] = &[
     "recover",
     "all",
 ];
+
+/// The value class of the module that `Result<Email>.getOrThrow()` and `getOrDefault(..)` return: a non-null value
+/// class over a reference (`Email(val raw: String)`). The erased value is cast to the class and unboxed, as kotlinc
+/// does (`checkcast Email; unbox-impl`; derived from kotlinc output, probe `p1` of row 15u39e10i9c). A primitive
+/// underlying (`Qty(val units: Int)`) and a nullable class are not lowered.
+fn unboxed_result_class(receiver: Option<&Expr<'_>>, name: &str) -> Option<(String, String)> {
+    if !matches!(name, "getOrThrow" | "getOrDefault") {
+        return None;
+    }
+    let Type::Class { id, args, .. } = receiver?.ty() else {
+        return None;
+    };
+    if id.internal_name() != "kotlin/Result" {
+        return None;
+    }
+    let [kt_front::types::TypeArg::Type(_, value)] = args.as_slice() else {
+        return None;
+    };
+    match value {
+        Type::Class {
+            id: class,
+            nullable: false,
+            ..
+        } if code::is_module_value_class(value) => code::value_class_underlying(class)
+            .filter(|underlying| underlying.starts_with('L'))
+            .map(|underlying| (class.internal_name(), underlying)),
+        _ => None,
+    }
+}
 
 /// Whether a lambda returns a value class of the module over a primitive (`{ acc, q -> Qty(..) }` of `fold`).
 fn lambda_returns_primitive_value_class(lambda: &Lambda<'_>) -> bool {
@@ -4196,6 +4268,7 @@ fn expand_call<'a>(
 ) -> Result<String, String> {
     let expected = code.call_result.take();
     let nullable_value_result = code.nullable_value_result.take();
+    let unboxed_result = unboxed_result_class(receiver, function.name.as_str());
     let erased_argument = std::mem::take(&mut code.erased_inline_argument);
     let erased_result = std::mem::take(&mut code.erased_result);
     let erased_println = std::mem::take(&mut code.erased_println_result);
@@ -8138,6 +8211,19 @@ fn expand_call<'a>(
         // `checkcast Email; dup; ifnull; unbox-impl; goto; pop; aconst_null`; derived from kotlinc output, probe `p2`
         // of row 15u39e10i9b).
         crate::class::nullable_unbox(code, class, underlying);
+    } else if let (Some((class, underlying)), None, Some(_)) =
+        (&unboxed_result, &receiver_cast, result_cast_used)
+    {
+        // The erased value is cast to the class and unboxed (`checkcast Email; unbox-impl`, derived from kotlinc
+        // output, probe `p1` of row 15u39e10i9c).
+        code.insn(Insn::Type(op::CHECKCAST, class.clone()));
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            class.clone(),
+            "unbox-impl".to_owned(),
+            format!("(){underlying}"),
+            false,
+        ));
     } else if let Some(expected) = receiver_cast.as_deref().or(result_cast_used) {
         let class = if expected.starts_with('[') {
             expected.to_owned()
@@ -8270,6 +8356,36 @@ fn expand_call<'a>(
         return Ok("V".to_owned());
     }
     // The value of a generic result that is kept unboxed has the type the call is expected to have.
+    // A merged primitive value of a call inside an inline lambda (`xs.map { it.getOrElse { 9 } }`): the lambda's
+    // box and the erased value of the receiver join, and the call's `Int` is unboxed after the join, before the
+    // enclosing lambda boxes it again (derived from kotlinc output, probe `inner15u39c8a2`: `valueOf; checkcast
+    // Number; intValue; nop; valueOf`). Outside a lambda the caller unboxes it (`top15u39c8a2`).
+    if merges_values
+        && lambda_value
+        && result == OBJECT
+        && receiver_cast.is_none()
+        && result_cast.is_none()
+        && !code.in_reference
+        && code.inline_lambda_depth > 0
+        && let Some(kind @ ("I" | "J" | "D" | "Z" | "C")) = expected.as_deref()
+    {
+        let kind_char = kind.chars().next().unwrap_or('I');
+        let (accessor, accessor_desc) = unbox_accessor(kind_char);
+        let owner = match kind_char {
+            'Z' => "java/lang/Boolean",
+            'C' => "java/lang/Character",
+            _ => "java/lang/Number",
+        };
+        code.insn(Insn::Type(op::CHECKCAST, owner.to_owned()));
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            owner.to_owned(),
+            accessor.to_owned(),
+            accessor_desc.to_owned(),
+            false,
+        ));
+        return Ok(kind.to_owned());
+    }
     if let Some(kind) = trailing_unbox {
         return Ok(kind.to_owned());
     }

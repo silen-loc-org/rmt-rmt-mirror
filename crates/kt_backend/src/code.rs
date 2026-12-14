@@ -5220,32 +5220,6 @@ fn expression_lowered<'a>(
             expr.line()
         ));
     }
-    // A `getOrElse` with a primitive lambda inside another inline lambda (`xs.map { it.getOrElse { 9 } }`): the lambda's
-    // primitive value joins the erased value of the receiver on one path, with no box; the run fails with a
-    // VerifyError (pre-existing, found by the sweep `d04`). Refused until the join is boxed (row 15u39c8a2).
-    if let Expr::Call {
-        function,
-        args,
-        extension,
-        ..
-    } = expr
-        && function.flags.inline
-        && function.name == "getOrElse"
-        && extension.as_deref().is_some_and(|receiver| {
-            matches!(receiver.ty(), kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Result")
-        })
-        && code.inline_depth() > 0
-        && args.iter().any(|argument| {
-            matches!(argument, Argument::Value(Expr::Lambda(lambda))
-                if matches!(&lambda.return_type, kt_front::types::Type::Class { id, nullable: false, .. }
-                    if matches!(id.internal_name().as_str(), "kotlin/Int" | "kotlin/Long" | "kotlin/Double" | "kotlin/Boolean" | "kotlin/Char")))
-        })
-    {
-        return Err(format!(
-            "line {}: a `getOrElse` with a primitive lambda inside an inline lambda is not lowered yet (row 15u39c8a2)",
-            expr.line()
-        ));
-    }
     // A `kotlin.Result` returned by an inline generic call whose lambda returns a `Result` into a container
     // (`listOf(1).map { r }`): kotlinc boxes it where the container takes it, which is not lowered yet (row 15u39c6).
     // `map` is lowered: its lambda's `Result` is boxed where `Collection.add` takes it (row 15u39c6, `library.rs`).
@@ -24509,6 +24483,13 @@ fn unbox_wrapper<'a>(code: &mut Code<'a>, wanted: &str) -> String {
     wanted.to_owned()
 }
 
+/// Whether `ty` is a nullable value class over a reference whose underlying `pushed` is on the stack: such a value is
+/// the underlying `null`-or-value, not a box (see `box_checked`).
+pub(crate) fn nullable_reference_value_class(ty: &Type, pushed: &str) -> bool {
+    matches!(ty, Type::Class { id, nullable: true, .. }
+        if value_class_underlying(id).as_deref() == Some(pushed) && pushed.starts_with('L'))
+}
+
 /// `box_for` of a value at a site that may be nullable: a nullable value class over a reference is `null` or the
 /// underlying value, and only the value is boxed (`dup; ifnull; box-impl; goto; pop; aconst_null`; derived from kotlinc
 /// output, probe grid, row 15u40f). Other values are boxed by `box_for`.
@@ -34067,9 +34048,15 @@ fn safe_access_link<'a>(
         result = crate::lambda::unbox_result(code, &wanted)?;
     }
     if chain_null.is_some() && result != "V" {
+        // A link of a chain over a nullable value class of a reference (`it?.email?.let { }`) passes its underlying value
+        // on, not a box: kotlinc keeps the `getEmail` result in a `String?` temporary (probe `p15`, row 15u39e10i9b3).
         // A value class over a primitive is boxed by its `box-impl` (`e?.id` of `EventId` over `Long`), not by the
         // wrapper (derived from kotlinc output, probe `p40`).
-        let result = box_for(code, &result, &plain.ty());
+        let result = if nullable_reference_value_class(&plain.ty(), &result) {
+            result
+        } else {
+            box_for(code, &result, &plain.ty())
+        };
         // The next link's temporary is stored on this link's line, written again after an inline
         // call's expansion (derived from kotlinc output).
         // After a plain call the line is the current one already: kotlinc's mark is deduplicated.
@@ -34138,9 +34125,18 @@ fn safe_access_link<'a>(
         _ => None,
     };
     let Some(fallback) = fallback else {
+        // A nullable value class over a reference (`o?.email` of `Email?` over `String`) is its underlying value on
+        // both paths: kotlinc has `getEmail; goto` with `aconst_null` on the null path and no `box-impl`, the
+        // value is boxed where a consumer wants the box (`show(o): Email? = o?.email` is `areturn` of `String`;
+        // derived from kotlinc output, probe `p9`, row 15u39e10i9b2).
         // A value class over a primitive is boxed by its `box-impl` (`e?.id` of `EventId` over `Long`), not by the
         // wrapper (derived from kotlinc output, probe `p40`).
-        let result = box_for(code, &result, &plain.ty());
+        let result =
+            if result.starts_with('L') && nullable_reference_value_class(&plain.ty(), &result) {
+                result
+            } else {
+                box_for(code, &result, &plain.ty())
+            };
         // The inline call's line is written again after its expansion, at the jump over the null
         // path, even when it is the last line (`this?.let { it.trim() }`; derived from kotlinc output).
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:markLineNumberAfterInlineIfNeeded

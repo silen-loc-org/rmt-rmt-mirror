@@ -11246,7 +11246,7 @@ pub(crate) fn nullable_unbox(code: &mut Code<'_>, value: &str, underlying: &str)
 /// override's parameter `i` (unboxed by `checkcast; unbox-impl`), and `boxed_result` is the value class result, boxed by
 /// `box-impl`. Derived from kotlinc 2.4.21 output (fixture `bridge15u40c`).
 #[allow(clippy::too_many_arguments)]
-fn override_bridge_with(
+pub(crate) fn override_bridge_with(
     class: &str,
     line: u32,
     name: &str,
