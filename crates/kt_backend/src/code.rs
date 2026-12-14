@@ -891,6 +891,9 @@ pub struct Code<'a> {
     /// Whether the code being lowered is the body of a reference to a function, which an inline
     /// expansion inside it does not end with a `nop`.
     pub(crate) in_reference: bool,
+    /// Whether the lambda being lowered implements a SAM whose method returns `kotlin.Result` (mangled, `h-IoAF18A`):
+    /// its method returns the underlying value, which is not boxed (derived from kotlinc output, probe `p9`).
+    pub(crate) sam_mangled_result: bool,
     /// Whether the code being lowered is the body of a public inline function, whose reference classes
     /// are public, so that a call site in another class can use them.
     pub(crate) public_inline: bool,
@@ -2826,6 +2829,7 @@ impl<'a> Code<'a> {
             is_lambda: true,
             types: self.types.clone(),
             shared_locals: self.shared_locals.clone(),
+            lateinit_locals: self.lateinit_locals.clone(),
             names: self.names.clone(),
             this_class: self.this_class.clone(),
             outer_field: self.outer_field.clone(),
@@ -4706,7 +4710,7 @@ pub fn method_name(function: &FunctionSymbol<'_>) -> String {
         (Owner::Class(_), Origin::Source { .. }) => function.return_type.clone(),
         _ => Type::unit(),
     };
-    let mut name = match crate::mangle::suffix(
+    let mut name = match crate::mangle::member_suffix(
         function
             .receiver
             .iter()
@@ -4937,6 +4941,13 @@ pub fn descriptor(ty: &Type) -> Result<String, String> {
         {
             Ok(value_class_underlying(id).unwrap_or_default())
         }
+        // A nullable value class of the module over a primitive (`EventId?` over `Long`) is its box, `LEventId;`: a
+        // `null` is a `null` reference (derived from kotlinc output, probe `p11`: `e?.id` is `box-impl`, `pick` returns `LEventId;`).
+        Type::Class {
+            id, nullable: true, ..
+        } if VALUE_CLASSES.with(|table| table.borrow().contains_key(&id.internal_name())) => {
+            Ok(format!("L{};", id.internal_name()))
+        }
         // A function type of reflection (`KFunction1<CT, String>`) is `KFunction` in the class file, as kotlinc writes it.
         Type::Class { id, .. } if is_reflect_function(id) => {
             Ok("Lkotlin/reflect/KFunction;".to_owned())
@@ -5156,8 +5167,10 @@ fn expression_lowered<'a>(
     }
     // A `kotlin.Result` returned by an inline generic call whose lambda returns a `Result` into a container
     // (`listOf(1).map { r }`): kotlinc boxes it where the container takes it, which is not lowered yet (row 15u39c6).
+    // `map` is lowered: its lambda's `Result` is boxed where `Collection.add` takes it (row 15u39c6, `library.rs`).
     if let Expr::Call { function, args, .. } = expr
         && function.flags.inline
+        && function.name != "map"
         && matches!(&function.return_type, kt_front::types::Type::Class { id, .. } if id.internal_name() != "kotlin/Result")
         && mentions_type_param(&function.return_type)
         && args.iter().any(|argument| {
@@ -5588,6 +5601,21 @@ fn expression_value<'a>(
             && matches!(function.owner, Owner::Package { .. })
             && function.receiver.is_some()
     };
+    // A library extension whose receiver is an erased type parameter (`a.to(b)`, `TuplesKt.to`) takes a value class
+    // receiver boxed by its `box-impl` (`call_static_extension`), as kotlinc does (derived from kotlinc output, probe
+    // q1 of row 15u40f2a).
+    let erased_library_extension =
+        |dispatch: &Option<Box<Expr<'a>>>, function: &FunctionSymbol<'a>| {
+            dispatch.is_none()
+                && matches!(
+                    function.owner,
+                    Owner::Package {
+                        facade: Some(_),
+                        ..
+                    }
+                )
+                && matches!(function.receiver, Some(Type::Param { .. }))
+        };
     if let Expr::Call {
         dispatch,
         extension,
@@ -5597,6 +5625,7 @@ fn expression_value<'a>(
         && !function.flags.inline
         && !library_extension(dispatch, extension, function)
         && !source_extension(dispatch, function)
+        && !erased_library_extension(dispatch, function)
         && [dispatch, extension]
             .into_iter()
             .flatten()
@@ -5808,6 +5837,22 @@ fn expression_value<'a>(
         let erased_comparable = pushed.starts_with('L')
             && pushed != OBJECT_DESCRIPTOR
             && matches!(expr, Expr::Call { function, .. } if matches!(function.return_type, Type::Param { .. }));
+        // A nullable value class over a primitive (`Pct?`) read from an erased `Object` stays its box: it is cast only,
+        // and the reader unboxes it where it is not null (`checkcast Pct; dup; ifnull; unbox-impl` in a safe read,
+        // `pm[k]?.value`; derived from kotlinc output, probe q1 of row 15u40f2a).
+        if pushed == OBJECT_DESCRIPTOR
+            && code.println_call != std::ptr::from_ref(expr) as usize
+            && code.template_part != std::ptr::from_ref(expr) as usize
+            && matches!(expr, Expr::Call { .. })
+            && let Type::Class {
+                id, nullable: true, ..
+            } = &value_ty
+            && is_module_value_class(&value_ty)
+            && value_class_underlying(id).is_some_and(|u| !u.starts_with(['L', '[']))
+        {
+            code.insn(Insn::Type(op::CHECKCAST, id.internal_name()));
+            return Ok(format!("L{};", id.internal_name()));
+        }
         if (is_primitive_value_class(&value_ty) || reference_value_class)
             && erased_comparable
             && code.println_call != std::ptr::from_ref(expr) as usize
@@ -6318,7 +6363,11 @@ fn expression_inner<'a>(
                 })
                 && matches!(primitive.as_str(), "I" | "J" | "D" | "F" | "C" | "Z")
             {
-                expression(code, facades, receiver)?;
+                let pushed = expression(code, facades, receiver)?;
+                // An erased generic read of a primitive type (`it.value` of a `Step<Int>`) is unboxed through `Number`
+                // before `String.valueOf(I)`, as kotlinc has it (derived from kotlinc output, probe `st`: `checkcast
+                // Number; intValue; String.valueOf(I)`). Without it the verifier sees an `Object` (sweep `d05`).
+                unbox_erased_part(code, receiver, pushed, &primitive)?;
                 // kotlinc writes the `String.valueOf` call on its own line after an inlined `also` receiver (row 15u36o2c).
                 if matches!(receiver.as_ref(), Expr::Call { function: f, .. } if f.name == "also" && f.flags.inline) {
                     code.line_again(expr.line());
@@ -8192,17 +8241,9 @@ fn expression_inner<'a>(
             ..
         } => safe_property_with(code, facades, property, receiver, ty, *line, None),
         // A nullable value class over a reference (`Sku?` is its `String`) whose elvis is another reference type
-        // (`v ?: "n"` of `Any`) is boxed on the non-null path before the join, as kotlinc does (`dup; ifnull; box-impl;
-        // goto; pop; ldc`). Not lowered yet (row 15u40f2).
-        Expr::Elvis { left, ty, .. }
-            if matches!(left.ty(), Type::Class { id, nullable: true, .. }
-                if value_class_underlying(&id).is_some_and(|u| u.starts_with('L')))
-                && descriptor(ty).is_ok_and(|wanted| value_boxed_as(&left.ty(), &wanted)) =>
-        {
-            Err(format!(
-                "line {}: an elvis of a nullable value class as another reference type is not boxed yet (row 15u40f2)",
-                expr.line()
-            ))
+        // (`v ?: "n"` of `Any`) is boxed on the non-null path before the join (row 15u40f2).
+        Expr::Elvis { left, right, ty, .. } if elvis_boxes_left(left, right, ty) => {
+            elvis_boxed_left(code, facades, left, right, ty)
         }
         Expr::Elvis { left, right, .. } => {
             // `left ?: right`: the left value stays when it is not null, else it is popped and the
@@ -9960,7 +10001,9 @@ fn value_class_part_to_string(code: &mut Code<'_>, part: &Expr<'_>, descriptor: 
         Some(underlying)
             if module_class
                 && (underlying == descriptor
-                    || (nullable && descriptor == format!("L{};", id.internal_name()))) =>
+                    || (nullable
+                        && underlying.starts_with('L')
+                        && descriptor == format!("L{};", id.internal_name()))) =>
         {
             let to_string = Insn::Method(
                 op::INVOKESTATIC,
@@ -10077,7 +10120,9 @@ fn template<'a>(
         if value_class_part_to_string(code, single, &descriptor) {
             return Ok("Ljava/lang/String;".to_owned());
         }
-        refuse_module_value_class(single)?;
+        if !is_boxed_nullable_primitive(&single.ty()) {
+            refuse_module_value_class(single)?;
+        }
         // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmStringConcatenationLowering.kt:normalizeArgument
         // and callToString: a Byte or Short is widened to Int (`valueOf(I)`); a primitive is its own `valueOf`.
         let parameter = match descriptor.as_str() {
@@ -10163,7 +10208,16 @@ fn template<'a>(
                     code.line(part_line);
                     changed_line = true;
                 }
-                let mut descriptor = expression_keeping_wrapper(code, facades, other)?;
+                // A nullable value class over a primitive is appended as its box, with no cast (row 15u39e12d2).
+                let boxed_part = is_boxed_nullable_primitive(&other.ty());
+                if boxed_part {
+                    code.template_part = std::ptr::from_ref(other) as usize;
+                }
+                let descriptor = expression_keeping_wrapper(code, facades, other);
+                if boxed_part {
+                    code.template_part = 0;
+                }
+                let mut descriptor = descriptor?;
                 // A `Char` part read as an `int` would be appended as a number (`'88'` for `'X'`); kotlinc appends
                 // the `char`. Refused until the cause is found (row 15u39e2a: a second `c == ..` check of the same
                 // `Char` local in a `when` makes its value an `int`).
@@ -10177,7 +10231,9 @@ fn template<'a>(
                 let value_class_string = value_class_part_to_string(code, other, &descriptor);
                 if value_class_string {
                     descriptor = OBJECT_DESCRIPTOR.to_owned();
-                } else {
+                } else if !is_boxed_nullable_primitive(&other.ty()) {
+                    // A nullable value class over a primitive is already its box: appended as an `Object`, its
+                    // `toString()` runs (derived from kotlinc output, probe t62b: `get; append(Object)`).
                     refuse_module_value_class(other)?;
                 }
                 // A part on another line than the template's: an `@InlineOnly` expansion on its own
@@ -12947,6 +13003,37 @@ fn read_lateinit<'a>(code: &mut Code<'a>, id: LocalId) -> Result<String, String>
             Ok(descriptor)
         }
     }
+}
+
+/// The read of a `lateinit` local that a closure captures (row 15u40k1): it lives in a `Ref` cell, and every read
+/// is checked, as the cell may be written by the closure at any time. Derived from kotlinc output (probes `a`, `c`):
+/// `aload cell; getfield element; ifnonnull L; ldc name; invokestatic throwUninitializedPropertyAccessException;
+/// aconst_null; goto end; L: aload cell; getfield element; checkcast T; end:`.
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LateinitLowering.kt:visitGetValue
+fn read_shared_lateinit<'a>(
+    code: &mut Code<'a>,
+    id: LocalId,
+    slot: u16,
+    cell: &str,
+) -> Result<String, String> {
+    let name = code.names.get(&id).cloned().unwrap_or_default();
+    let present = code.new_label();
+    let end = code.new_label();
+    code.load(cell, slot);
+    let (class, element) = cell_element(cell);
+    code.insn(Insn::Field(
+        op::GETFIELD,
+        class,
+        "element".to_owned(),
+        element,
+    ));
+    code.insn(Insn::Jump(op::IFNONNULL, present));
+    lateinit_throw_only(code, &name);
+    code.insn(Insn::Jump(op::GOTO, end));
+    code.mark(present);
+    let descriptor = load_shared(code, id, slot, cell)?;
+    code.mark(end);
+    Ok(descriptor)
 }
 
 /// The bits of a value stored in a `lateinit` local: a `String` or `Int` literal is a non-null constant, an `if`
@@ -19955,6 +20042,10 @@ fn call_static_extension<'a>(
         && wanted.starts_with('L')
     {
         pushed = box_for(code, &pushed, &receiver.ty());
+    } else if wanted.starts_with('L') && value_boxed_as(&receiver.ty(), &wanted) {
+        // A value class receiver of an erased type parameter is boxed by its `box-impl` (`Sku("q").to(..)`), a nullable
+        // one by a null check (derived from kotlinc output, probe q1 of row 15u40f2a).
+        pushed = box_checked(code, &pushed, &receiver.ty());
     }
     check_platform_local(code, receiver, receiver_type);
     // A type-parameter receiver is not checked (`Duration.between(..).coerceAtLeast(..)`); derived from
@@ -20498,7 +20589,8 @@ fn println<'a>(
     // An inline call's value is not cast by its call, so the cast before it is not the call's own.
     // A shared reference local is read from its cell's `Object` field, which `println(Object)` takes
     // as it is (derived from kotlinc output, sweep `s62`: `getfield element; getstatic; swap`, no `checkcast String`).
-    let cell_value = matches!(value, Expr::GetLocal { id, .. } if code.shared_locals.contains(id));
+    // A `lateinit` cell is checked and cast by its read (row 15u40k1), so it is not this case.
+    let cell_value = matches!(value, Expr::GetLocal { id, .. } if code.shared_locals.contains(id) && !code.lateinit_locals.contains(id));
     let pushed = if (matches!(value, Expr::Call { function, .. } if !function.flags.inline)
         || cell_value)
         && code.drop_checkcast()
@@ -21597,6 +21689,133 @@ fn ends_with_nothing_exception(body: &Expr<'_>) -> bool {
 /// The right side of an elvis whose left value is a primitive (`n ?: abort(..)`): a call of a function returning
 /// `Nothing` is discarded and followed by kotlinc's `KotlinNothingValueException`, which ends the path, so the
 /// join gets only the left value's stack (derived from kotlinc output, `parsePort` in sweep `d37`).
+/// An elvis whose left value is a nullable value class and whose type is another reference type (`v ?: "n"` of `Sku?`,
+/// typed `Any`; `p ?: 4` of `Pct?`, typed `Any`). Row 15u40f2.
+fn elvis_boxes_left(left: &Expr<'_>, right: &Expr<'_>, ty: &Type) -> bool {
+    let Type::Class {
+        id, nullable: true, ..
+    } = left.ty()
+    else {
+        return false;
+    };
+    let Ok(wanted) = descriptor(ty) else {
+        return false;
+    };
+    if !wanted.starts_with('L') {
+        return false;
+    }
+    match value_class_underlying(&id) {
+        // A nullable value class over a reference: only its value is boxed on the non-null path.
+        Some(underlying) if underlying.starts_with('L') => value_boxed_as(&left.ty(), &wanted),
+        // A nullable value class over a primitive is its box already; a primitive right value is boxed on the null path.
+        Some(_) => {
+            is_module_value_class(&left.ty())
+                && !is_nothing(&right.ty())
+                && descriptor(&right.ty()).is_ok_and(|r| !r.starts_with('L'))
+        }
+        None => false,
+    }
+}
+
+/// The elvis of a nullable value class whose type is another reference type (`elvis_boxes_left`). Derived from kotlinc
+/// output, probe p1 of row 15u40f2: over a reference the non-null path is boxed, `dup; ifnull; Sku.box-impl; goto; pop;
+/// ldc "n"`; over a primitive the left value is already its box and the right primitive is boxed, `dup; ifnonnull;
+/// pop; iconst_4; Integer.valueOf`.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitWhen
+fn elvis_boxed_left<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    left: &Expr<'a>,
+    right: &Expr<'a>,
+    ty: &Type,
+) -> Result<String, String> {
+    let Type::Class { id, .. } = left.ty() else {
+        return Err(
+            "an elvis of a value class without a class type is not lowered (row 15u40f2)"
+                .to_owned(),
+        );
+    };
+    let class = id.internal_name();
+    let underlying = value_class_underlying(&id).unwrap_or_default();
+    let start = expr_start_line(left);
+    if start != 0 {
+        code.line(start);
+    }
+    let inside_condition = std::mem::replace(&mut code.inside_condition, true);
+    let pushed = expression(code, facades, left);
+    code.inside_condition = inside_condition;
+    let mut pushed = pushed?;
+    // A generic call read as `Object` (`m[k] ?: "x"` of a `Map<String, Sku>`) is cast to its value class, and a
+    // nullable one is unboxed null-safely to its underlying value (`checkcast Sku; dup; ifnull; unbox-impl; goto; pop;
+    // aconst_null`; derived from kotlinc output, probe q1 of row 15u40f2a, as the elvis of an erased left side does).
+    if pushed == OBJECT_DESCRIPTOR
+        && underlying.starts_with('L')
+        && matches!(left, Expr::Call { .. })
+    {
+        let null = code.new_label();
+        let done = code.new_label();
+        code.insn(Insn::Type(op::CHECKCAST, class.clone()));
+        code.op(op::DUP);
+        code.insn(Insn::Jump(op::IFNULL, null));
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            class.clone(),
+            "unbox-impl".to_owned(),
+            format!("(){underlying}"),
+            false,
+        ));
+        code.insn(Insn::Jump(op::GOTO, done));
+        code.mark(null);
+        code.op(op::POP);
+        code.op(op::ACONST_NULL);
+        code.mark(done);
+        pushed = underlying.clone();
+    }
+    let null = code.new_label();
+    let end = code.new_label();
+    if underlying.starts_with('L') {
+        if pushed != underlying {
+            return Err("an elvis of a nullable value class as another reference type is not lowered for this left side (row 15u40f2a)".to_owned());
+        }
+        code.op(op::DUP);
+        code.insn(Insn::Jump(op::IFNULL, null));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            class.clone(),
+            "box-impl".to_owned(),
+            format!("({pushed})L{class};"),
+            false,
+        ));
+        code.insn(Insn::Jump(op::GOTO, end));
+        code.mark(null);
+        code.op(op::POP);
+        if right.line() != 0 {
+            code.line(right.line());
+        }
+        let right_pushed = elvis_right_value(code, facades, right)?;
+        // A primitive right value (`s ?: 7` of `Sku?`) is boxed on the null path, as kotlinc has it.
+        if !right_pushed.starts_with('L') && right_pushed != "V" {
+            crate::lambda::box_value(code, &right_pushed);
+        } else if right_pushed != pushed && !is_nothing(&right.ty()) {
+            return Err("the sides of an elvis have different types (row 15u40f2)".to_owned());
+        }
+    } else {
+        if pushed != format!("L{class};") {
+            return Err("an elvis of a nullable value class as another reference type is not lowered for this left side (row 15u40f2a)".to_owned());
+        }
+        code.op(op::DUP);
+        code.insn(Insn::Jump(op::IFNONNULL, end));
+        code.op(op::POP);
+        if right.line() != 0 {
+            code.line(right.line());
+        }
+        let right_pushed = elvis_right_value(code, facades, right)?;
+        crate::lambda::box_value(code, &right_pushed);
+    }
+    code.mark(end);
+    descriptor(ty)
+}
+
 fn elvis_right_value<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -26323,6 +26542,10 @@ fn statement_after<'a>(
             line,
         } if code.lateinit_locals.contains(id) => {
             code.line(*line);
+            // A `lateinit` local that a closure captures is a `Ref` cell with no value stored (row 15u40k1).
+            if code.shared_locals.contains(id) {
+                return shared_declaration(code, facades, *id, None, 0);
+            }
             let descriptor = descriptor(
                 code.types
                     .get(id)
@@ -26402,7 +26625,7 @@ fn statement_after<'a>(
                 code.widened_progressions.insert(*id);
             }
             if code.shared_locals.contains(id) {
-                return shared_declaration(code, facades, *id, value, *declaration_line);
+                return shared_declaration(code, facades, *id, Some(value), *declaration_line);
             }
             // A `T::class` value takes its line after the value is computed, at the store (see
             // `is_unbound_class_return`), not at the statement's start.
@@ -32732,6 +32955,28 @@ fn safe_access<'a>(
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitBlock
     let outermost = code.chain_null.is_none();
     let entry_slot = code.next_slot;
+    // A nullable value class (`Handle?`, a boxed value) smart cast to its non-null type is tested for `null` as
+    // the box, and only then read (`dup; ifnull; unbox-impl`, derived from kotlinc output, row 15u40k1c): the
+    // smart cast is not unboxed before the test, so the access reads the box, as it does for a non-null value.
+    let mut receiver = receiver;
+    let mut smart = smart;
+    if smart.is_none()
+        && let Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            operand,
+            target,
+            ..
+        } = receiver
+        && let Type::Class {
+            id,
+            nullable: false,
+            ..
+        } = target
+        && value_class_underlying(id).is_some()
+    {
+        smart = Some(target.clone());
+        receiver = operand;
+    }
     let result = safe_access_link(
         code,
         facades,
@@ -32977,7 +33222,37 @@ fn safe_access_link<'a>(
     code.initializer_expansion =
         matches!(link, Expr::Call { function, .. } if function.flags.inline);
     code.chain_builder = builder_access && chained && temporary_receiver;
-    let receiver_descriptor = expression(code, facades, receiver);
+    // The smart cast of a safe call's receiver (`pm[k]?.value`, the `Pct?` of an erased call smart cast to `Pct`) is not
+    // unboxed before the null test: the call's box is tested, and the access unboxes it (derived from kotlinc output,
+    // probe q2 of row 15u40f2a).
+    let receiver_call = match receiver {
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            operand,
+            ..
+        } if matches!(operand.as_ref(), Expr::Call { .. })
+            && is_boxed_nullable_primitive(&operand.ty()) =>
+        {
+            operand.as_ref()
+        }
+        // A nullable value class over a reference read from an erased call (`m[k]?.s` of a `Map<String, Name?>`) is
+        // unboxed null-safely by kotlinc before its own null test: not lowered yet (row 15u40f2b).
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            operand,
+            ..
+        } if matches!(operand.as_ref(), Expr::Call { .. })
+            && is_module_value_class(&operand.ty())
+            && matches!(operand.ty(), Type::Class { nullable: true, .. }) =>
+        {
+            return Err(format!(
+                "line {}: a safe read of a nullable value class over a reference from an erased call is not lowered yet (row 15u40f2b)",
+                receiver.line()
+            ));
+        }
+        other => other,
+    };
+    let receiver_descriptor = expression(code, facades, receiver_call);
     code.chain_builder = false;
     code.initializer_expansion = false;
     code.link_temp_request = false;
@@ -33177,10 +33452,12 @@ fn safe_access_link<'a>(
         code.insn(Insn::Jump(op::IFNULL, null));
     }
     // A smart cast of the receiver to a primitive (`Long?` to `Long`) is unboxed once it is not null.
+    // A value class smart cast keeps the box (its access unboxes it, row 15u40k1c).
     if let Some(target) = &smart
         && receiver_descriptor.starts_with('L')
         && let Ok(wanted) = descriptor(target)
         && !wanted.starts_with('L')
+        && !matches!(target, Type::Class { id, nullable: false, .. } if value_class_underlying(id).is_some())
     {
         // A platform `Int!`/`Long!` receiver is a wrapper of a call (its `null` test is the only check):
         // kotlinc reads it with the wrapper's accessor, no `checkcast` (derived from kotlinc output,
@@ -33707,6 +33984,14 @@ fn safe_property_with<'a>(
     line: u32,
     fallback: Option<&Expr<'a>>,
 ) -> Result<String, String> {
+    // A safe read of a property of a value class over a primitive (`e?.id` of `EventId`) is boxed on its not-null
+    // path with `Long.valueOf`, not `box-impl`: refused until that box is lowered (row 15u39e10a2b1n; probe `p11`).
+    if fallback.is_none() && is_primitive_module_value(ty) {
+        return Err(format!(
+            "{}: a safe read of a property that gives a value class over a primitive is not lowered yet (row 15u39e10a2b1n)",
+            code.function_name
+        ));
+    }
     let compare = code.safe_compare.take();
     // Compared on the not-null path, the property has its own (not-null) type.
     let mut ty = ty.clone();
@@ -33828,6 +34113,15 @@ fn safe_call_with<'a>(
     else {
         return Err("a safe call is a call".to_owned());
     };
+    // A safe call whose value is a nullable value class of the module over a primitive (`e?.id` of `EventId?`) is
+    // boxed on its not-null path with the wrong box (`Long.valueOf`, a ClassCastException at run time), not with
+    // `box-impl`. Refused until that box is lowered (row 15u39e10a2b1n; probe `p11`).
+    if fallback.is_none() && !function.flags.inline && is_primitive_module_value(ty) {
+        return Err(format!(
+            "{}: a safe call of `{}` that gives a nullable value class over a primitive is not lowered yet (row 15u39e10a2b1n)",
+            code.function_name, function.name
+        ));
+    }
     let mut receiver = extension
         .as_deref()
         .or(dispatch.as_deref())
@@ -34132,7 +34426,7 @@ fn shared_declaration<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     id: LocalId,
-    value: &Expr<'a>,
+    value: Option<&Expr<'a>>,
     line: u32,
 ) -> Result<(), String> {
     let ty = code
@@ -34159,6 +34453,10 @@ fn shared_declaration<'a>(
     code.store(&cell, slot);
     let start = code.here();
     code.declare(id, &cell, start, false);
+    // A declaration with no value (a `lateinit` local, row 15u40k1) leaves the field at its default.
+    let Some(value) = value else {
+        return Ok(());
+    };
     // The field starts at the default value, so a constant default (`0`, `false`, `null`) is not stored.
     // Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/JvmSharedVariablesManager.kt:defineSharedValue
     if is_default_value(value, &element) {
@@ -34345,6 +34643,11 @@ fn store_element<'a>(
 
 pub fn load_local<'a>(code: &mut Code<'a>, id: LocalId) -> Result<String, String> {
     if code.lateinit_locals.contains(&id) {
+        if code.shared_locals.contains(&id)
+            && let Some((slot, cell)) = code.slots.get(&id).cloned()
+        {
+            return read_shared_lateinit(code, id, slot, &cell);
+        }
         return read_lateinit(code, id);
     }
     if code.shared_locals.contains(&id)
@@ -35264,4 +35567,11 @@ fn generic_unit_result(expr: &Expr<'_>) -> bool {
 fn is_inline_lambda_call(expr: &Expr<'_>) -> bool {
     matches!(expr, Expr::Call { args, .. }
         if is_inline_call(expr) && args.iter().any(|arg| matches!(arg, Argument::Value(Expr::Lambda(_)))))
+}
+
+/// Whether a type is a value class of the module over a primitive (`EventId` over `Long`), nullable or not.
+fn is_primitive_module_value(ty: &Type) -> bool {
+    matches!(ty, Type::Class { id, .. }
+        if VALUE_CLASSES.with(|table| table.borrow().contains_key(&id.internal_name()))
+            && value_class_underlying(id).is_some_and(|d| !d.starts_with(['L', '['])))
 }

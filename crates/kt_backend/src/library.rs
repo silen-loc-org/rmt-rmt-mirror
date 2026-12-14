@@ -3888,8 +3888,16 @@ pub fn expand<'a>(
             _ => None,
         }));
         let mentions_any = mentioned.iter().any(mentions_module_value_class);
+        // `filterIsInstance` over an `Array` is BAD (a `VerifyError` in `main`, sweep `d24`): only a `List` is lifted
+        // (row 15u39e10i2).
+        let array_filter = function.name == "filterIsInstance"
+            && mentioned.iter().any(
+                |ty| matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Array"),
+            );
         if mentions_any
-            && !(mentioned.iter().all(lifted_position) && lifted_function(function.name.as_str()))
+            && (array_filter
+                || !(mentioned.iter().all(lifted_position)
+                    && lifted_function(function.name.as_str())))
         {
             return Err(format!(
                 "{}: an inline library call over a value class of the module is not boxed yet (row 15u39e10i, 15u39e10a2b1)",
@@ -3947,6 +3955,8 @@ const LIFTED_FUNCTIONS: &[&str] = &[
     "onEach",
     "reduce",
     "runCatching",
+    "success",
+    "failure",
     "set",
     "sortedBy",
     "sortedByDescending",
@@ -4010,6 +4020,10 @@ fn lifted_position(ty: &Type) -> bool {
                 || (internal
                     .strip_prefix("kotlin/Function")
                     .is_some_and(|n| n.parse::<u32>().is_ok())
+                    && arguments_lifted)
+                // A user generic class over lifted arguments (`Event<Payload>`, `Box<Meters>`): its members are
+                // lowered with the value class fields as their underlying values (rows 15u39e10a2b, 15u39e10a2b1).
+                || (!internal.starts_with("kotlin/") && !internal.starts_with("java/") && !args.is_empty()
                     && arguments_lifted)
         }
         Type::Flexible(lower, upper) => lifted_position(lower) && lifted_position(upper),
@@ -4527,8 +4541,14 @@ fn expand_call<'a>(
         {
             let reference =
                 |descriptor: &str| descriptor.starts_with('L') || descriptor.starts_with('[');
+            // A value class of the module given to an erased type parameter is boxed by its `box-impl` where it
+            // is stored, so the caller's local is not read in place (`Result.success(t)`: `aload_0; box-impl`).
+            let erased_module_value = matches!(types[index], Type::Param { .. })
+                && matches!(parameter, Passed::Value(value) if code::is_module_value_class(&value.ty()));
             let no_boxing = if reference(&local_descriptor) {
-                reference(&descriptors[index]) && !crate::code::is_value_class_type(&types[index])
+                reference(&descriptors[index])
+                    && !crate::code::is_value_class_type(&types[index])
+                    && !erased_module_value
             } else {
                 local_descriptor == descriptors[index]
             };
@@ -9777,11 +9797,16 @@ fn inline_lambda_body<'a>(
         // `box-impl` first (`runCatching { h() }` is a `Result<Result<Int>>`: kotlinc writes `invokestatic
         // Result.box-impl` before the outer `constructor-impl`). The same lambda's value returned as `R`
         // (`run { h() }`) is not boxed. Derived from kotlinc output (probes `target/s22/m3.kt`, `m7.kt`).
+        // A `Result` value that `map` adds to its destination list is boxed too (`listOf(s).map { tokenize(it) }`:
+        // `Result.box-impl; aload; swap; Collection.add`; derived from kotlinc output, probe `rm`, row 15u39c6).
         let into_generic = matches!(
             following.first(),
             Some(Insn::Method(op::INVOKESTATIC, owner, name, _, _))
                 if owner == "kotlin/Result" && name == "constructor-impl"
-        );
+        ) || following.iter().take(4).any(|insn| {
+            matches!(insn, Insn::Method(op::INVOKEINTERFACE, _, name, desc, _)
+                if name == "add" && desc == "(Ljava/lang/Object;)Z")
+        });
         // A module value class with a reference underlying returned as `R` (`map { it }` over `List<Sku>`, `let { it }`)
         // is boxed by its `box-impl` where the value leaves the lambda as an `Object` (derived from kotlinc output,
         // probe `e10a`: `aload; box-impl; astore` for `let`, `box-impl; invokeinterface add` for `map`).

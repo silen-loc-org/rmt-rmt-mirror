@@ -164,9 +164,27 @@ pub fn suffix<'a>(
     parameters: impl IntoIterator<Item = &'a Type>,
     returns: &Type,
 ) -> Option<String> {
+    suffix_with(parameters, returns, is_mangled(returns))
+}
+
+/// The mangling suffix of a member of a class (a source function of a class), whose `kotlin.Result` return type is
+/// mangled too: `fun r(): Result<Int>` in a class is `r-d1pmJ48`, while a top-level function is `r` (derived from
+/// kotlinc output, probes `p10r` and `p9`).
+pub fn member_suffix<'a>(
+    parameters: impl IntoIterator<Item = &'a Type>,
+    returns: &Type,
+) -> Option<String> {
+    suffix_with(parameters, returns, is_value(returns))
+}
+
+fn suffix_with<'a>(
+    parameters: impl IntoIterator<Item = &'a Type>,
+    returns: &Type,
+    returned_mangled: bool,
+) -> Option<String> {
     let parameters: Vec<&Type> = parameters.into_iter().collect();
     let mangled_parameters = parameters.iter().any(|ty| is_mangled(ty));
-    let returned = is_mangled(returns).then_some(returns);
+    let returned = returned_mangled.then_some(returns);
     if !mangled_parameters && returned.is_none() {
         return None;
     }

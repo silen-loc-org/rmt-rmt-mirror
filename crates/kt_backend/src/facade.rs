@@ -3966,7 +3966,16 @@ pub fn lower_function<'a>(
                     .iter()
                     .chain(symbol.params.iter().map(|p| &p.ty))
                     .any(unboxed_value))
-            || crate::mangle::is_value(&symbol.return_type)
+            // A nullable value class result is not mangled; its signature is written only when its JVM result is
+            // the underlying reference, not the boxed class (row 15u40k1d: `Handle?` over `Long` no, `Name?` over `String` yes).
+            || (crate::mangle::is_value(&symbol.return_type)
+                && match &symbol.return_type {
+                    kt_front::types::Type::Class { id, nullable: true, .. } => {
+                        crate::code::value_class_underlying(id)
+                            .is_some_and(|underlying| underlying.starts_with('L') || underlying.starts_with('['))
+                    }
+                    _ => true,
+                })
             // A local or anonymous class's `ClassId` does not map to its JVM name, so a signature
             // that names one is written.
             // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresFunctionSignature

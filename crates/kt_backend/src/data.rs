@@ -33,6 +33,14 @@ pub const CLASS_FLAG: i32 = DATA_CLASS;
 /// reference. Other types are not lowered yet.
 fn property_descriptor<'a>(property: &PropertySymbol<'a>) -> Result<String, String> {
     let descriptor = code::descriptor(&property.ty)?;
+    if matches!(&property.ty, Type::Class { nullable: true, .. })
+        && crate::mangle::is_value(&property.ty)
+    {
+        return Err(format!(
+            "data class property {}: a nullable value class is not lowered yet",
+            property.name
+        ));
+    }
     let supported = matches!(&property.ty, Type::Class { .. } | Type::Param { .. });
     if supported {
         Ok(descriptor)
@@ -42,6 +50,34 @@ fn property_descriptor<'a>(property: &PropertySymbol<'a>) -> Result<String, Stri
             property.name
         ))
     }
+}
+
+/// The value class of a non-null property that is a value class (of the module or of a library): the
+/// data class members call its `-impl` statics with the underlying value, as kotlinc does
+/// (`EventId.toString-impl(J)`, `EventId.hashCode-impl(J)`, `EventId.equals-impl0(JJ)`; derived from
+/// kotlinc output, probe `p8` of row 15u39e10a2b1).
+fn value_owner(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Class {
+            id,
+            nullable: false,
+            ..
+        } if crate::mangle::is_value(ty) => Some(id.internal_name()),
+        _ => None,
+    }
+}
+
+/// The mangling suffix of `componentN` (its result is mangled: `component1-qtbdKIM`) and of `copy` and
+/// `copy$default` (over the parameters: `copy-1oXl--0`). Derived from kotlinc output (probe `p8`).
+fn component_suffix(ty: &Type) -> Option<String> {
+    crate::mangle::suffix(std::iter::empty::<&Type>(), ty)
+}
+
+fn copy_suffix<'a>(properties: &[Rc<PropertySymbol<'a>>]) -> Option<String> {
+    crate::mangle::suffix(
+        properties.iter().map(|property| &property.ty),
+        &Type::unit(),
+    )
 }
 
 /// Whether a value of the type is a non-null reference, which kotlinc checks and annotates.
@@ -169,6 +205,9 @@ pub fn members<'a>(
         );
         // A `componentN` of a private property is private and has no nullability annotation;
         // an internal property's `componentN` is mangled with the module suffix.
+        if let Some(suffix) = component_suffix(&property.ty) {
+            method.name = format!("{}-{suffix}", method.name);
+        }
         if property.visibility == Visibility::Private {
             method.access = op::ACC_PRIVATE | op::ACC_FINAL;
             method.invisible_annotations.clear();
@@ -177,8 +216,19 @@ pub fn members<'a>(
         }
         methods.push(method);
     }
-    methods.push(copy(class, properties, &descriptors, scope, module)?);
-    methods.push(copy_default(class, properties, &descriptors));
+    let copy_name = match copy_suffix(properties) {
+        Some(suffix) => format!("copy-{suffix}"),
+        None => "copy".to_owned(),
+    };
+    methods.push(copy(
+        class,
+        properties,
+        &descriptors,
+        scope,
+        module,
+        &copy_name,
+    )?);
+    methods.push(copy_default(class, properties, &descriptors, &copy_name));
     if !has_to_string {
         methods.push(to_string(class, properties, &descriptors));
     }
@@ -240,6 +290,7 @@ fn copy<'a>(
     descriptors: &[String],
     scope: &TypeScope,
     module: &Module<'a>,
+    copy_name: &str,
 ) -> Result<MethodNode, String> {
     let mut code = Code::default();
     let start = code.new_label();
@@ -274,11 +325,24 @@ fn copy<'a>(
     for (descriptor, slot) in descriptors.iter().zip(&slots) {
         code.load(descriptor, *slot);
     }
+    // A value class parameter marks the constructor: the call goes to the synthetic constructor with a
+    // `null` marker, as kotlinc writes it (derived from kotlinc output, probe `p8`).
+    let marked = crate::mangle::constructor_marked(properties.iter().map(|property| &property.ty));
+    if marked {
+        code.op(op::ACONST_NULL);
+    }
     code.insn(Insn::Method(
         op::INVOKESPECIAL,
         class.to_owned(),
         "<init>".to_owned(),
-        format!("({})V", parameters_descriptor(descriptors)),
+        if marked {
+            format!(
+                "({}Lkotlin/jvm/internal/DefaultConstructorMarker;)V",
+                parameters_descriptor(descriptors)
+            )
+        } else {
+            format!("({})V", parameters_descriptor(descriptors))
+        },
         false,
     ));
     code.return_value(&format!("L{class};"));
@@ -286,7 +350,7 @@ fn copy<'a>(
     code.mark(end);
     let mut method = method(
         op::ACC_PUBLIC | op::ACC_FINAL,
-        "copy",
+        copy_name,
         format!("({})L{class};", parameters_descriptor(descriptors)),
         code,
         end,
@@ -339,6 +403,7 @@ fn copy_default<'a>(
     class: &str,
     properties: &[Rc<PropertySymbol<'a>>],
     descriptors: &[String],
+    copy_name: &str,
 ) -> MethodNode {
     let mut code = Code::default();
     let start = code.new_label();
@@ -373,7 +438,7 @@ fn copy_default<'a>(
     code.insn(Insn::Method(
         op::INVOKEVIRTUAL,
         class.to_owned(),
-        "copy".to_owned(),
+        copy_name.to_owned(),
         format!("({})L{class};", parameters_descriptor(descriptors)),
         false,
     ));
@@ -386,7 +451,7 @@ fn copy_default<'a>(
     descriptor_all.push_str(&format!("L{class};"));
     method(
         op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_SYNTHETIC,
-        "copy$default",
+        &format!("{copy_name}$default"),
         descriptor_all,
         code,
         end,
@@ -419,7 +484,7 @@ fn to_string<'a>(
     // The appended values: the label and value of each property, then `)`.
     enum Unit<'p> {
         Label(String),
-        Value(&'p str, &'p String),
+        Value(&'p str, &'p String, Option<String>),
         Close,
     }
     let mut units: Vec<Unit<'_>> = Vec::new();
@@ -429,7 +494,11 @@ fn to_string<'a>(
         } else {
             format!(", {}=", property.name)
         }));
-        units.push(Unit::Value(&property.name, descriptor));
+        units.push(Unit::Value(
+            &property.name,
+            descriptor,
+            value_owner(&property.ty),
+        ));
     }
     units.push(Unit::Close);
     // 23 values or more are appended to a temporary builder, 23 at a time, as kotlinc splits them.
@@ -448,7 +517,7 @@ fn to_string<'a>(
                 code.insn(Insn::Ldc(Constant::String(label)));
                 append(&mut code, STRING);
             }
-            Unit::Value(name, descriptor) => {
+            Unit::Value(name, descriptor, owner) => {
                 code.insn(Insn::Var(op::ALOAD, 0));
                 code.insn(Insn::Field(
                     op::GETFIELD,
@@ -456,7 +525,18 @@ fn to_string<'a>(
                     name.to_owned(),
                     descriptor.clone(),
                 ));
-                append(&mut code, descriptor);
+                if let Some(owner) = owner {
+                    code.insn(Insn::Method(
+                        op::INVOKESTATIC,
+                        owner,
+                        "toString-impl".to_owned(),
+                        format!("({descriptor})Ljava/lang/String;"),
+                        false,
+                    ));
+                    append(&mut code, "Ljava/lang/Object;");
+                } else {
+                    append(&mut code, descriptor);
+                }
             }
             Unit::Close => {
                 code.push_int(i32::from(b')'));
@@ -566,6 +646,14 @@ fn hash_code<'a>(
                 false,
             ));
             code.mark(done);
+        } else if let Some(value) = value_owner(&property.ty) {
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                value,
+                "hashCode-impl".to_owned(),
+                format!("({descriptor})I"),
+                false,
+            ));
         } else {
             hash_of_value(&mut code, descriptor, &owner);
         }
@@ -675,40 +763,51 @@ fn equals<'a>(
             property.name.clone(),
             descriptor.clone(),
         ));
-        match descriptor.as_str() {
-            "I" | "Z" | "C" => code.insn(Insn::Jump(op::IF_ICMPEQ, next)),
-            "J" => {
-                code.op(op::LCMP);
-                code.insn(Insn::Jump(op::IFEQ, next));
-            }
-            "D" | "F" => {
-                let (owner, parameter) = if descriptor == "D" {
-                    ("java/lang/Double", "DD")
-                } else {
-                    ("java/lang/Float", "FF")
-                };
-                code.insn(Insn::Method(
-                    op::INVOKESTATIC,
-                    owner.to_owned(),
-                    "compare".to_owned(),
-                    format!("({parameter})I"),
-                    false,
-                ));
-                code.insn(Insn::Jump(op::IFEQ, next));
-            }
-            _ if matches!(&property.ty, Type::Class { id, .. } if module.is_enum(&id.internal_name())) =>
-            {
-                code.insn(Insn::Jump(op::IF_ACMPEQ, next));
-            }
-            _ => {
-                code.insn(Insn::Method(
-                    op::INVOKESTATIC,
-                    "kotlin/jvm/internal/Intrinsics".to_owned(),
-                    "areEqual".to_owned(),
-                    "(Ljava/lang/Object;Ljava/lang/Object;)Z".to_owned(),
-                    false,
-                ));
-                code.insn(Insn::Jump(op::IFNE, next));
+        if let Some(value) = value_owner(&property.ty) {
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                value,
+                "equals-impl0".to_owned(),
+                format!("({descriptor}{descriptor})Z"),
+                false,
+            ));
+            code.insn(Insn::Jump(op::IFNE, next));
+        } else {
+            match descriptor.as_str() {
+                "I" | "Z" | "C" => code.insn(Insn::Jump(op::IF_ICMPEQ, next)),
+                "J" => {
+                    code.op(op::LCMP);
+                    code.insn(Insn::Jump(op::IFEQ, next));
+                }
+                "D" | "F" => {
+                    let (owner, parameter) = if descriptor == "D" {
+                        ("java/lang/Double", "DD")
+                    } else {
+                        ("java/lang/Float", "FF")
+                    };
+                    code.insn(Insn::Method(
+                        op::INVOKESTATIC,
+                        owner.to_owned(),
+                        "compare".to_owned(),
+                        format!("({parameter})I"),
+                        false,
+                    ));
+                    code.insn(Insn::Jump(op::IFEQ, next));
+                }
+                _ if matches!(&property.ty, Type::Class { id, .. } if module.is_enum(&id.internal_name())) =>
+                {
+                    code.insn(Insn::Jump(op::IF_ACMPEQ, next));
+                }
+                _ => {
+                    code.insn(Insn::Method(
+                        op::INVOKESTATIC,
+                        "kotlin/jvm/internal/Intrinsics".to_owned(),
+                        "areEqual".to_owned(),
+                        "(Ljava/lang/Object;Ljava/lang/Object;)Z".to_owned(),
+                        false,
+                    ));
+                    code.insn(Insn::Jump(op::IFNE, next));
+                }
             }
         }
         code.push_int(0);
@@ -766,6 +865,9 @@ pub fn metadata<'a>(
             &property.ty,
             flags,
         )?;
+        if let Some(suffix) = component_suffix(&property.ty) {
+            component.jvm_name = Some(format!("component{}-{suffix}", index + 1));
+        }
         if property.visibility == Visibility::Internal {
             component.jvm_name = Some(format!("component{}${}", index + 1, module.module_suffix()));
         }
@@ -776,6 +878,7 @@ pub fn metadata<'a>(
             code::type_parameter_reference(scope, scope, &property.ty);
         if component.return_type_parameter.is_some()
             || crate::facade::nullable_primitive(&property.ty)
+            || component_suffix(&property.ty).is_some()
         {
             component.jvm_descriptor = Some(format!("(){}", code::descriptor(&property.ty)?));
         }
@@ -790,6 +893,14 @@ pub fn metadata<'a>(
         })
         .collect::<Result<Vec<_>, String>>()?;
     let mut copy = function_named("copy", parameters, class, member);
+    copy.jvm_name = copy_suffix(properties).map(|suffix| format!("copy-{suffix}"));
+    if copy.jvm_name.is_some() {
+        let descriptors = properties
+            .iter()
+            .map(|property| code::descriptor(&property.ty))
+            .collect::<Result<String, _>>()?;
+        copy.jvm_descriptor = Some(format!("({descriptors})L{class};"));
+    }
     copy.return_arguments = (0..scope.len())
         .map(|index| TypeArgRef::Param {
             reference: TypeParamRef::Class(crate::code::metadata_type_param_base() + index as i32),

@@ -505,6 +505,8 @@ struct SharedWrites {
     inline_declared: HashSet<LocalId>,
     /// How many inlined lambda bodies the scan is in.
     inline_depth: usize,
+    /// The locals that an anonymous object or a local function captures (row 15u40k1: not lowered for `lateinit`).
+    object_captured: HashSet<LocalId>,
 }
 
 /// Refuses a body whose non-inline closures capture a local that the body writes (row 15r44b).
@@ -521,18 +523,26 @@ pub fn refuse_shared_writes(body: &mut Body<'_>) -> Result<(), String> {
     if let Some(value) = &body.body {
         scan.expr(value);
     }
-    // A `lateinit` local that a closure captures is kept in a `Ref` cell with its check (row 15u40k1), not lowered yet; so is one an inline lambda writes or reads (`inline_references`).
-    for id in scan.captured.iter().chain(&scan.inline_references) {
+    // A `lateinit` local that a lambda captures is kept in a `Ref` cell with its check on each read (row 15u40k1).
+    // One that an anonymous object or a local function captures (row 15u40k1b), or an inline lambda uses
+    // (row 15u40k1a), is not lowered yet.
+    let lateinit_refused = |id: &LocalId, row: &str| -> Result<(), String> {
         if body
             .locals
             .get(*id as usize)
             .is_some_and(|local| local.lateinit)
         {
-            return Err(
-                "a lateinit local captured by a closure is not lowered yet (row 15u40k1)"
-                    .to_owned(),
-            );
+            return Err(format!(
+                "a lateinit local captured by an object or a local function, or used in an inline lambda, is not lowered yet ({row})"
+            ));
         }
+        Ok(())
+    };
+    for id in &scan.object_captured {
+        lateinit_refused(id, "row 15u40k1b")?;
+    }
+    for id in &scan.inline_references {
+        lateinit_refused(id, "row 15u40k1a")?;
     }
     for id in &scan.captured {
         if let Some(local) = body.locals.get_mut(*id as usize)
@@ -648,6 +658,11 @@ impl SharedWrites {
     /// The captures of a local function or an anonymous object: closures, as a lambda's are.
     fn capture_object_locals(&mut self, captures: &[Capture]) {
         self.capture_locals(captures);
+        for capture in captures {
+            if let Capture::Local { id, .. } = capture {
+                self.object_captured.insert(*id);
+            }
+        }
     }
 
     fn argument(&mut self, argument: &Argument<'_>) {

@@ -657,6 +657,7 @@ fn box_lambda_result<'a>(
 ) -> String {
     if (wanted == "Lkotlin/Result;" || wanted == "Ljava/lang/Object;")
         && pushed == "Ljava/lang/Object;"
+        && !code.sam_mangled_result
         && crate::code::is_non_null_result(&value.ty())
     {
         crate::code::box_for(code, &pushed, &value.ty())
@@ -1232,12 +1233,20 @@ fn lambda_with<'a>(
             code.function_name
         ));
     }
+    // A SAM method (not generic) that returns `kotlin.Result` is mangled (`h-IoAF18A`): its implementation
+    // returns the underlying value, as kotlinc writes it (derived from kotlinc output, probe `p9`).
+    let mangled_sam_result = !generic_sam_result
+        && lambda.sam.as_ref().is_some_and(|(_, sam)| {
+            matches!(&sam.return_type, Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Result")
+        });
     let return_descriptor = if sam_void {
         "V".to_owned()
     } else if let Some(class_descriptor) = code::primitive_value_class_box(&ret) {
         // A value class over a primitive returned by a lambda, or as a SAM's type parameter, is the box (`main$lambda$0(I)LQty;`,
         // boxed by its `box-impl`; derived from kotlinc output, probes `gr_qty`, `gs_qty`).
         class_descriptor
+    } else if mangled_sam_result {
+        "Ljava/lang/Object;".to_owned()
     } else if generic_sam_result || boxed_result {
         boxed(&lambda_return(&ret)?)
     } else {
@@ -1253,6 +1262,7 @@ fn lambda_with<'a>(
             ..
         }
     );
+    body.sam_mangled_result = mangled_sam_result;
     let in_lambda = facades.enter_lambda_method(true);
     let lowered = lower_body(
         &mut body,
