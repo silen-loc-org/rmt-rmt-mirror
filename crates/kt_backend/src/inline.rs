@@ -1318,7 +1318,7 @@ pub fn invoke_lambda<'a>(
 }
 
 /// The last expression of an inline body: the value that it returns.
-fn inline_tail<'b, 'a>(body: &'b Expr<'a>) -> Option<&'b Expr<'a>> {
+pub(crate) fn inline_tail<'b, 'a>(body: &'b Expr<'a>) -> Option<&'b Expr<'a>> {
     match body {
         Expr::Block { statements, .. } => match statements.last() {
             Some(Statement::Expr(Expr::Return {

@@ -720,6 +720,12 @@ pub struct Code<'a> {
     /// The parameters of a lambda converted to a Java SAM method, which are platform types though the
     /// front end gives them a non-null type (`check_platform_local`).
     pub(crate) platform_parameters: HashSet<LocalId>,
+    /// The value class parameters over a primitive of an inlined comparator selector whose receiver is a `Map.keys`
+    /// (platform elements): a read of their property is checked first, `box-impl; checkNotNull` (library.rs
+    /// `copy_captured_lambdas`, derived from kotlinc output, fixture `valsel15u43c1`).
+    pub(crate) platform_value_locals: HashSet<LocalId>,
+    /// Set by an inlined copy's `compare` for the selector it inlines next; consumed by `inline_lambda_body`.
+    pub(crate) platform_selector: bool,
     /// The loop variables of a primitive element of a Java collection (`for (v in arrayList)` over `ArrayList<Int>`),
     /// stored unboxed in a primitive slot; `println` reads them in place (`println`).
     pub(crate) unboxed_loop_locals: HashSet<LocalId>,
@@ -835,6 +841,12 @@ pub struct Code<'a> {
     /// The labels of line entries that an inline call on `operand_line` writes again at the same position
     /// (`s.substring(1).toInt() + 1`): kotlinc keeps both, so `drop_duplicate_lines` does not drop them.
     pub(crate) kept_line_labels: HashSet<usize>,
+    /// The labels of line entries in dead code that kotlinc keeps at offset 0 (its `goto` after a `return` in a
+    /// discarded safe inline lambda, `early` of fixture `discardlet15u43j1`); `eliminate_dead_code` keeps them.
+    pub(crate) unvisited_lines: HashSet<usize>,
+    /// The line of the statement after the one being lowered, if it is an expression on a line (`None` for the last
+    /// statement of a block, and inside a statement that is not in a block).
+    pub(crate) next_statement_line: Option<u32>,
     /// Whether the next lambda call is the last expression of an inline body, which its value ends with.
     pub(crate) lambda_tail: bool,
     /// The number of `return`s lowered so far, which tells whether a lambda body returns.
@@ -2400,6 +2412,55 @@ impl<'a> Code<'a> {
         false
     }
 
+    /// A `nop` that ends a discarded inline lambda's expansion: the variables of the expansion that end at the
+    /// current position stay in scope over it (derived from kotlinc output, `showDiscard` and `twice` of fixture
+    /// `discardlet15u43j1`: the table's length covers the `nop`).
+    pub fn scoped_nop(&mut self) {
+        let ending = self.trailing_labels();
+        self.scoped_nop_over(&ending);
+    }
+
+    /// The labels at the end of the code, after its last instruction.
+    pub fn trailing_labels(&self) -> Vec<usize> {
+        self.insns
+            .iter()
+            .rev()
+            .take_while(|insn| matches!(insn, Insn::Label(_)))
+            .filter_map(|insn| match insn {
+                Insn::Label(label) => Some(*label),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `scoped_nop` for the scopes that end at `ending`, the labels that were at the end before the value's `pop`.
+    pub fn scoped_nop_over(&mut self, ending: &[usize]) {
+        self.op(op::NOP);
+        let after = self.here();
+        for node in self
+            .closed
+            .iter_mut()
+            .filter(|node| ending.contains(&node.end))
+        {
+            node.end = after;
+        }
+    }
+
+    /// Removes the `nop`s at the end of the code (labels aside); whether there was one.
+    pub fn strip_trailing_nop(&mut self) -> bool {
+        let mut removed = false;
+        while let Some(at) = self
+            .insns
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)))
+            && matches!(self.insns[at], Insn::Op(op::NOP | OPTIONAL_NOP))
+        {
+            self.insns.remove(at);
+            removed = true;
+        }
+        removed
+    }
+
     /// Removes a trailing boxing (`invokestatic Integer.valueOf(I)`, labels and optional `nop`s after it
     /// aside), leaving the primitive; the primitive's descriptor, if there was one.
     pub fn drop_box(&mut self) -> Option<String> {
@@ -3770,8 +3831,13 @@ impl<'a> Code<'a> {
         let insns = optimize_temporary_vals(insns, &locals, &self.handlers, self.parameter_end);
         let insns = remove_new_object_null_tests(insns, &locals);
         let (insns, locals) = remove_unused_local_variables(insns, locals, self.parameter_end);
-        let (insns, lines, handlers) =
-            eliminate_dead_code(insns, self.lines, self.handlers, &locals);
+        let (insns, lines, handlers) = eliminate_dead_code(
+            insns,
+            self.lines,
+            self.handlers,
+            &locals,
+            &self.unvisited_lines,
+        );
         // The `break` of a `tailrec` body's loop is a `goto` that kotlinc keeps (`TailrecLowering`).
         let kept: HashSet<usize> = self
             .tailrec
@@ -3779,7 +3845,8 @@ impl<'a> Code<'a> {
             .map(|tail| tail.breaks.iter().copied().collect())
             .unwrap_or_default();
         let insns = remove_redundant_gotos(insns, &lines, &kept);
-        let (insns, lines, handlers) = eliminate_dead_code(insns, lines, handlers, &locals);
+        let (insns, lines, handlers) =
+            eliminate_dead_code(insns, lines, handlers, &locals, &self.unvisited_lines);
         // A temporary whose only store was dead code (the value of a `try` that ends in `throw`) is unused once the
         // dead code goes: the slots after it move down, as kotlinc's optimizer renumbers them (derived from kotlinc
         // output, probe `k`: `finally` rethrow temporary in slot 0).
@@ -8121,6 +8188,17 @@ fn expression_inner<'a>(
             ));
             Ok("Z".to_owned())
         }
+        // A `Char?`/`Int?`/`Long?` `==` or `!=` a primitive of its type is a value tested by its `if` form (row 15u43k3).
+        Expr::Equality {
+            operator,
+            left,
+            right,
+            ..
+        } if matches!(operator, kt_front::fir::EqualityOperator::Equals | kt_front::fir::EqualityOperator::NotEquals)
+            && nullable_box_equality_primitive(left, right).is_some() =>
+        {
+            condition_value(code, facades, expr)
+        }
         Expr::Equality {
             operator: kt_front::fir::EqualityOperator::Equals,
             left,
@@ -9120,6 +9198,43 @@ fn expression_inner<'a>(
             let desc = descriptor(&symbol.ty)?;
             push_constant(code, &constant, &desc);
             Ok(desc)
+        }
+        // A property of a platform value class over a primitive (the `it` of `counts.keys.sortedBy { it.raw }`) is read
+        // after its null check on the box: `load; box-impl; checkNotNull; load` (derived from kotlinc output, fixture
+        // `valsel15u43c1`, `Comparator.compare` of the copy).
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(_),
+            dispatch: Some(receiver),
+            extension: None,
+            ..
+        } if matches!(receiver.as_ref(), Expr::GetLocal { id, .. } if code.platform_value_locals.contains(id)) => {
+            let Expr::GetLocal { id, .. } = receiver.as_ref() else {
+                return Err("a platform value class read is not a local".to_owned());
+            };
+            let id = *id;
+            let class = receiver.ty();
+            let Type::Class { id: class_id, .. } = &class else {
+                return Err("a platform value class read has no class".to_owned());
+            };
+            let class_name = class_id.internal_name();
+            let underlying = value_class_underlying(class_id).unwrap_or_default();
+            load_local(code, id)?;
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                class_name.clone(),
+                "box-impl".to_owned(),
+                format!("({underlying})L{class_name};"),
+                false,
+            ));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNull".to_owned(),
+                "(Ljava/lang/Object;)V".to_owned(),
+                false,
+            ));
+            // The slot holds the underlying value, which is the property's value.
+            load_local(code, id)
         }
         // A library's top-level `const val` (`kotlin.math.PI`) is inlined as the `ConstantValue` of its field in the
         // facade class, as kotlinc does (derived from kotlinc output: `println(PI)` is `ldc2_w 3.141592653589793`).
@@ -19001,6 +19116,7 @@ fn eliminate_dead_code(
     lines: Vec<(usize, u32)>,
     handlers: Vec<TryCatchNode>,
     locals: &[LocalVariableNode],
+    unvisited: &HashSet<usize>,
 ) -> (Vec<Insn>, Vec<(usize, u32)>, Vec<TryCatchNode>) {
     let mut position: HashMap<usize, usize> = HashMap::new();
     for (index, insn) in insns.iter().enumerate() {
@@ -19126,6 +19242,9 @@ fn eliminate_dead_code(
     let anchored: Vec<(usize, u32)> = lines
         .into_iter()
         .filter_map(|(label, line)| {
+            if unvisited.contains(&label) {
+                return Some((label, line));
+            }
             let start = at(&label)?;
             if live[start] {
                 return Some((label, line));
@@ -19141,7 +19260,10 @@ fn eliminate_dead_code(
         })
         .collect();
     let lines: Vec<(usize, u32)> = (0..anchored.len())
-        .filter(|&i| !line_dead(anchored[i].0, anchored[i].1, &anchored[i + 1..]))
+        .filter(|&i| {
+            unvisited.contains(&anchored[i].0)
+                || !line_dead(anchored[i].0, anchored[i].1, &anchored[i + 1..])
+        })
         .map(|i| anchored[i])
         .collect();
     let line_labels: HashSet<usize> = lines.iter().map(|(label, _)| *label).collect();
@@ -25854,6 +25976,17 @@ fn jump<'a>(
             let operand = if is_null_constant(left) { right } else { left };
             platform_null_test(code, facades, *operator, operand, label, when_true)
         }
+        // `Char?`/`Int?`/`Long?` `==` a primitive of its type: the null-safe compare kotlinc writes, not `areEqual`.
+        Expr::Equality {
+            operator,
+            left,
+            right,
+            ..
+        } if matches!(operator, Eq::Equals | Eq::NotEquals)
+            && nullable_box_equality_primitive(left, right).is_some() =>
+        {
+            nullable_box_equality(code, facades, *operator, left, right, label, when_true)
+        }
         Expr::Equality {
             operator,
             left,
@@ -26860,12 +26993,173 @@ fn platform_right_tail<'a>(
     Ok(())
 }
 
-/// Unboxes a platform wrapper on the stack with its accessor (`intValue`, `longValue`).
-fn unbox_primitive_wrapper(code: &mut Code<'_>, prim: &str) {
-    let (wrapper, method) = if prim == "I" {
-        ("java/lang/Integer", "intValue")
+/// The primitive (`C`, `I` or `J`) of a `==`/`!=` between a nullable box of it (`Char?` from a `Map` get,
+/// `Int?`, `Long?`) and a non-null primitive of the same type, or `None`.
+fn nullable_box_equality_primitive(left: &Expr<'_>, right: &Expr<'_>) -> Option<&'static str> {
+    // `a?.f() == v` is the safe-call compare (`safe_primitive_equality`), not this one.
+    if is_safe_primitive_equality(left, right) {
+        return None;
+    }
+    fn boxed_primitive(expr: &Expr<'_>) -> Option<&'static str> {
+        if !matches!(expr.ty(), Type::Class { nullable: true, .. }) {
+            return None;
+        }
+        match descriptor(&expr.ty()).ok()?.as_str() {
+            "Ljava/lang/Character;" => Some("C"),
+            "Ljava/lang/Integer;" => Some("I"),
+            "Ljava/lang/Long;" => Some("J"),
+            _ => None,
+        }
+    }
+    fn primitive(expr: &Expr<'_>) -> Option<&'static str> {
+        if matches!(expr.ty(), Type::Flexible(..)) {
+            return None;
+        }
+        match descriptor(&expr.ty()).ok()?.as_str() {
+            "C" => Some("C"),
+            "I" => Some("I"),
+            "J" => Some("J"),
+            _ => None,
+        }
+    }
+    match (boxed_primitive(left), boxed_primitive(right)) {
+        (Some(_), Some(_)) => None,
+        (Some(wanted), None) => (primitive(right) == Some(wanted)).then_some(wanted),
+        (None, Some(wanted)) => (primitive(left) == Some(wanted)).then_some(wanted),
+        (None, None) => None,
+    }
+}
+
+/// `==` or `!=` of a nullable box (`Char?`, `Int?`, `Long?`) and a primitive of its type, as kotlinc has it,
+/// derived from kotlinc output (probe `15u43k3`, fixture `nullcmp15u43k3`). A `null` box is never equal, so the
+/// null path jumps on the constant. When the primitive is the right operand, the box is tested with the left
+/// primitive still on the stack (a `null` pops it: `pop`, or `pop2` for `long`). When the primitive is the right
+/// operand of a box on the left, it is saved in a temporary first, then the box is tested. A box from an erased
+/// `Map` get is `checkcast` to its wrapper first. Upstream source not read: the rule is derived from kotlinc
+/// output (no `Kotlin:` path cited).
+#[allow(clippy::too_many_arguments)]
+fn nullable_box_equality<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    operator: kt_front::fir::EqualityOperator,
+    left: &Expr<'a>,
+    right: &Expr<'a>,
+    label: usize,
+    when_true: bool,
+) -> Result<(), String> {
+    use kt_front::fir::EqualityOperator as Eq;
+    let prim = nullable_box_equality_primitive(left, right).ok_or_else(|| {
+        "a nullable box equality of this shape is not lowered yet (row 15u43k3)".to_owned()
+    })?;
+    let wrapper = crate::lambda::boxed(prim);
+    let jump_when_equal = matches!(operator, Eq::Equals) == when_true;
+    let unsupported =
+        || "a nullable box equality of this shape is not lowered yet (row 15u43k3)".to_owned();
+    // The box is the nullable operand: a `Class` type that is nullable (the primitive is never one).
+    let left_is_box = matches!(left.ty(), Type::Class { nullable: true, .. });
+    let saved = code.save_slots();
+    let fallthrough = code.new_label();
+    let unboxed = code.new_label();
+    if left_is_box {
+        let pushed = expression(code, facades, left)?;
+        if pushed != wrapper {
+            if !pushed.starts_with('L') {
+                return Err(unsupported());
+            }
+            code.insn(Insn::Type(op::CHECKCAST, wrapper_class(prim).to_owned()));
+        }
+        // `Int? == 0`: the unboxed value is tested itself, with no temporary (derived from kotlinc output, probe
+        // `15u43k3` `zeroRight`: `checkcast; dup; ifnonnull; pop; goto; intValue; ifne`).
+        if prim == "I"
+            && matches!(
+                right,
+                Expr::Const {
+                    value: kt_front::fir::Constant::Int(0),
+                    ..
+                }
+            )
+        {
+            code.op(op::DUP);
+            code.insn(Insn::Jump(op::IFNONNULL, unboxed));
+            code.op(op::POP);
+            code.insn(Insn::Jump(
+                op::GOTO,
+                if jump_when_equal { fallthrough } else { label },
+            ));
+            code.mark(unboxed);
+            unbox_primitive_wrapper(code, prim);
+            code.insn(Insn::Jump(
+                if jump_when_equal { op::IFEQ } else { op::IFNE },
+                label,
+            ));
+            code.mark(fallthrough);
+            code.free_temporaries(saved);
+            return Ok(());
+        }
+        let slot = code.temporary(prim);
+        if right.line() != 0 {
+            code.line(right.line());
+        }
+        if expression(code, facades, right)? != prim {
+            return Err(unsupported());
+        }
+        code.store(prim, slot);
+        code.op(op::DUP);
+        code.insn(Insn::Jump(op::IFNONNULL, unboxed));
+        code.op(op::POP);
+        code.insn(Insn::Jump(
+            op::GOTO,
+            if jump_when_equal { fallthrough } else { label },
+        ));
+        code.mark(unboxed);
+        unbox_primitive_wrapper(code, prim);
+        code.load(prim, slot);
+        compare_primitives(code, prim, jump_when_equal, label);
     } else {
-        ("java/lang/Long", "longValue")
+        let pushed = expression(code, facades, left)?;
+        if pushed != prim {
+            return Err(unsupported());
+        }
+        let right_pushed = expression(code, facades, right)?;
+        if right_pushed != wrapper {
+            if !right_pushed.starts_with('L') {
+                return Err(unsupported());
+            }
+            code.insn(Insn::Type(op::CHECKCAST, wrapper_class(prim).to_owned()));
+        }
+        code.op(op::DUP);
+        code.insn(Insn::Jump(op::IFNONNULL, unboxed));
+        code.op(op::POP);
+        code.op(if prim == "J" { op::POP2 } else { op::POP });
+        code.insn(Insn::Jump(
+            op::GOTO,
+            if jump_when_equal { fallthrough } else { label },
+        ));
+        code.mark(unboxed);
+        unbox_primitive_wrapper(code, prim);
+        compare_primitives(code, prim, jump_when_equal, label);
+    }
+    code.mark(fallthrough);
+    code.free_temporaries(saved);
+    Ok(())
+}
+
+/// The internal name of the wrapper class of a primitive (`C`, `I` or `J`).
+fn wrapper_class(prim: &str) -> &'static str {
+    match prim {
+        "I" => "java/lang/Integer",
+        "C" => "java/lang/Character",
+        _ => "java/lang/Long",
+    }
+}
+
+/// Unboxes a platform wrapper on the stack with its accessor (`intValue`, `longValue`, `charValue`).
+fn unbox_primitive_wrapper(code: &mut Code<'_>, prim: &str) {
+    let wrapper = wrapper_class(prim);
+    let method = match prim {
+        "I" => "intValue",
+        "C" => "charValue",
+        _ => "longValue",
     };
     code.insn(Insn::Method(
         op::INVOKEVIRTUAL,
@@ -27264,10 +27558,48 @@ where
 {
     code.after_unit = false;
     code.after_call_statement = false;
-    for statement_ in list {
-        self::statement(code, facades, statement_)?;
+    let list: Vec<&Statement<'a>> = list.into_iter().collect();
+    for (index, statement_) in list.iter().enumerate() {
+        let next = list.get(index + 1).copied();
+        statement_in_order(code, facades, statement_, next, None)?;
     }
     Ok(())
+}
+
+/// Lowers the statements of a body in order. `end_line` is the line of the body's closing brace, which is the line
+/// of the last statement's next instruction.
+pub fn statements_in_order<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    statements: &[Statement<'a>],
+    end_line: Option<u32>,
+) -> Result<(), String> {
+    for (index, statement_) in statements.iter().enumerate() {
+        let next = statements.get(index + 1);
+        statement_in_order(code, facades, statement_, next, end_line)?;
+    }
+    Ok(())
+}
+
+/// Lowers one statement, with the line of the statement after it (or of the body's end) for a discarded safe inline
+/// call's null path `nop`, which kotlinc writes only when that next line is another line (derived from kotlinc output,
+/// probe `fa` and `fk` of row 15u43j1a).
+fn statement_in_order<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    statement_: &Statement<'a>,
+    next: Option<&Statement<'a>>,
+    end_line: Option<u32>,
+) -> Result<(), String> {
+    let saved = code.next_statement_line.take();
+    code.next_statement_line = match next {
+        Some(Statement::Expr(next)) => Some(next.line()).filter(|line| *line != 0),
+        Some(_) => None,
+        None => end_line,
+    };
+    let result = self::statement(code, facades, statement_);
+    code.next_statement_line = saved;
+    result
 }
 
 pub fn statement<'a>(
@@ -34817,19 +35149,88 @@ fn safe_access_link<'a>(
         // Derived from kotlinc output (probe `p6`, `f`: `dup; ifnull L; ..; length; pop; goto E; L: pop; nop; E:`).
         // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt
         // A `Unit` lambda result is not pushed at all, as before (`v3` of fixture `takeletslot15s8s`).
-        if dropping
-            && chain_null.is_none()
-            && !chained
-            && !is_nothing(&plain.ty())
-            && result != "Lkotlin/Unit;"
-        {
+        if dropping && chain_null.is_none() && !chained && !is_nothing(&plain.ty()) {
+            // Derived from kotlinc output (probes `fa`, `fc`, `fe`, `ff`, `fi`, `fm` of row 15u43j1a, fixture
+            // `discardlet15u43j1`): the not-null path pops the value with no line of its own, then `goto` and
+            // the null path's `pop` carry the call's line; a `Unit` lambda writes its end `nop` on the call's
+            // line before the `goto`. A `nop` after the expansion's value is written after its `pop` (`fc`), and
+            // a box of the value is dropped with the `nop` after it (`fe`, `fi`).
+            let access_mapped = code.map_line(access_line);
+            // A not-null path that returns (`s?.let { return it.length }`) has no `goto`, and its null path no `nop`.
+            let returns = matches!(
+                code.insns
+                    .iter()
+                    .rev()
+                    .find(|insn| !matches!(insn, Insn::Label(_))),
+                Some(Insn::Op(op::IRETURN | op::ARETURN | op::RETURN))
+            );
+            // A lambda whose last expression is an `@InlineOnly` call (`{ println(it) }`) ends with the `nop` of that
+            // expansion, which kotlinc writes before the `goto` of a `Unit` value; a plain call (`{ drop(it) }`) does not.
+            let tail_inline = matches!(&plain, Expr::Call { args, .. } if args.iter().any(|a| {
+                matches!(a, Argument::Value(Expr::Lambda(lambda))
+                    if matches!(crate::inline::inline_tail(&lambda.body), Some(Expr::Call { function, .. }) if function.flags.inline))
+            }));
+            let unit_plain = result == "Lkotlin/Unit;" && !tail_inline;
+            let expansion_end = code.trailing_labels();
             // The expansion boxes the lambda's value (its `R` is erased); kotlinc pops the primitive.
-            let popped = code.drop_box().unwrap_or_else(|| result.clone());
-            discard(code, &popped);
+            if result == "Lkotlin/Unit;" {
+                // A `Unit` lambda's value is `Unit.INSTANCE`, which nothing uses: it is dropped, and the expansion's
+                // end `nop` is written on the call's line.
+                if let Some(at) = code
+                    .insns
+                    .iter()
+                    .rposition(|insn| !matches!(insn, Insn::Label(_)))
+                    && matches!(&code.insns[at], Insn::Field(_, owner, name, _) if owner == "kotlin/Unit" && name == "INSTANCE")
+                {
+                    code.insns.remove(at);
+                }
+                if tail_inline {
+                    code.scoped_nop();
+                }
+            } else {
+                let stripped = code.strip_trailing_nop();
+                let popped = code.drop_box().unwrap_or_else(|| result.clone());
+                if code.line_is_at_end() {
+                    code.lines.pop();
+                }
+                discard(code, &popped);
+                if stripped && popped.starts_with('L') {
+                    code.raw_line(access_mapped);
+                    code.scoped_nop_over(&expansion_end);
+                }
+            }
+            // After a return the `goto` is dead, and its line and the null path's are written unvisited (offset 0), as
+            // kotlinc has them (derived from kotlinc output: `early` of fixture `discardlet15u43j1`, `line 10: 0` twice).
+            if returns {
+                code.line_unvisited(access_line);
+                code.keep_last_line();
+                if let Some(&(label, _)) = code.lines.last() {
+                    code.unvisited_lines.insert(label);
+                }
+            } else if !unit_plain {
+                code.raw_line(access_mapped);
+            }
             code.insn(Insn::Jump(op::GOTO, end));
             code.mark(null);
             if temporary_slot.is_none() && !local_receiver && !builder_in_place {
+                if returns {
+                    code.line_unvisited(access_line);
+                    code.keep_last_line();
+                    if let Some(&(label, _)) = code.lines.last() {
+                        code.unvisited_lines.insert(label);
+                    }
+                } else {
+                    code.raw_line(access_mapped);
+                }
                 code.op(op::POP);
+                // The null path's `nop` is written when the next statement starts on another line (`fa` of
+                // row 15u43j1a: `s?.let { it.length }; return 1` on one line has none; derived from kotlinc output).
+                let next_line_differs = code
+                    .next_statement_line
+                    .is_none_or(|next| code.map_line(next) != access_mapped);
+                if !returns && next_line_differs {
+                    code.op(op::NOP);
+                }
             }
             code.mark(end);
             return Ok("V".to_owned());

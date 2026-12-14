@@ -3288,9 +3288,7 @@ pub fn lower_function<'a>(
             line,
             ..
         }) if !value_block => {
-            for statement in statements {
-                code::statement(&mut code, facades, statement)?;
-            }
+            code::statements_in_order(&mut code, facades, statements, Some(*end_line))?;
             if return_descriptor == "V" {
                 // A `tailrec` function's body is the loop's body: its end is a `break` to the loop's
                 // end, which is the return. kotlinc keeps the `goto` even when the return follows it,

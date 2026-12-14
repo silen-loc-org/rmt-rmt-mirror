@@ -851,13 +851,44 @@ pub(crate) fn remove_not_null_instanceofs(
     if folds.is_empty() {
         return insns;
     }
+    // A label that no jump, switch or handler reaches is not a join of paths: the instruction before it is the
+    // operand's producer (`aload_0; L; instanceof Integer`, a line label of the `when` branch).
+    let mut join_labels: HashSet<usize> = HashSet::new();
+    for insn in &insns {
+        match insn {
+            Insn::Jump(_, target) => {
+                join_labels.insert(*target);
+            }
+            Insn::TableSwitch {
+                default, labels, ..
+            }
+            | Insn::LookupSwitch {
+                default, labels, ..
+            } => {
+                join_labels.insert(*default);
+                join_labels.extend(labels.iter().copied());
+            }
+            _ => {}
+        }
+    }
+    for handler in handlers {
+        join_labels.extend([handler.start, handler.end, handler.handler]);
+    }
     // The instruction before a folded `instanceof` that pushes its operand: removed, or a `pop` in its place.
     let mut dropped: HashSet<usize> = HashSet::new();
     let mut popped: HashSet<usize> = HashSet::new();
     for &index in &folds {
-        match index.checked_sub(1).map(|previous| &insns[previous]) {
-            Some(Insn::Var(op::ALOAD, _)) | Some(Insn::Op(op::DUP | op::ACONST_NULL)) => {
-                dropped.insert(index - 1);
+        let producer = (0..index)
+            .rev()
+            .find(|at| !matches!(insns[*at], Insn::Label(label) if !join_labels.contains(&label)));
+        match producer {
+            Some(at)
+                if matches!(
+                    insns[at],
+                    Insn::Var(op::ALOAD, _) | Insn::Op(op::DUP | op::ACONST_NULL)
+                ) =>
+            {
+                dropped.insert(at);
             }
             _ => {
                 popped.insert(index);
@@ -867,6 +898,9 @@ pub(crate) fn remove_not_null_instanceofs(
     let mut out = Vec::with_capacity(insns.len() + popped.len());
     for (index, insn) in insns.into_iter().enumerate() {
         if dropped.contains(&index) {
+            // The load becomes an optional `nop` that keeps the check's line, as kotlinc's `nop` at the folded
+            // `is Int` does (derived from kotlinc output, fixture whenint15u43i2: `bipush 12; istore_0; nop; iload_0`).
+            out.push(Insn::Op(crate::code::OPTIONAL_NOP));
             continue;
         }
         if popped.contains(&index) {

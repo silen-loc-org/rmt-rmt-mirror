@@ -226,6 +226,9 @@ pub struct InlinedClass<'a> {
     /// The `this` of the caller's class, which the lambda captures (`LThermostat;`): the copy keeps it in
     /// `this$0`, after the captured values, and its body reads the caller's `this` through it.
     pub this_capture: Option<String>,
+    /// The lambda's value parameter is the element of a `Map.keys` receiver: a platform value class over a primitive,
+    /// whose property reads are checked first (`box-impl; checkNotNull`; see `Code::platform_value_locals`).
+    pub platform_value: bool,
 }
 
 /// A local that the lambda of an inlined copy captures: the copy's field, its descriptor, and the local.
@@ -242,12 +245,26 @@ fn is_anonymous(internal: &str) -> bool {
         .is_some_and(|(_, number)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Whether a call's receiver is the `keys` of a Java map (`HashMap`, `LinkedHashMap`): the element of such a receiver
+/// is a platform type, so a value class that a comparator's selector takes from it is checked before its property is read
+/// (derived from kotlinc output, fixture `valsel15u43c1`: `counts.keys.sortedBy { it.raw }` writes `box-impl;
+/// checkNotNull` in the copy's `compare`, where `keys` of a `Set<UserId>` local writes nothing).
+fn platform_keys_receiver(receiver: Option<&Expr<'_>>) -> bool {
+    matches!(
+        receiver,
+        Some(Expr::GetProperty { property: kt_front::fir::PropertyTarget::Property(symbol), dispatch: Some(map), .. })
+            if symbol.name == "keys"
+                && matches!(map.ty(), Type::Class { id, .. } if id.package.starts_with("java.util"))
+    )
+}
+
 /// The first library slot number of the captured locals read by a copy's constructor call, which no
 /// slot of a library body reaches.
 const CAPTURE_ALIAS_BASE: u32 = 0x4000_0000;
 
 /// Replaces `new C(lambda)` for a library anonymous class `C` by `new Copy()`, recording the copy with
 /// the lambda, as kotlinc does for an inline body. The argument is dropped with the lambda's load.
+#[allow(clippy::too_many_arguments)]
 fn copy_captured_lambdas<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -256,6 +273,7 @@ fn copy_captured_lambdas<'a>(
     lambda_slots: &HashMap<u32, Rc<Lambda<'a>>>,
     type_args: &[Type],
     aliases: &std::cell::RefCell<HashMap<u32, u16>>,
+    platform_receiver: bool,
 ) -> Result<Vec<Insn>, String> {
     let type_arguments: Vec<(String, Type)> = function
         .type_params
@@ -339,6 +357,7 @@ fn copy_captured_lambdas<'a>(
                 let _ = code.next_lambda_index(facades);
                 let (_, number) = code.next_marker();
                 let copy = facades.add_inlined(InlinedClass {
+                    platform_value: platform_receiver,
                     this_capture: this_capture.clone(),
                     captures: captures
                         .iter()
@@ -822,6 +841,7 @@ pub fn inlined_class<'a>(
                     } else {
                         unboxed_result(insns, invoke)
                     };
+                    code.platform_selector = class.platform_value;
                     let consumed = inline_lambda(
                         &mut code,
                         facades,
@@ -907,6 +927,7 @@ pub fn inlined_class<'a>(
                             code.marker_counts
                                 .insert(class.marker.clone(), class.number - 1);
                             let following = unboxed_result(insns, invoke);
+                            code.platform_selector = class.platform_value;
                             let consumed = inline_lambda(
                                 &mut code,
                                 facades,
@@ -6520,6 +6541,7 @@ fn expand_call<'a>(
         &lambda_slots,
         type_args,
         &capture_aliases,
+        platform_keys_receiver(receiver),
     )?;
     // An `@InlineOnly` body keeps no locals, so the marker of a lambda inlined into it (`require`'s
     // `$i$a$-require-..`, overwritten by its message before any load) is a dead store that kotlinc's
@@ -9418,6 +9440,7 @@ fn inline_lambda_body<'a>(
     // The initializer's own `Unit` inline call is this lambda's expansion when it is the first one lowered
     // (`stored_unit_call`, read here so that the body's lambdas do not take it).
     let stored_unit = std::mem::take(&mut code.stored_unit_call);
+    let platform_selector = std::mem::take(&mut code.platform_selector);
     let (parameters, return_type) = lambda::function_types(&lambda.ty)?;
     // The one value of a lambda with a receiver is its receiver, which the body reads as `this`;
     // otherwise each parameter of the lambda is a value of the call.
@@ -9849,6 +9872,15 @@ fn inline_lambda_body<'a>(
                 parameter_slots[index],
                 parameter_start,
             );
+            // A value class over a primitive that is the platform element of a `Map.keys` receiver (see
+            // `platform_keys_receiver`): its reads are checked (`Code::platform_value_locals`).
+            if platform_selector
+                && index == 0
+                && matches!(parameters.first(), Some(kt_front::types::Type::Class { id: class_id, nullable: false, .. })
+                    if crate::code::value_class_underlying(class_id).as_deref() == Some(descriptors[0].as_str()))
+            {
+                code.platform_value_locals.insert(*id);
+            }
         }
     }
     let outer_reference = std::mem::replace(&mut code.in_reference, lambda.from_reference);
