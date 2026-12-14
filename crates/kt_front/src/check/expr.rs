@@ -2982,8 +2982,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                 }
                 // A `var` of a nullable primitive initialized with a non-null value of it is smart cast to that
                 // primitive until it is assigned, as kotlinc's local keeps the primitive (row 15u12b1).
-                if property.mutable
-                    && let Some(initial) = &value
+                // Also a `val` initialized with a non-null `Int` value (`val x: Int? = n`, `n: Int`): kotlinc keeps the
+                // primitive local and `x!!` is no check (derived from kotlinc output, sweep `s15s4i2` `bangLocal`).
+                if let Some(initial) = &value
+                    && (property.mutable || !matches!(initial, Expr::Const { .. }))
                     && let Some(assigned) = assigned_int(&self.local_type(id), initial)
                 {
                     self.set_flow(FlowKey::Local(id), assigned);

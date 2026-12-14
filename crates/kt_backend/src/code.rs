@@ -27917,8 +27917,11 @@ fn statement_after<'a>(
                 }
             ) {
                 // The `nop` comes with the head's line entry: a loop on the line of the statement before
-                // it has none (sweep `w28`, all on line 1).
-                if code.line_count() != lines_before {
+                // it has none (sweep `w28`, all on line 1). It is also not written when the body's first
+                // statement is on the head's line: that statement's line entry takes the head's offset,
+                // and the head's own entry is dropped (`while (true) { n++; if (n > 3) break }` on one
+                // line, derived from kotlinc output: probes `c2`, `c3`, `c6`, `d29`, `d05`, `d40`).
+                if code.line_count() != lines_before && body_first_line(body) != Some(*line) {
                     code.insn(Insn::Op(op::NOP));
                 }
             } else {
@@ -31937,6 +31940,51 @@ fn check_platform_result(code: &mut Code<'_>, name: &str) {
 
 /// A `for` over an `Iterable`, which calls its iterator, or over an array of references, which indexes
 /// it, as kotlinc compiles them. The loop variable is the element, cast to its class.
+/// The receiver of `withIndex()` in a `for ((i, c) in s.withIndex())` over a `String` or a `CharSequence`, with its
+/// kind and the component variables: the index (`None` for `_`) and the element, which must be named.
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/WithIndexHandler.kt:matchIterable
+// Derived from kotlinc output for the index copy and the slots (sweep `a35`, `balanced`: index, length, `i`, `c`).
+fn with_index_string<'a, 'b>(
+    iterable: &'b Expr<'a>,
+    destructured: &[(LocalId, Expr<'a>)],
+    discard: bool,
+) -> Option<(&'b Expr<'a>, CharSeq, Option<LocalId>, LocalId)> {
+    let Expr::Call {
+        function,
+        extension: Some(receiver),
+        args,
+        ..
+    } = iterable
+    else {
+        return None;
+    };
+    // `String.withIndex()` is `kotlin.text.withIndex` (`CharSequence.withIndex`), not a collection function.
+    let from_text =
+        matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.text");
+    if function.name != "withIndex" || !from_text || !args.is_empty() || discard {
+        return None;
+    }
+    let kind = match descriptor(&receiver.ty()).ok()?.as_str() {
+        "Ljava/lang/String;" => CharSeq::String,
+        "Ljava/lang/CharSequence;" => CharSeq::Sequence,
+        _ => return None,
+    };
+    let mut index = None;
+    let mut element = None;
+    for (id, call) in destructured {
+        let Expr::Call { function, .. } = call else {
+            return None;
+        };
+        let descriptor = descriptor(&call.ty()).ok()?;
+        match function.name.as_str() {
+            "component1" if descriptor == "I" => index = Some(*id),
+            "component2" if descriptor == "C" => element = Some(*id),
+            _ => return None,
+        }
+    }
+    Some((receiver, kind, index, element?))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn element_loop<'a>(
     code: &mut Code<'a>,
@@ -31959,7 +32007,15 @@ fn element_loop<'a>(
             );
         }
         return char_sequence_loop(
-            code, facades, loop_key, variable, iterable, kind, body, line,
+            code, facades, loop_key, variable, None, iterable, kind, body, line,
+        );
+    }
+    // `for ((i, c) in s.withIndex())` over a `String` is the character loop with the index copied.
+    if let Some((receiver, kind, index, element)) =
+        with_index_string(iterable, destructured, discard)
+    {
+        return char_sequence_loop(
+            code, facades, loop_key, element, index, receiver, kind, body, line,
         );
     }
     // `for ((i, v) in list.withIndex())` over a `List` is kotlinc's index loop (`WithIndexLoopHeader`).
@@ -32560,6 +32616,7 @@ fn char_sequence_loop<'a>(
     facades: &Module<'a>,
     loop_key: u32,
     variable: LocalId,
+    index_variable: Option<LocalId>,
     iterable: &Expr<'a>,
     kind: CharSeq,
     body: &Expr<'a>,
@@ -32631,6 +32688,15 @@ fn char_sequence_loop<'a>(
         }
     }
     code.insn(Insn::Jump(op::IF_ICMPGE, finish));
+    let inner = code.open_scope();
+    // `val i = index` for `for ((i, c) in s.withIndex())`: a copy of the index, before the character is read.
+    if let Some(index_id) = index_variable {
+        code.load("I", index);
+        let slot = code.next_slot();
+        code.store("I", slot);
+        let start = code.here();
+        code.declare(index_id, "I", start, false);
+    }
     push_chars(code, facades, iterable, object, &object_descriptor, kind)?;
     code.load("I", index);
     if kind == CharSeq::String {
@@ -32650,7 +32716,6 @@ fn char_sequence_loop<'a>(
             true,
         ));
     }
-    let inner = code.open_scope();
     let slot = code.next_slot();
     code.store("C", slot);
     let start = code.here();
@@ -32711,6 +32776,18 @@ fn ends_with_inline_call(body: &Expr<'_>) -> bool {
 
 /// `if`'s condition, its then-branch and its line.
 type TailIf<'r, 'a> = (&'r [Statement<'a>], &'r Expr<'a>, &'r Expr<'a>, u32);
+
+/// The line of a loop body's first statement, for the `while (true)` head's `nop` (see `Statement::While`).
+fn body_first_line(body: &Expr<'_>) -> Option<u32> {
+    match body {
+        Expr::Block { statements, .. } => match statements.first()? {
+            Statement::Expr(expr) => Some(expr.line()),
+            Statement::Local { line, .. } => Some(*line),
+            _ => None,
+        },
+        expr => Some(expr.line()),
+    }
+}
 
 fn tail_if<'r, 'a>(body: &'r Expr<'a>) -> Option<TailIf<'r, 'a>> {
     let Expr::Block { statements, .. } = body else {
