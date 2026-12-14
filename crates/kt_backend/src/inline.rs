@@ -356,7 +356,13 @@ fn expand_with<'a>(
                 // A module value class given to a type parameter of the body stays its underlying value (kotlinc
                 // inlines the substituted body, see `inline_unboxed_underlying`).
                 let unboxed = code::inline_unboxed_underlying(parameter, value);
-                let boxed_store = store_boxed && unboxed.is_some();
+                // A reified type parameter is erased in the copy, so a value class over a primitive given to it is an
+                // `Object` local, boxed at its store (`register(Id(10))`: `box-impl; astore`; derived from kotlinc
+                // output, probe `p33`).
+                let reified_parameter = matches!(&parameter.ty, Type::Param { id, .. } if code::type_param_reified(*id));
+                let primitive_unboxed = unboxed.as_deref().is_some_and(|d| !d.starts_with('L'));
+                let boxed_store =
+                    unboxed.is_some() && (store_boxed || (reified_parameter && primitive_unboxed));
                 let descriptor = match &unboxed {
                     Some(_) if boxed_store => String::new(),
                     Some(underlying) => underlying.clone(),

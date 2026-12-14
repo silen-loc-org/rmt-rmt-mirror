@@ -2731,10 +2731,12 @@ impl<'s, 'a> Checker<'s, 'a> {
                 let accessor_key = self.key();
                 self.targets.push(ReturnTarget {
                     key: accessor_key,
+                    // An accessor's label is not an identifier, so a function named `get` or `set` (its label is
+                    // its name) is not taken for a getter or setter by `return` (row 15r19l).
                     label: Some(if getter {
-                        "get".to_owned()
+                        "<get>".to_owned()
                     } else {
-                        "set".to_owned()
+                        "<set>".to_owned()
                     }),
                     expected: if getter {
                         (declared).then(|| ty.clone())

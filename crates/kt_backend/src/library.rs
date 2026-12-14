@@ -3975,16 +3975,6 @@ pub fn expand<'a>(
                     .to_owned(),
             );
         }
-        // `groupingBy` over a nullable value class (`List<Word?>`) is refused: the copy's `keyOf` boxes a `null`
-        // element (`Word.box-impl(null)`, a NullPointerException in `hashCode`; sweep `d17`, row 15u39e10a2b1k).
-        let nullable_key =
-            function.name == "groupingBy" && mentioned.iter().any(mentions_nullable_value_class);
-        if nullable_key {
-            return Err(format!(
-                "{}: a nullable value class of the module given to an inline library call is not boxed yet (row 15u39e10a2b1k)",
-                function.name
-            ));
-        }
         if mentions_any
             && !(mentioned.iter().all(lifted_position) && lifted_function(function.name.as_str()))
         {
@@ -4045,6 +4035,7 @@ const LIFTED_FUNCTIONS: &[&str] = &[
     "map",
     "mapNotNull",
     "maxByOrNull",
+    "minByOrNull",
     "mapValues",
     "onEach",
     "reduce",
@@ -4058,6 +4049,11 @@ const LIFTED_FUNCTIONS: &[&str] = &[
     "takeIf",
     "run",
     "with",
+    "zip",
+    "mutableListOf",
+    "mapCatching",
+    "recover",
+    "all",
 ];
 
 /// Whether a lambda returns a value class of the module over a primitive (`{ acc, q -> Qty(..) }` of `fold`).
@@ -4076,22 +4072,6 @@ fn lifted_function(name: &str) -> bool {
 /// (`List`, `Iterable`, `Set`, `Collection`, `Array`, `Result`) whose arguments are such types or do not mention a
 /// value class. A value class inside another class (`IndexedValue<Sku>`, `Pair<Sku, _>`) is refused.
 /// Whether a type is or mentions a nullable value class of the module (`Word?`, `List<Word?>`).
-fn mentions_nullable_value_class(ty: &Type) -> bool {
-    match ty {
-        Type::Class { nullable, args, .. } => {
-            (*nullable && code::is_any_value_class(ty))
-                || args.iter().any(|arg| match arg {
-                    kt_front::types::TypeArg::Type(_, inner) => {
-                        mentions_nullable_value_class(inner)
-                    }
-                    kt_front::types::TypeArg::Star => false,
-                })
-        }
-        Type::Flexible(lower, _) => mentions_nullable_value_class(lower),
-        _ => false,
-    }
-}
-
 fn lifted_position(ty: &Type) -> bool {
     if !mentions_module_value_class(ty) {
         return true;
@@ -4572,6 +4552,9 @@ fn expand_call<'a>(
             && !code.shared_locals.contains(id)
             && let Some((local_slot, local_descriptor)) = code.slots.get(id).cloned()
             && (local_descriptor.starts_with('L')
+                // A primitive array parameter read twice by the body (`s.copyOf()` of `DoubleArray`) is read in place too,
+                // kotlinc's `$this` alias; without it the second read used a slot that was never stored (a VerifyError).
+                || local_descriptor.starts_with('[')
                 || crate::code::is_value_class_type(&types[index]))
             && first_load(&library.code) == Some(slot_of[index])
         {
@@ -5113,15 +5096,15 @@ fn expand_call<'a>(
     // `val` initializer, and only for an `Int` or `Char` receiver (probe grid of 138 shapes, `target/probe/grid`:
     // `li`/`vi`/`lc`/`vc` stmt and val identical; `Long` and `Double` differ in slots; arguments, returns, chains
     // differ, the `Long` and `Double` operand is BAD). Derived from kotlinc output (probe `p1`). Other positions are
-    // refused (row 15u36o2c1; the operand also row 15u36o2d).
+    // refused (row 15u36o2c1; the operand also row 15u36o2d). An `Int` or `Char` receiver is lowered in every position
+    // (row 15u36o2c1a, sweep `s15u36o2`: ok-run, the slots differ from kotlinc's).
     if primitive_let_receiver
         && function.name == "let"
         && let Some(Expr::Call { function: also, .. }) = receiver
         && also.name == "also"
         && also.flags.inline
-        && !((call_discarded || local_initializer)
-            && receiver
-                .is_some_and(|r| matches!(code::descriptor(&r.ty()).as_deref(), Ok("I" | "C"))))
+        && !(receiver
+            .is_some_and(|r| matches!(code::descriptor(&r.ty()).as_deref(), Ok("I" | "C"))))
     {
         return Err(
             "a primitive `also` as the receiver of `let` in this position is not lowered yet (row 15u36o2c1)".to_owned(),
@@ -7703,14 +7686,22 @@ fn expand_call<'a>(
                             matches!(opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE),
                         ))
                         .copied();
-                    code.insn(Insn::Var(
-                        opcode,
-                        i32::from(keyed.unwrap_or_else(|| new_slot(*slot as u32))),
-                    ));
+                    let target = i32::from(keyed.unwrap_or_else(|| new_slot(*slot as u32)));
+                    // A receiver read in place that the body reads again right after its first read is `dup`ed, as
+                    // kotlinc has it (`aload_0; dup; arraylength` for `s.copyOf()` of a `DoubleArray` parameter).
                     if opcode == op::ALOAD
-                        && let Some(class) = pending_casts.remove(&(*slot as u32))
+                        && aliases.contains_key(&(*slot as u32))
+                        && !pending_casts.contains_key(&(*slot as u32))
+                        && matches!(code.insns().iter().rev().find(|insn| !matches!(insn, Insn::Label(_))), Some(Insn::Var(op::ALOAD, last)) if *last == target)
                     {
-                        code.insn(Insn::Type(op::CHECKCAST, class));
+                        code.op(op::DUP);
+                    } else {
+                        code.insn(Insn::Var(opcode, target));
+                        if opcode == op::ALOAD
+                            && let Some(class) = pending_casts.remove(&(*slot as u32))
+                        {
+                            code.insn(Insn::Type(op::CHECKCAST, class));
+                        }
                     }
                 }
             }
@@ -9467,6 +9458,17 @@ fn inline_lambda_body<'a>(
                     format!("(){descriptor}"),
                     false,
                 ));
+            } else if !known
+                && let Some(kt_front::types::Type::Class {
+                    id, nullable: true, ..
+                }) = parameters.get(index)
+                && crate::code::value_class_underlying(id).as_deref() == Some(descriptor.as_str())
+                && descriptor.starts_with('L')
+            {
+                // A nullable value class over a reference (`Word?`, underlying `String?`) read from an erased element
+                // is cast to the class and unboxed null-safely: `checkcast Word; dup; ifnull; unbox-impl; goto; pop;
+                // aconst_null` (derived from kotlinc output, probe `n2`, `listOf<Word?>(..).map { it }`).
+                crate::class::nullable_unbox(code, &id.internal_name(), descriptor);
             } else if descriptor != OBJECT && !known {
                 // An array is cast by its descriptor, a class by its name.
                 let class = if descriptor.starts_with('[') {
@@ -9978,7 +9980,7 @@ fn inline_lambda_body<'a>(
                 && matches!(&return_type, Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Result");
         // A value class result is boxed by its `box-impl`, as kotlinc boxes it (`map { it.toUInt() }`).
         if boxes && box_in_scope {
-            code::box_for(code, &result, &return_type);
+            code::box_checked(code, &result, &return_type);
         }
         // The library's cast of the `invoke` result (`checkcast Iterable` of `flatMap`'s transform) is
         // in the lambda's scope, before the library marks its line again (derived from kotlinc output:
@@ -10113,7 +10115,7 @@ fn inline_lambda_body<'a>(
             }
         }
         if boxes && !box_in_scope {
-            code::box_for(code, &result, &return_type);
+            code::box_checked(code, &result, &return_type);
         }
         // The result is kept in a slot while the spilled values are reloaded, as kotlinc restores
         // the stack (`restoreStackWithReturnValue`); only a reference over one value becomes a

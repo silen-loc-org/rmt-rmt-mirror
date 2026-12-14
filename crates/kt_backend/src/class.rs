@@ -408,14 +408,9 @@ pub fn class<'a>(
         let delegate = delegate_of(checked, &property.name);
         // An `override` or `open` property has the open modality in its flags.
         let overriding = overrides(property) || property.modality == Modality::Open;
-        // A user-delegated private, public or open property is lowered (fixture `delegprop15r44a1a6`); a
-        // `lazy` private one, and an `override`, `internal` or `protected` delegated one, are not yet.
+        // A user-delegated private, public or open property is lowered (fixture `delegprop15r44a1a6`), and a
+        // `lazy` private one (fixture `privdeleg15r44a1a6b`); an `override`, `internal` or `protected` delegated one is not yet.
         let user = user_delegate(checked, &property.name).is_some();
-        if delegate.is_some() && property.visibility == Visibility::Private && !user {
-            return Err(format!(
-                "class {name}: private delegated properties are not lowered yet (row 15r44a1a6b)"
-            ));
-        }
         if user
             && (!matches!(
                 property.visibility,
@@ -591,7 +586,7 @@ pub fn class<'a>(
             } else {
                 (if delegate.is_some() {
                     // A private user-delegated property keeps the private visibility (`514`) with `isDelegated`.
-                    let base = if private && user_delegate(checked, &property.name).is_some() {
+                    let base = if private {
                         514 | (1 << 15)
                     } else {
                         DELEGATED_PROPERTY_FLAGS
@@ -653,7 +648,8 @@ pub fn class<'a>(
             // A private property's getter is in the metadata only when it has a body (kotlinc, fixture `privget15r19k`).
             getter_name: if (private
                 && !code::has_custom_getter(property)
-                && !user_delegate(checked, &property.name).is_some())
+                && !user_delegate(checked, &property.name).is_some()
+                && delegate.is_none())
                 || is_const
             {
                 String::new()
@@ -707,7 +703,7 @@ pub fn class<'a>(
         // A user-delegated private property has its getter (it calls `getValue`), as kotlinc writes it.
         if (property.visibility != Visibility::Private
             || code::has_custom_getter(property)
-            || user_delegate(checked, &property.name).is_some())
+            || delegate.is_some())
             && !is_const
         {
             getters.push((property.clone(), getter, descriptor));
@@ -3499,6 +3495,7 @@ fn delegated_getter<'a>(
     code.this_local(class, start);
     code.line(line);
     // An object's delegate field is static, so its getter reads it without `this` (derived from kotlinc output).
+    // A private `lazy` getter has no nullability annotation (fixture `privdeleg15r44a1a6b`: `private final getIndex()`).
     if object {
         code.insn(Insn::Field(
             op::GETSTATIC,
@@ -3525,10 +3522,14 @@ fn delegated_getter<'a>(
         signature: None,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
-        invisible_annotations: nullability(&property.ty)
-            .map(annotation)
-            .into_iter()
-            .collect(),
+        invisible_annotations: if property.visibility == Visibility::Private {
+            Vec::new()
+        } else {
+            nullability(&property.ty)
+                .map(annotation)
+                .into_iter()
+                .collect()
+        },
         visible_parameter_annotations: Vec::new(),
         annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
@@ -11221,7 +11222,7 @@ fn override_bridge(
 /// A bridge's argument of a nullable value class over a reference (`Sku?`, the bridge's `Object` cast to `Sku`): `checkcast
 /// Sku; dup; ifnull null; unbox-impl; goto end; null: pop; aconst_null; end:`, as kotlinc writes it (derived from kotlinc
 /// output, probe `c2`, `SkuHandler.handle(Object)` of `Handler<Sku?>`; row 15u40c2).
-fn nullable_unbox(code: &mut Code<'_>, value: &str, underlying: &str) {
+pub(crate) fn nullable_unbox(code: &mut Code<'_>, value: &str, underlying: &str) {
     let null = code.new_label();
     let end = code.new_label();
     code.insn(Insn::Type(op::CHECKCAST, value.to_owned()));
