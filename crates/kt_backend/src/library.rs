@@ -6473,6 +6473,34 @@ fn expand_call<'a>(
             }
         }
     }
+    let previous_outer_hoist = code.outer_hoist.clone();
+    // A lambda that reads the enclosing class's `this` through the `this$0` field of an inner class (`apply { f() }`
+    // with `f` a member of the outer class) gets that instance copied into a local before the lambda's receiver:
+    // kotlinc stores `aload_0; getfield this$0` in a temporary, then the receiver, and the body reads the
+    // temporary. Derived from kotlinc output (probes p1, p3, p4 of row 15u42a3: `astore_3` before the receiver's `astore 4`).
+    if !code.in_reference
+        && let (Some(this_class), Some(this_slot)) = (code.this_class.clone(), code.this_slot)
+        && let Some((outer, field, outer_descriptor)) = code.outer_field.clone()
+        && passed.iter().any(|parameter| {
+            matches!(parameter, Passed::Lambda(lambda) if lambda.this_classes.iter().any(|class| {
+                class.as_ref().is_some_and(|class| class.internal_name() == outer)
+            }))
+        })
+    {
+        let slot = new_slot_base(next_parameter);
+        code.reserve(1);
+        spill_shift.set(spill_shift.get() + 1);
+        code.load(&format!("L{this_class};"), this_slot);
+        code.insn(Insn::Field(
+            op::GETFIELD,
+            this_class,
+            field,
+            outer_descriptor.clone(),
+        ));
+        code.store(&outer_descriptor, slot);
+        code.outer_hoist = Some((outer, slot, outer_descriptor));
+        bound_end = bound_end.max(slot.saturating_add(1));
+    }
     let hoist_to = code.insns().len();
     // The inlined body starts with a `nop`, which kotlinc keeps when it is the only instruction
     // between a line number (the call's, written after the arguments) and the start of the
@@ -8489,6 +8517,7 @@ fn expand_call<'a>(
     for id in bound_values {
         code.slots.remove(&id);
     }
+    code.outer_hoist = previous_outer_hoist;
     for id in hoisted_cells {
         code.shared_locals.remove(&id);
     }

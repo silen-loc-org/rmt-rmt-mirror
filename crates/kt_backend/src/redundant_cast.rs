@@ -266,7 +266,8 @@ fn execute(analysis: &Analysis<'_>, index: usize, frame: &mut Frame) -> Result<(
     match &analysis.insns[index] {
         Insn::Label(_) => {}
         Insn::Op(opcode) => match *opcode {
-            op::NOP => {}
+            // An optional `nop` (`code::OPTIONAL_NOP`) is a `nop` to the data-flow.
+            op::NOP | crate::code::OPTIONAL_NOP => {}
             op::ACONST_NULL => stack.push(Value::Null),
             op::ICONST_M1..=op::ICONST_5 => push(stack, "I"),
             op::LCONST_0 | op::LCONST_1 => push(stack, "J"),

@@ -44,7 +44,7 @@ fun main() {
     for (s in shapes) {
         println("${s.name}: ${describe(s)} area=${"%.3f".format(area(s))}")
     }
-    println(shapes.map { scale(it, 2.0) })
+    println(shapes.map { scale(it, 2.0).toString().substringBefore('@') })
     println(shapes.sumOf { area(it) }.toInt())
     val total = shapes.filterIsInstance<Rect>().fold(0.0) { acc, r -> acc + r.w + r.h }
     println("rect perimeter-ish $total")

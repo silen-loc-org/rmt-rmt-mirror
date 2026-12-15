@@ -919,6 +919,9 @@ pub struct Code<'a> {
     /// The captured extension receivers of an anonymous object's member that an inlined lambda reads, by key,
     /// hoisted into a local of the expansion (`aload_0; getfield $this_wrap; astore_3`) with the slot and descriptor.
     pub(crate) receiver_hoists: HashMap<u32, (u16, String)>,
+    /// The enclosing class's `this` (read from `this$0`) that an inlined lambda reads, hoisted into a local of
+    /// the expansion before the lambda's receiver: the class, the slot and the descriptor (row 15u42a3).
+    pub(crate) outer_hoist: Option<(String, u16, String)>,
     /// The extension receivers of the lambdas being inlined, by the lambda's key, with the slot that
     /// holds each one in the expansion.
     pub(crate) inline_receivers: HashMap<u32, (u16, String)>,
@@ -6840,6 +6843,10 @@ fn expression_inner<'a>(
                 && matches!(primitive.as_str(), "I" | "J" | "D" | "F" | "C" | "Z")
             {
                 let pushed = expression(code, facades, receiver)?;
+                // A boxed receiver of its own wrapper (a safe call's temporary of `Int?`, or a local smart cast to `Int`)
+                // is unboxed with its accessor, as kotlinc has it: `aload; dup; ifnull; intValue; String.valueOf(I)`
+                // (derived from kotlinc output, probe `safeprim15u41e5a`; without it the verifier sees an `Integer`).
+                let pushed = unbox_wrapper_receiver(code, pushed, &receiver.ty(), &primitive);
                 // An erased generic read of a primitive type (`it.value` of a `Step<Int>`) is unboxed through `Number`
                 // before `String.valueOf(I)`, as kotlinc has it (derived from kotlinc output, probe `st`: `checkcast
                 // Number; intValue; String.valueOf(I)`). Without it the verifier sees an `Object` (sweep `d05`).
@@ -7285,6 +7292,18 @@ fn expression_inner<'a>(
                 // marked again before its instruction (`h xor ch.code.toLong()` has `line 8: 34` at the `i2l`,
                 // derived from kotlinc output: probe `s2`, sweep `a19`).
                 if *line != 0 && code.char_code_reset_at == Some(code.line_count()) {
+                    let mapped = code.map_line(*line);
+                    code.line_mark(mapped);
+                }
+                // An inline call receiver (`list.sumOf { it }.toLong()`) resets kotlinc's last line too, so the
+                // conversion's line is marked again even when the last entry is that line (derived from kotlinc
+                // output, probe `p1`: `line 9: 67` at the `i2l`).
+                // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+                if *line != 0
+                    && expands_inline(receiver)
+                    && (code.source_reset_at == Some(code.line_count())
+                        || code.line_reset_at == Some(code.line_count()))
+                {
                     let mapped = code.map_line(*line);
                     code.line_mark(mapped);
                 }
@@ -17418,6 +17437,34 @@ fn mark_after_inline_receiver(
     }
 }
 
+/// The invoke of a call whose last argument is an inline call with a lambda marks the call's line again, when that
+/// expansion reset kotlinc's last line (`lines.add(footer(data.sumOf { it.second }))` on one line: `line 18`
+/// before `invokevirtual footer`, sweep `b27`). `reset_before` is the reset state before the arguments.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+fn mark_after_inline_arguments(
+    code: &mut Code<'_>,
+    facades: &Module<'_>,
+    args: &[Argument<'_>],
+    call_line: u32,
+    reset_before: (Option<usize>, Option<usize>),
+) {
+    // Only the last argument: a later argument's load is written after the reset, and the invoke then has no
+    // mark of its own (`invokeAll(xs.map { .. }, timeout, unit)`, fixture `dnn15s1a6`).
+    let lambda_argument = matches!(
+        args.iter().rev().find(|argument| !matches!(argument, Argument::Default)),
+        Some(Argument::Value(value)) if has_inline_lambda_call(facades, value)
+    );
+    if call_line != 0
+        && lambda_argument
+        && (code.line_reset_at, code.source_reset_at) != reset_before
+        && (code.source_reset_at == Some(code.line_count())
+            || code.line_reset_at == Some(code.line_count()))
+    {
+        let mapped = code.map_line(call_line);
+        code.line_mark(mapped);
+    }
+}
+
 /// Like `arguments`, but emits each value argument's source line before evaluating it and, when
 /// `restore_line` is true, restores `call_line` after arguments before the call instruction.
 /// When `track_call_line` is true (`Expr::Call`, not `Expr::New`), records `call_line` in
@@ -20398,10 +20445,14 @@ fn call_member<'a>(
         matches!(receiver, Expr::Call { function, .. } if function.flags.inline);
     // The receiver stays on the stack under the arguments, so a `break` or `continue` in them pops it.
     code.jump_stack.push(pushed.clone());
+    let reset_before = (code.line_reset_at, code.source_reset_at);
     let mask = arguments_with_lines(code, facades, function, args, call_line, true, true);
     code.jump_stack.pop();
     let mask = mask?;
     mark_after_inline_receiver(code, receiver, args, call_line);
+    if mask == 0 {
+        mark_after_inline_arguments(code, facades, args, call_line, reset_before);
+    }
     // The `invoke` of a class that implements a function type returns the boxed result.
     let boxed_invoke = function.name == "invoke"
         && matches!(&function.owner, Owner::Class(declaring)
@@ -21400,6 +21451,7 @@ fn call_source_function<'a>(
     // left out: kotlinc's line of the statement starts at the call (`println(sumVararg())`, probe `forvararg15u7a`).
     let empty_first = starts_with_empty_vararg(args);
     let array_start = code.insns.len();
+    let reset_before = (code.line_reset_at, code.source_reset_at);
     let mask = arguments_with_lines(code, facades, function, args, line, true, true)?;
     if empty_first {
         // The statement's entry is at the array's start when only labels lie between it and the array.
@@ -21422,6 +21474,11 @@ fn call_source_function<'a>(
         + 1..]
         .to_owned();
     if mask == 0 {
+        // An argument that expanded an inline call resets kotlinc's last line, so the invoke marks the call's
+        // line again even when the last entry is the same line (`f(list.sumOf { it })` on one line: `line 4`
+        // at the `invokestatic f` after the lambda's `line 4`, derived from kotlinc output, probe `p1`).
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+        mark_after_inline_arguments(code, facades, args, line, reset_before);
         let mut target_name = method_name(function);
         if function.visibility == kt_front::symbols::Visibility::Private && code.owner != *facade {
             let names = function.params.iter().map(|p| p.name.clone()).collect();
@@ -27869,6 +27926,33 @@ fn unbox_erased_operand<'a>(
 
 /// A generic member's erased value (`Object`, `p.second` of a `Pair<String, Int>`) that has the primitive
 /// type `wanted` is unboxed to it, as kotlinc materializes a call at its type. Other values are unchanged.
+/// Unboxes a receiver on the stack that is the wrapper of its own primitive `wanted` (`Integer` for `I`), with the
+/// wrapper's accessor and no `checkcast`, as kotlinc reads a boxed safe-call temporary or smart-cast local (derived
+/// from kotlinc output, probe `safeprim15u41e5a`: `dup; ifnull; invokevirtual Integer.intValue`). Returns the
+/// primitive descriptor, or the pushed descriptor unchanged when it is not that wrapper.
+fn unbox_wrapper_receiver(code: &mut Code<'_>, pushed: String, ty: &Type, wanted: &str) -> String {
+    let (wrapper, method) = match wanted {
+        "I" => ("java/lang/Integer", "intValue"),
+        "Z" => ("java/lang/Boolean", "booleanValue"),
+        "C" => ("java/lang/Character", "charValue"),
+        "J" => ("java/lang/Long", "longValue"),
+        "D" => ("java/lang/Double", "doubleValue"),
+        "F" => ("java/lang/Float", "floatValue"),
+        _ => return pushed,
+    };
+    if pushed != format!("L{wrapper};") || descriptor(ty).as_deref() != Ok(wanted) {
+        return pushed;
+    }
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        wrapper.to_owned(),
+        method.to_owned(),
+        format!("(){wanted}"),
+        false,
+    ));
+    wanted.to_owned()
+}
+
 fn unbox_erased_part<'a>(
     code: &mut Code<'a>,
     expr: &Expr<'a>,
@@ -34580,6 +34664,13 @@ pub fn load_this<'a>(code: &mut Code<'a>, class: &ClassId) -> Result<String, Str
     // reads it.
     if let Some((owner, field)) = object_singleton(&name) {
         code.insn(Insn::Field(op::GETSTATIC, owner, field, descriptor.clone()));
+        return Ok(descriptor);
+    }
+    // An inlined lambda reads the enclosing `this` from its hoisted local (row 15u42a3).
+    if let Some((outer, hoisted, descriptor)) = code.outer_hoist.clone()
+        && outer == name
+    {
+        code.load(&descriptor, hoisted);
         return Ok(descriptor);
     }
     match (code.outer_field.clone(), slot, code.this_class.clone()) {
