@@ -11710,6 +11710,40 @@ fn special_bridges(
     Ok(out)
 }
 
+/// A type with every type parameter replaced by `Any?`, type arguments included (`MutableCollection<V>` is
+/// `MutableCollection<Any?>`): the erasure of a generic return type.
+fn erase_type_parameters(ty: &Type) -> Type {
+    match ty {
+        Type::Param { .. } => Type::nullable_any(),
+        Type::Class {
+            id,
+            args,
+            nullable,
+            extension,
+            meta,
+        } => Type::Class {
+            id: id.clone(),
+            args: args
+                .iter()
+                .map(|arg| match arg {
+                    TypeArg::Star => TypeArg::Star,
+                    TypeArg::Type(variance, ty) => {
+                        TypeArg::Type(*variance, erase_type_parameters(ty))
+                    }
+                })
+                .collect(),
+            nullable: *nullable,
+            extension: *extension,
+            meta: meta.clone(),
+        },
+        Type::Flexible(lower, upper) => Type::Flexible(
+            Box::new(erase_type_parameters(lower)),
+            Box::new(erase_type_parameters(upper)),
+        ),
+        Type::Error => Type::Error,
+    }
+}
+
 /// The arguments of a built-in class as a member's signature takes them: a type parameter's primitive
 /// argument is boxed (`V` = `Long` is `java.lang.Long`), taken as nullable, which maps it to the
 /// boxed class and leaves the generic signature unchanged (derived from kotlinc output).
@@ -11756,6 +11790,9 @@ fn java_collection_bridges(
         // `java.lang.Long`): the arguments are taken as nullable, which maps them to the boxed
         // class and leaves the generic signature unchanged (derived from kotlinc output).
         let substitution = boxed_substitution(&member.substitution);
+        // The special bridges of a property get the substituted signature; the bridge that calls the
+        // superclass's getter gets the erased one (see the property arm).
+        let mut special_signature: Option<String> = None;
         let (name, descriptor, signature, kotlin_names, default, unsubstituted) =
             match (&member.function, &member.property) {
                 (Some(function), _) => {
@@ -11798,7 +11835,15 @@ fn java_collection_bridges(
                 (None, Some(property)) => {
                     let ty = kt_front::session::substitute(&property.ty, &substitution);
                     let descriptor = format!("(){}", code::descriptor(&ty)?);
-                    let signature = generic_property_signature(&ty, class_scope, facades)?
+                    special_signature = generic_property_signature(&ty, class_scope, facades)?
+                        .map(|signature| format!("(){signature}"));
+                    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:addBridge
+                    // (`returnType = bridge.overridden.returnType.eraseTypeParameters()`) and the special bridge
+                    // `addSpecialBridge` (`substitutedReturnType`): the getter that calls the superclass (`getValues`)
+                    // erases every type parameter of the substituted type, its arguments included (`Collection<Object>`
+                    // for `V`, `Integer` stays for a concrete argument). `values()` keeps the substituted type.
+                    let erased = erase_type_parameters(&ty);
+                    let signature = generic_property_signature(&erased, class_scope, facades)?
                         .map(|signature| format!("(){signature}"));
                     (
                         crate::mangle::getter_name(&property.name, &property.ty),
@@ -11885,7 +11930,7 @@ fn java_collection_bridges(
         )?;
         if member.property.is_some() {
             for bridge in &mut bridges {
-                bridge.signature.clone_from(&signature);
+                bridge.signature.clone_from(&special_signature);
             }
         }
         out.extend(bridges);

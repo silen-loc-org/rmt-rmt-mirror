@@ -331,6 +331,9 @@ pub struct Checker<'s, 'a> {
     /// Per-`(package/outer$name)` 0-based lambda ordinal counter assigned in source order
     /// (default parameters first, then function body).
     pub lambda_ordinals: HashMap<String, u32>,
+    /// Set while `assign_numbers_expr` visits the `init` lambda of an array constructor (`IntArray(3) { .. }`),
+    /// which is inlined and takes no `$lambda$N` ordinal.
+    pub array_init_lambda: bool,
     /// Nesting depth of lambdas currently being checked (`0` = top level of current function).
     pub lambda_depth: u32,
     /// The first local id declared in the innermost lambda being checked (`locals.len()` on entry). A local below it
@@ -642,6 +645,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             last_function_key: 0,
             anonymous_count: HashMap::new(),
             lambda_ordinals: HashMap::new(),
+            array_init_lambda: false,
             lambda_depth: 0,
             lambda_local_base: 0,
             branch_depth: 0,
@@ -2122,7 +2126,14 @@ impl<'s, 'a> Checker<'s, 'a> {
             Expr::Lambda(rc) => {
                 if rc.local_number == 0 {
                     let local_number = self.next_local_number();
-                    let lambda_ordinal = self.next_lambda_ordinal();
+                    // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/ArrayConstructorLowering.kt:ArrayConstructorTransformer.visitConstructorCall
+                    // The `init` of `IntArray(n) { .. }` is inlined into a loop, so it takes no ordinal
+                    // (derived from kotlinc output: the `countWhere` lambdas after it are `$lambda$0`, row 15u44e).
+                    let lambda_ordinal = if std::mem::take(&mut self.array_init_lambda) {
+                        None
+                    } else {
+                        self.next_lambda_ordinal()
+                    };
                     let mut cloned = (**rc).clone();
                     cloned.local_number = local_number;
                     cloned.lambda_ordinal = lambda_ordinal;
@@ -2178,9 +2189,19 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                 }
             }
-            Expr::New { args, .. } => {
-                for arg in args {
+            Expr::New {
+                constructor, args, ..
+            } => {
+                let array = is_array_init_constructor(constructor);
+                for (position, arg) in args.iter_mut().enumerate() {
                     match arg {
+                        crate::fir::Argument::Value(v @ Expr::Lambda(_))
+                            if array && position == 1 =>
+                        {
+                            self.array_init_lambda = true;
+                            self.assign_numbers_expr(v);
+                            self.array_init_lambda = false;
+                        }
                         crate::fir::Argument::Value(v) => self.assign_numbers_expr(v),
                         crate::fir::Argument::Vararg(elems, _) => {
                             for (_, e) in elems {
@@ -3317,5 +3338,25 @@ fn is_delegates_inline(delegate: &Expr<'_>) -> bool {
             if (function.name == "observable" || function.name == "vetoable")
                 && matches!(&function.owner, Owner::Class(owner)
                     if owner.package == "kotlin.properties" && owner.relative == "Delegates")
+    )
+}
+
+/// Whether `constructor` is the constructor of `Array` or of a primitive array, whose `init` argument
+/// is inlined into a loop (`IntArray(3) { .. }`).
+fn is_array_init_constructor(constructor: &FunctionSymbol<'_>) -> bool {
+    let Owner::Class(class) = &constructor.owner else {
+        return false;
+    };
+    matches!(
+        class.internal_name().as_str(),
+        "kotlin/Array"
+            | "kotlin/IntArray"
+            | "kotlin/LongArray"
+            | "kotlin/ShortArray"
+            | "kotlin/ByteArray"
+            | "kotlin/CharArray"
+            | "kotlin/BooleanArray"
+            | "kotlin/FloatArray"
+            | "kotlin/DoubleArray"
     )
 }

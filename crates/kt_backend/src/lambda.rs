@@ -912,16 +912,23 @@ fn lambda_with<'a>(
     // A SAM conversion whose function type takes a value class of the module (`sortedWith { a, b -> .. }` over
     // `Cents`) is a function value too, adapted by a wrapper (derived from kotlinc output, probe a1: `main$lambda$0(Cents, Cents)`
     // and `main$lambda$1(Function2, Object, Object)`); an indy SAM would type its parameters as the underlying value.
-    let value_class_input = lambda.sam.is_some()
-        && function_types(&lambda.ty).is_ok_and(|(inputs, _)| {
+    // A Kotlin `fun interface` over a type parameter instantiated to a value class is the indy of its method
+    // taking the box (`main$lambda$0(LPrice;)Z`, indy `(LPrice;)Z`; derived from kotlinc output, probe
+    // `target/probe-15u40e1b/min`). A value class over a reference (`Tag(String)`) is kotlinc's class
+    // implementing the SAM (`MainKt$main$1`, `test-txdesME`), not lowered yet, so it keeps the wrapper.
+    let value_class_input = lambda.sam.as_ref().is_some_and(|(_, sam)| {
+        function_types(&lambda.ty).is_ok_and(|(inputs, _)| {
             inputs.iter().any(|input| {
                 let input = match input {
                     Type::Flexible(lower, _) => lower.as_ref(),
                     other => other,
                 };
                 code::is_any_value_class(input)
+                    && (sam.origin == kt_front::symbols::Origin::Java
+                        || code::primitive_value_class_box(input).is_none())
             })
-        });
+        })
+    });
     if (lambda.sam_via_function || value_class_input)
         && let Some((owner, sam)) = &lambda.sam
     {

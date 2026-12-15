@@ -755,7 +755,7 @@ pub fn inlined_class<'a>(
     let class_signature = library_class
         .signature
         .as_deref()
-        .map(|signature| substitute_signature(signature, &class_arguments))
+        .map(|signature| substitute_signature(facades, signature, &class_arguments))
         .transpose()?;
     for method in library_class
         .methods
@@ -1163,7 +1163,7 @@ pub fn inlined_class<'a>(
         compare.signature = method
             .signature
             .as_deref()
-            .map(|signature| substitute_signature(signature, &arguments))
+            .map(|signature| substitute_signature(facades, signature, &arguments))
             .transpose()?;
         copies.push(compare);
     }
@@ -1618,7 +1618,11 @@ fn unbound_arguments(arguments: &[(String, Type)], declared: &[String]) -> Vec<(
 /// A generic signature with the type parameters of the call replaced by their types (`TT;` becomes
 /// `Ljava/lang/String;`), as kotlinc writes the signatures of a copy. A type parameter of another name
 /// keeps its name; a call's type argument that is not a plain class is refused (row 15u21).
-fn substitute_signature(signature: &str, arguments: &[(String, Type)]) -> Result<String, String> {
+fn substitute_signature(
+    facades: &Module<'_>,
+    signature: &str,
+    arguments: &[(String, Type)],
+) -> Result<String, String> {
     let mut out = String::with_capacity(signature.len());
     let chars: Vec<char> = signature.chars().collect();
     let mut index = 0;
@@ -1634,6 +1638,19 @@ fn substitute_signature(signature: &str, arguments: &[(String, Type)]) -> Result
                 .ok_or_else(|| format!("{signature}: a type variable without `;`"))?;
             let name: String = chars[index + 1..end].iter().collect();
             match arguments.iter().find(|(parameter, _)| *parameter == name) {
+                // A type parameter of the caller is kept as a type variable of the copy's signature
+                // (`Grouping<TT;TK;>` in `countBy<T, K>`'s copy), derived from kotlinc output (probe `p1`).
+                // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/AnonymousObjectTransformer.kt:doTransform
+                // (the object's signatures pass through; the type parameters are the call's, which the call-site
+                // regeneration gives. The substitution itself is derived from kotlinc output, not from that file.)
+                Some((_, Type::Param { id, .. })) => {
+                    let caller = facades.type_param_name(*id).ok_or_else(|| {
+                        format!("{signature}: a type parameter of {name} has no name")
+                    })?;
+                    out.push('T');
+                    out.push_str(&caller);
+                    out.push(';');
+                }
                 Some((_, ty)) => {
                     // A primitive type argument is its wrapper class in a generic signature, and a value class of
                     // the module is its own class (`Grouping<Word, Word>` of `groupingBy` over `List<Word>`, derived
@@ -2929,7 +2946,11 @@ fn singleton_copy(
             .signature
             .as_deref()
             .map(|signature| {
-                substitute_signature(signature, &unbound_arguments(&arguments, &declared))
+                substitute_signature(
+                    facades,
+                    signature,
+                    &unbound_arguments(&arguments, &declared),
+                )
             })
             .transpose()?;
         methods.push(method_copy);
@@ -2942,7 +2963,11 @@ fn singleton_copy(
             .signature
             .as_deref()
             .map(|signature| {
-                substitute_signature(signature, &unbound_arguments(&arguments, &class_declared))
+                substitute_signature(
+                    facades,
+                    signature,
+                    &unbound_arguments(&arguments, &class_declared),
+                )
             })
             .transpose()?,
         super_name: library_class.super_name.clone(),
