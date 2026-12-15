@@ -1602,6 +1602,11 @@ pub fn class<'a>(
     order_bridges_by_declaration(&mut methods, merged_start, &member_groups);
     methods.extend(delegated_bridges);
     let bridges_end = methods.len();
+    methods.extend(abstract_mutable_list_int_bridges(
+        &name,
+        checked.start_line,
+        checked,
+    )?);
 
     let value_parameters = parameters
         .iter()
@@ -9928,6 +9933,18 @@ fn anonymous_class<'a>(
         }
         let private = property.visibility == Visibility::Private;
         let overriding = overrides(property);
+        // The metadata names the getter with the descriptor the method has: the boxed type for an override of a
+        // type parameter (`getValue()Integer`, as the method is written below), derived from kotlinc output, probe
+        // `ent15u45da` (`MainKt$mk$1`, `d2` `getValue`, `()Ljava/lang/Integer;`).
+        let metadata_getter_type = if computed {
+            overridden_getter_descriptor(
+                checked,
+                property,
+                generic_getter_descriptor(checked, property, descriptor.clone()),
+            )?
+        } else {
+            generic_getter_descriptor(checked, property, descriptor.clone())
+        };
         property_signatures.push(PropertySignature {
             enum_constructor: false,
             declared: property
@@ -10013,7 +10030,7 @@ fn anonymous_class<'a>(
             getter_descriptor: if private {
                 String::new()
             } else {
-                format!("(){descriptor}")
+                format!("(){metadata_getter_type}")
             },
             // A non-private `var` has a `setX` (kotlinc writes it; `setter_method`), named in the signature.
             setter_name: if property.is_var && !private {
@@ -10029,6 +10046,13 @@ fn anonymous_class<'a>(
             annotations: Vec::new(),
             synthetic_method: None,
         });
+        // An override of a stdlib property (`Map.Entry.key`/`value`) is must-use, as in a named class
+        // (`overrides_stdlib_property`). Derived from kotlinc output, probe `ent15u45da` (`d1` flags 131606 = 0x20216).
+        if overrides_stdlib_property(checked, &property.name)
+            && let Some(signature) = property_signatures.last_mut()
+        {
+            signature.flags |= MUST_USE_PROPERTY;
+        }
     }
     // The delegates of `I by expr` are private fields, set by the constructor (`$$delegate_N`).
     let mut delegate_inits: Vec<(String, String, &kt_front::check::CheckedDelegate<'a>)> =
@@ -11304,7 +11328,13 @@ fn override_bridges_grouped(
     interface: bool,
     groups: &mut Vec<((u32, u32), usize)>,
 ) -> Result<(), String> {
-    for (own, overridden) in &checked.overrides {
+    // The special `remove(I)R` of an overridden `removeAt` (the Java `remove(int)`) comes before the erased
+    // `removeAt(I)Object` bridge of the Kotlin member, as kotlinc orders them (probe `absbag15u42a6b3baaba`).
+    let mut overrides: Vec<_> = checked.overrides.iter().collect();
+    overrides.sort_by_key(|(own, overridden)| {
+        !(own.name == "removeAt" && code::method_name(overridden) == "remove")
+    });
+    for (own, overridden) in overrides {
         groups.push((
             declaration_key(own.declaration.map(|d| (d.line, d.order))),
             methods.len(),
@@ -11366,7 +11396,17 @@ fn override_bridges_grouped(
         let boxed_result = code::is_value_class_type(&own.return_type).then_some(&own.return_type);
         // The bridge's parameters are copies of the overridden member's (`copyParametersWithErasure(this, bridge.overridden)`
         // in upstream `BridgeLowering.kt:addBridge`), so their local names are the overridden member's: `p0`, `p1` for a Java one.
-        let param_names: Vec<String> = overridden.params.iter().map(|p| p.name.clone()).collect();
+        // An override of `removeAt` (the Kotlin member of `AbstractMutableList`) keeps its own parameter name `index`:
+        // the Java `remove(int)` it overrides has none (derived from kotlinc output, probe `absbag15u42a6b3baaba`).
+        // The same holds for the bridges of the other members of `AbstractMutableList` (`get(I)Object`).
+        let list_subclass = checked.symbol.supertypes.iter().any(|ty| {
+            matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/collections/AbstractMutableList")
+        });
+        let param_names: Vec<String> = if list_subclass {
+            own.params.iter().map(|p| p.name.clone()).collect()
+        } else {
+            overridden.params.iter().map(|p| p.name.clone()).collect()
+        };
         // The bridge is on the line where the class starts, its first annotation's.
         // The bridge calls the override by its own JVM name: mangled when it takes or returns a value class.
         // An override of `removeAt` (the Java `remove(int)` of `AbstractMutableList`, final there) gets the
@@ -11411,7 +11451,13 @@ fn override_bridges_grouped(
             .collect();
         if removes_at {
             // The `removeAt(I)Object` bridge is written by the removeAt special path already.
-            let result = result_of(&code::function_descriptor(own)?).to_owned();
+            // An `Int` result is unboxed (`intValue`): the substituted `remove(I)I` of `AbstractMutableList<Int>`.
+            let int_result = matches!(&own.return_type, Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Int");
+            let result = if int_result {
+                "I".to_owned()
+            } else {
+                result_of(&code::function_descriptor(own)?).to_owned()
+            };
             methods.extend(remove_at_special_bridge(
                 name,
                 checked.start_line,
@@ -12610,6 +12656,102 @@ fn java_collection_bridges(
             }
         }
         out.extend(bridges);
+    }
+    Ok(out)
+}
+
+/// The bridges of a class that extends `AbstractMutableList<Int>` and does not declare the members
+/// `contains`, `indexOf`, `lastIndexOf` or `remove` of one parameter: per member, the non-final bridge of
+/// the substituted signature (`contains(I)Z`, `remove(Ljava/lang/Integer;)Z`) that calls the superclass's
+/// erased member with `invokespecial` (boxing an `int` argument with `Integer.valueOf`), then the final
+/// special bridge of the erased signature (`contains(Object)Z`), which checks its argument with
+/// `instanceof Integer` (`null` is accepted by `remove`) and returns the default (`false`, `-1`) if it
+/// fails. Order and flags derived from kotlinc output (probe `absbag15u42a6b3baab`, `Bag`).
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:createBridges
+// (`addBridge` for the fake overrides of the substituted members; `addSpecialBridge` for the erased ones)
+// and compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SpecialBridgeMethods.kt
+// (`specialMethodsWithDefaults`).
+fn abstract_mutable_list_int_bridges(
+    class: &str,
+    line: u32,
+    checked: &CheckedClass<'_>,
+) -> Result<Vec<MethodNode>, String> {
+    let extends_int_list = checked.symbol.supertypes.iter().any(|ty| {
+        matches!(ty, Type::Class { id, args, .. }
+            if id.internal_name() == "kotlin/collections/AbstractMutableList"
+                && matches!(args.as_slice(), [TypeArg::Type(_, Type::Class { id, nullable: false, .. })]
+                    if id.internal_name() == "kotlin/Int"))
+    });
+    if !extends_int_list {
+        return Ok(Vec::new());
+    }
+    let declared = |name: &str| {
+        checked
+            .functions
+            .iter()
+            .any(|f| f.symbol.name == name && f.symbol.params.len() == 1)
+    };
+    let mut out = Vec::new();
+    // (name, the substituted parameter, the substituted result, the erased result, default)
+    let members: [(&str, &str, &str, i32); 4] = [
+        ("remove", "Ljava/lang/Integer;", "Z", op::ICONST_0),
+        ("contains", "I", "Z", op::ICONST_0),
+        ("indexOf", "I", "I", op::ICONST_M1),
+        ("lastIndexOf", "I", "I", op::ICONST_M1),
+    ];
+    for (name, wanted, result, default) in members {
+        if declared(name) {
+            continue;
+        }
+        let erased = format!("(Ljava/lang/Object;){result}");
+        let target = format!("({wanted}){result}");
+        // The non-final bridge: boxes an `int` argument, calls the superclass's erased member.
+        let mut code = Code::default();
+        let start = code.new_label();
+        code.mark(start);
+        code.this_local(class, start);
+        code.line(line);
+        let slot = code.anonymous_parameter("element", wanted, start);
+        code.insn(Insn::Var(op::ALOAD, 0));
+        code.load(wanted, slot);
+        if wanted == "I" {
+            crate::lambda::box_value(&mut code, "I");
+        }
+        code.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            "kotlin/collections/AbstractMutableList".to_owned(),
+            name.to_owned(),
+            erased.clone(),
+            false,
+        ));
+        code.return_value(result);
+        let end = code.new_label();
+        code.mark(end);
+        out.push(method(
+            op::ACC_PUBLIC | op::ACC_BRIDGE,
+            name,
+            target.clone(),
+            code,
+            end,
+            Vec::new(),
+            Vec::new(),
+        ));
+        // The final special bridge of the erased signature.
+        let names = vec!["element".to_owned()];
+        out.extend(special_bridges(
+            class,
+            line,
+            (name, name),
+            &erased,
+            &target,
+            &names,
+            Some(SpecialDefault {
+                value: SpecialValue::Constant(default),
+                checked: 1,
+                mutable_check: None,
+                null_accepted: name == "remove",
+            }),
+        )?);
     }
     Ok(out)
 }

@@ -3921,12 +3921,27 @@ fn scan_boxes(
                     insns[index + 1..].iter().find(|insn| !matches!(insn, Insn::Label(_))),
                     Some(Insn::Type(op::CHECKCAST, descriptor)) if descriptor == "java/lang/Comparable"
                 ) && matches!(next_store, Some(Insn::Var(op::ASTORE, _)));
+                // The box that flows to a join: the next instruction that is not a `nop` is a `goto`, or a label that a
+                // jump goes to (a join reached by falling in). A `Long` or `Boolean` box there is removed with the
+                // unboxing after the join (`Result.fold` of a `Long` or a `Boolean`, fixtures `longfold15u44b2baa` and
+                // `boolfold15u44b2bab`: `Long.valueOf; goto` and `Long.valueOf; nop; L: checkcast Number; longValue`).
+                // Derived from kotlinc output (the pinned sources are not fetched here).
+                let flows_to_join = insns[index + 1..]
+                    .iter()
+                    .find_map(|insn| match insn {
+                        Insn::Op(op::NOP | code::OPTIONAL_NOP) => None,
+                        Insn::Label(label) => join_targets.contains(label).then_some(true),
+                        Insn::Jump(op::GOTO, _) => Some(true),
+                        _ => Some(false),
+                    })
+                    .unwrap_or(false);
                 let box_of_seed = |kind: char| {
                     kind == 'I'
                         || kind == 'C'
                         || matches!(next_store, Some(Insn::Var(op::ASTORE, slot))
                             if seeds.iter().any(|(seed, _)| *seed as i32 == *slot))
                         || ((kind == 'J' || kind == 'D') && comparable_store)
+                        || ((kind == 'J' || kind == 'Z') && flows_to_join)
                 };
                 if let Some(kind) = (*opcode == op::INVOKESTATIC && name == "valueOf")
                     .then(|| box_kind(owner, descriptor))
@@ -7616,6 +7631,16 @@ fn expand_call<'a>(
                     .collect();
                 if hits.iter().any(Option::is_some) {
                     reused = hits;
+                } else if other_branch
+                    && lambda_keys.borrow().contains_key(&(orig_m, true))
+                    && let Some(store_end) = lambda_store_end.get()
+                {
+                    // A lambda after a jump whose earlier lambda took a wide (`Long`) parameter does not reuse its
+                    // slots: its parameters are keyed past the earlier frame's marker, as kotlinc numbers them
+                    // (`Result.fold` of a `Long`, fixture `longfold15u44b2baa`: `lstore_2; istore 4` then `astore 5`).
+                    // Derived from kotlinc output (the pinned sources are not fetched here).
+                    lambda_key = lambda_key.max(store_end + 1);
+                    code.set_next_slot(code.next_slot().max(lambda_key));
                 }
             }
             let param_slots: Vec<u16> = {
@@ -8565,22 +8590,28 @@ fn expand_call<'a>(
                         // whose body returns its `R` as an erased `Comparable`).
                         // A merged value (`getOrElse`'s) keeps its box, which the caller unboxes; a merged value whose
                         // every path is a box of one kind (`Result.fold` of an `Int`) goes too (`scan_boxes`).
-                        if !(matches!(expected.as_deref(), Some("I" | "J"))
+                        if !(matches!(expected.as_deref(), Some("I" | "J" | "Z"))
                             && matches!(function.return_type, Type::Param { .. }))
                         {
                             return None;
                         }
-                        let (accessor, accessor_desc) =
-                            unbox_accessor(if expected.as_deref() == Some("J") {
-                                'J'
-                            } else {
-                                'I'
-                            });
+                        let kind = match expected.as_deref() {
+                            Some("J") => 'J',
+                            Some("Z") => 'Z',
+                            _ => 'I',
+                        };
+                        let (accessor, accessor_desc) = unbox_accessor(kind);
                         let mut with_unbox = emitted.to_vec();
-                        with_unbox.push(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
+                        // A `Boolean` is unboxed from its own class (`checkcast Boolean; booleanValue`).
+                        let box_owner = if kind == 'Z' {
+                            "java/lang/Boolean"
+                        } else {
+                            "java/lang/Number"
+                        };
+                        with_unbox.push(Insn::Type(op::CHECKCAST, box_owner.to_owned()));
                         with_unbox.push(Insn::Method(
                             op::INVOKEVIRTUAL,
-                            "java/lang/Number".to_owned(),
+                            box_owner.to_owned(),
                             accessor.to_owned(),
                             accessor_desc.to_owned(),
                             false,
@@ -8602,10 +8633,10 @@ fn expand_call<'a>(
                         if removed[emitted.len()] != 0 {
                             return None;
                         }
-                        trailing_unbox = Some(if expected.as_deref() == Some("J") {
-                            "J"
-                        } else {
-                            "I"
+                        trailing_unbox = Some(match kind {
+                            'J' => "J",
+                            'Z' => "Z",
+                            _ => "I",
                         });
                         (rewritten, slots, removed[..emitted.len()].to_vec())
                     }
