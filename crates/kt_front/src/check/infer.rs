@@ -150,12 +150,35 @@ impl<'s, 'a> Inference<'s, 'a> {
                 let declared = self.session.type_param(variable).bounds.clone();
                 for declared in declared {
                     let declared = self.apply(&declared);
-                    if matches!(declared, Type::Class { .. })
-                        && !self.mentions_unfixed(&declared)
-                        && !self.session.is_subtype(&bound, &declared)?
-                    {
-                        return Ok(false);
+                    if !matches!(declared, Type::Class { .. }) {
+                        continue;
                     }
+                    if !self.mentions_unfixed(&declared) {
+                        if !self.session.is_subtype(&bound, &declared)? {
+                            return Ok(false);
+                        }
+                    } else {
+                        // A bound that names other variables (`R : ClosedRange<T>` of `kotlin.ranges`' `R.contains`)
+                        // is incorporated: the value's supertype's arguments constrain them (`T` becomes `Char`).
+                        // Derived from kotlinc output (`CharRange`/`MutableList` receivers of `contains(x)`).
+                        if !self.add_subtype(&bound.clone().with_nullable(false), &declared)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            // A value must also fit the variable's exact (equality) constraints that are known: a `ClosedRange<T>`
+            // receiver fixes `T` to `Char`, so an `Any` argument does not take `T` (kotlinc picks the `Iterable`
+            // extension of `CharRange.contains(x)` for `x: Any`; derived from kotlinc output).
+            let equal = self
+                .variables
+                .get(&variable)
+                .map(|e| e.equal.clone())
+                .unwrap_or_default();
+            for equal in equal {
+                let equal = self.apply(&equal);
+                if !self.mentions_unfixed(&equal) && !self.session.is_subtype(&bound, &equal)? {
+                    return Ok(false);
                 }
             }
             let entry = self.variables.get_mut(&variable).ok_or_else(|| {

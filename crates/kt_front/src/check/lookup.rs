@@ -1793,6 +1793,7 @@ pub fn java_collection_special_members<'a>(
             format!("(I){OBJECT}"),
         ),
     ];
+    let superclass_is_abstract_mutable_map = matches!(superclass, Type::Class { id, .. } if id.internal_name() == "kotlin/collections/AbstractMutableMap");
     let members = ir_members(session, superclass, 0)?;
     let position = |name: &str, arity: Option<usize>| {
         members.iter().position(|(member, _)| match member {
@@ -1813,6 +1814,12 @@ pub fn java_collection_special_members<'a>(
         let (owner, name, arity, java_name, java_descriptor) = &table[index];
         let owner_name = owner.id.internal_name();
         if !present.iter().any(|name| name == &owner_name) {
+            continue;
+        }
+        // `AbstractMutableMap` extends `java.util.AbstractMap`, which implements `size()`, `keySet()` and
+        // `values()`: kotlinc writes no bridge for them, only for the members it does not implement
+        // (derived from kotlinc output, probe `absbag15u42a6b3baabaa`, `Store : AbstractMutableMap<String, Int>`).
+        if arity.is_none() && superclass_is_abstract_mutable_map {
             continue;
         }
         let owner_args = if owner_name.starts_with("kotlin/collections/Map")
@@ -1920,6 +1927,7 @@ pub fn is_stdlib_abstract_collection(internal: &str) -> bool {
             | "kotlin/collections/AbstractSet"
             | "kotlin/collections/AbstractCollection"
             | "kotlin/collections/AbstractMap"
+            | "kotlin/collections/AbstractMutableMap"
     )
 }
 

@@ -4192,13 +4192,9 @@ impl<'a> Code<'a> {
         let insns = optimize_temporary_vals(insns, &locals, &self.handlers, self.parameter_end);
         let insns = remove_new_object_null_tests(insns, &locals);
         let (insns, locals) = remove_unused_local_variables(insns, locals, self.parameter_end);
-        let (insns, lines, handlers) = eliminate_dead_code(
-            insns,
-            self.lines,
-            self.handlers,
-            &locals,
-            &self.unvisited_lines,
-        );
+        let lines = drop_loop_repeated_lines(&insns, self.lines);
+        let (insns, lines, handlers) =
+            eliminate_dead_code(insns, lines, self.handlers, &locals, &self.unvisited_lines);
         // The `break` of a `tailrec` body's loop is a `goto` that kotlinc keeps (`TailrecLowering`).
         let kept: HashSet<usize> = self
             .tailrec
@@ -20230,6 +20226,45 @@ fn remove_redundant_gotos(
         insns[index] = Insn::Op(OPTIONAL_NOP);
     }
     insns
+}
+
+/// Drops a line entry that repeats the entry before it (the same line, at the same offset or at an earlier one)
+/// in a method with a loop (a jump to a label at or before it). Derived from kotlinc output, not from a read of
+/// its source: `map`/`forEach`/`while` after or before a `?: error(..)` statement (probes `o`, `f1`, `f4`, `g1`),
+/// and the c16 `main` of sweep `c16` (`val base = .. ?: error(..)`, line 51 written again at offset 0). A method
+/// with no loop keeps the repeat (probes `y`, `f6`, `f7`).
+fn drop_loop_repeated_lines(insns: &[Insn], lines: Vec<(usize, u32)>) -> Vec<(usize, u32)> {
+    let mut position: HashMap<usize, usize> = HashMap::new();
+    for (index, insn) in insns.iter().enumerate() {
+        if let Insn::Label(label) = insn {
+            position.insert(*label, index);
+        }
+    }
+    let has_loop = insns.iter().enumerate().any(|(index, insn)| {
+        matches!(insn, Insn::Jump(_, target) if position.get(target).is_some_and(|&at| at <= index))
+    });
+    if !has_loop {
+        return lines;
+    }
+    let mut kept: Vec<(usize, u32)> = Vec::with_capacity(lines.len());
+    for (label, line) in lines {
+        let here = position.get(&label).copied();
+        let repeats = kept.last().is_some_and(|&(prev, prev_line)| {
+            let (Some(at), Some(before)) = (here, position.get(&prev).copied()) else {
+                return false;
+            };
+            // Same line at the same offset (only labels between), or written after the entry at an earlier offset.
+            prev_line == line
+                && (at <= before
+                    || insns[before..=at]
+                        .iter()
+                        .all(|insn| matches!(insn, Insn::Label(_))))
+        });
+        if !repeats {
+            kept.push((label, line));
+        }
+    }
+    kept
 }
 
 /// kotlinc's dead code elimination: instructions not reachable from the entry (nor from the handler of
