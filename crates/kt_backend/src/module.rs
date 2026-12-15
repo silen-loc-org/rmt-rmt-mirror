@@ -1033,6 +1033,21 @@ impl<'a> Module<'a> {
         self.class_scopes.get(internal).cloned().unwrap_or_default()
     }
 
+    /// The declared type parameter names of a classpath (Java) class, from its class `Signature` (`Comparator` is `T`).
+    pub fn classpath_type_param_names(&self, internal: &str) -> Vec<String> {
+        self.classpath_class(&crate::code::jvm_name(internal))
+            .and_then(|node| node.signature)
+            .and_then(|signature| kt_front::java::parse_class_signature(&signature).ok())
+            .map(|signature| {
+                signature
+                    .type_params
+                    .into_iter()
+                    .map(|param| param.name)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The source name of a type parameter by id.
     pub fn type_param_name(&self, id: TypeParamId) -> Option<String> {
         self.type_params

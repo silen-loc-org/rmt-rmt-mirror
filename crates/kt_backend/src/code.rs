@@ -7222,7 +7222,7 @@ fn expression_inner<'a>(
                 // An erased generic member as either operand (`p.first * p.second` of a `Pair<Double, Double>`) is
                 // unboxed through `Number` before the instruction, as kotlinc has it (row 15r35aq7c).
                 let left_pushed = expression(code, facades, receiver)?;
-                unbox_erased_part(code, receiver, left_pushed, "D")?;
+                unbox_operator_left(code, receiver, left_pushed, "D")?;
                 // The left operand is on the stack under the argument: an inline call in the argument spills it
                 // (`a + xs.maxOf { it.toDouble() }`, fixture `spillop15u41a5`, as `long_operation`).
                 code.operands.push("D".to_owned());
@@ -7707,6 +7707,12 @@ fn expression_inner<'a>(
                 && matches!(&function.owner, Owner::Class(class) if class.package == "kotlin"
                     && class.relative.starts_with("Function"))
             {
+                // `println(f(null))` of a nullable value class over a reference passes the `invoke` `Object` as it is
+                // (row 15u35g2bda).
+                let erased = code.println_call == std::ptr::from_ref(expr) as usize
+                    && matches!(&expr.ty(), Type::Class { id, nullable: true, .. }
+                        if is_module_value_class(&expr.ty())
+                            && value_class_underlying(id).is_some_and(|u| u.starts_with('L')));
                 return crate::lambda::invoke(
                     code,
                     facades,
@@ -7715,6 +7721,7 @@ fn expression_inner<'a>(
                     args,
                     &expr.ty(),
                     *line,
+                    erased,
                 );
             }
             // A member is expanded on an object (its receiver is stored, as kotlinc does), and a companion's
@@ -9296,7 +9303,7 @@ fn expression_inner<'a>(
             {
                 return crate::inline::invoke_lambda(code, facades, marker, &lambda, &with_receiver, *line);
             }
-            crate::lambda::invoke(code, facades, value, function, &with_receiver, ty, *line)
+            crate::lambda::invoke(code, facades, value, function, &with_receiver, ty, *line, false)
         }
         Expr::Call {
             function,
@@ -13929,6 +13936,11 @@ fn long_operation<'a>(
     let argument_pushed = if shift {
         argument_pushed
     } else {
+        // A `Map.Entry` value given as the argument of a `Long` operator is checked under its getter before the
+        // read (`1L + it.value`, derived from kotlinc output, probe `p2` `j`); the receiver of one is not (`p1` `d`).
+        if argument_pushed == OBJECT_DESCRIPTOR {
+            entry_value_check(code, argument);
+        }
         match erased_primitive_read(code, argument, &argument_pushed, "J")? {
             Some(read) => read,
             None => argument_pushed,
@@ -18397,6 +18409,12 @@ pub fn push_argument<'a>(
             code.insns.remove(length);
             pushed = wanted;
         } else {
+            // A `Map.Entry` value given as an argument is checked under its getter first (row 15u39e10a2b2aaaaa,
+            // probe `p1` `c`, `p2` `k`, `l`, `o`: `dup; ldc "<get-value>(...)"; checkNotNullExpressionValue; checkcast
+            // Number; intValue` before the call), as kotlinc does. `entry_value_check` adds only that check.
+            if pushed == OBJECT_DESCRIPTOR {
+                entry_value_check(code, value);
+            }
             pushed = crate::lambda::unbox_result(code, &wanted)?;
         }
     }
@@ -22493,6 +22511,10 @@ fn call_static_extension<'a>(
         code.free_temporaries(saved);
     }
     let mut pushed = pushed?;
+    // An erased generic read as the receiver of a primitive extension (`it.value.dbl()` of a `Map.Entry<_, Int>`) is
+    // checked under its getter and unboxed through `Number`, as kotlinc does (derived from kotlinc output, probe `p2`
+    // `n`: `dup; ldc "<get-value>(...)"; checkNotNullExpressionValue; checkcast Number; intValue; invokestatic dbl`).
+    pushed = unbox_erased_part(code, receiver, pushed, &wanted)?;
     // A primitive receiver of an erased type parameter or a reference type is boxed, as `push_argument`
     // boxes a primitive for an object parameter (`a to a * a`, `a.to(3)` on an `Int`: the `Pair` takes
     // `Integer`s). Derived from kotlinc output (probe `inlpair15u23`); the upstream rule was not fetched.
@@ -23043,7 +23065,8 @@ fn println<'a>(
             Some(first) => stored_first(first),
             None => matches!(args.first(), Some(Argument::Value(first)) if stored_first(first)),
         })
-        && descriptor(&value.ty()).is_ok_and(|d| d == "I");
+        && descriptor(&value.ty()).is_ok_and(|d| d == "I" || d == "J");
+    // A `Long` result takes one slot here too, not two (kotlinc's `lstore_0` before the receiver's `istore_1`; `letalso15u46bcaaba`).
     if result_first {
         code.temporary("I");
     }
@@ -29761,6 +29784,28 @@ fn unbox_erased_part<'a>(
     pushed: String,
     wanted: &str,
 ) -> Result<String, String> {
+    unbox_erased_checked(code, expr, pushed, wanted, true)
+}
+
+/// The left operand of a primitive operator (`it.value * 2.0`) is unboxed without the `<get-value>` check: kotlinc
+/// checks only the operands that are arguments or extension receivers (derived from kotlinc output, probe `p2`, `b`
+/// and `e` of row 15u39e10a2b2aaaaa: `getValue; checkcast Number; doubleValue; ldc 2.0; dmul`).
+fn unbox_operator_left<'a>(
+    code: &mut Code<'a>,
+    expr: &Expr<'a>,
+    pushed: String,
+    wanted: &str,
+) -> Result<String, String> {
+    unbox_erased_checked(code, expr, pushed, wanted, false)
+}
+
+fn unbox_erased_checked<'a>(
+    code: &mut Code<'a>,
+    expr: &Expr<'a>,
+    pushed: String,
+    wanted: &str,
+    check: bool,
+) -> Result<String, String> {
     if pushed != OBJECT_DESCRIPTOR
         || !matches!(expr, Expr::Call { .. } | Expr::GetProperty { .. })
         || !matches!(wanted, "I" | "Z" | "C" | "J" | "D" | "F")
@@ -29768,10 +29813,17 @@ fn unbox_erased_part<'a>(
     {
         return Ok(pushed);
     }
-    // The `value` of a `Map.Entry` of a Java map is a platform value (`V!`), read by its getter: it is checked under
-    // `<get-value>(...)` before the `Number` read (derived from kotlinc output, fixture `mapentry15u39e10a2b2aaaa`:
-    // `dup; ldc "<get-value>(...)"; checkNotNullExpressionValue; checkcast Number; intValue; iadd`). The same as the
-    // `<get-key>` check of `Map.Entry` keys (`platform_entry_locals`).
+    if check {
+        entry_value_check(code, expr);
+    }
+    crate::lambda::unbox_result(code, wanted)
+}
+
+/// The `value` of a `Map.Entry` of a Java map is a platform value (`V!`), read by its getter: it is checked under
+/// `<get-value>(...)` before the `Number` read (derived from kotlinc output, fixture `mapentry15u39e10a2b2aaaa`:
+/// `dup; ldc "<get-value>(...)"; checkNotNullExpressionValue; checkcast Number; intValue; iadd`). The same as the
+/// `<get-key>` check of `Map.Entry` keys (`platform_entry_locals`).
+fn entry_value_check(code: &mut Code<'_>, expr: &Expr<'_>) {
     if let Expr::GetProperty {
         property: kt_front::fir::PropertyTarget::Property(symbol),
         ..
@@ -29790,7 +29842,6 @@ fn unbox_erased_part<'a>(
             false,
         ));
     }
-    crate::lambda::unbox_result(code, wanted)
 }
 
 /// The compare instruction of two `long`, `float` or `double` operands, which leaves an `int` for

@@ -2033,6 +2033,7 @@ pub(crate) fn split_descriptor_params(mut rest: &str) -> Vec<String> {
 
 /// A call of a function value, `f(a, b)`: the receiver, the arguments boxed, `FunctionN.invoke`, and
 /// the result read back from its box.
+#[allow(clippy::too_many_arguments)]
 pub fn invoke<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -2041,6 +2042,7 @@ pub fn invoke<'a>(
     args: &[Argument<'a>],
     result: &Type,
     call_line: u32,
+    erased: bool,
 ) -> Result<String, String> {
     let receiver_type = receiver.ty();
     if !is_function_type(&receiver_type) {
@@ -2188,6 +2190,11 @@ pub fn invoke<'a>(
             false,
         ));
         return Ok(underlying);
+    }
+    // `println(f(null))` of `(Order?) -> Email?`: the `Object` of `invoke` is passed as it is, with no `checkcast`
+    // and no unboxing (derived from kotlinc output, row 15u35g2bda).
+    if erased {
+        return Ok(OBJECT.to_owned());
     }
     // A nullable value class of the module over a reference comes back as its box or `null`: `checkcast Email; dup;
     // ifnull; unbox-impl; goto; pop; aconst_null`, the underlying value on both paths (derived from kotlinc output,

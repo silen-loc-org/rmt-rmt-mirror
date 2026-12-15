@@ -3282,7 +3282,7 @@ fn build_lambda_class<'a>(
         signature: (public
             || (value || !code::is_nothing(&ret))
                 && !lambda.sam.as_ref().is_some_and(|(owner, _)| {
-                    facades.class_type_scope(&owner.internal_name()).is_empty()
+                    sam_interface_type_names(facades, &owner.internal_name()).is_empty()
                 }))
         .then(|| {
             let supertype = match &lambda.sam {
@@ -3373,12 +3373,10 @@ fn build_lambda_class<'a>(
             // A SAM conversion's class with the functional interface's type parameters is generic, so its `INSTANCE`
             // has the class as its generic type (`LMainKt$main$m$1<TT;>;`; derived from kotlinc output, probe `samref15u40c5a`).
             let instance_signature = lambda.sam.as_ref().and_then(|(owner, _)| {
-                let scope = facades.class_type_scope(&owner.internal_name());
+                let scope = sam_interface_type_names(facades, &owner.internal_name());
                 (!scope.is_empty()).then(|| {
-                    let arguments: String = scope
-                        .iter()
-                        .map(|(_, param)| format!("T{param};"))
-                        .collect();
+                    let arguments: String =
+                        scope.iter().map(|param| format!("T{param};")).collect();
                     format!("L{name}<{arguments}>;")
                 })
             });
@@ -3476,11 +3474,23 @@ fn build_lambda_class<'a>(
 /// type parameters of the SAM constructor, which are the interface's own (`<A:Ljava/lang/Object;B:...>` for
 /// `Get<A, B>`, derived from kotlinc output, fixture `inlclass15g6fb2`).
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/AnonymousObjectTransformer.kt:doTransform (derived from kotlinc output)
+/// The type parameter names of a SAM's interface: a Kotlin interface's declared names, or a Java interface's
+/// (`Comparator` is `T`). A lambda class of a generic interface takes them as its own (derived from kotlinc
+/// output, probes `p3`, `p5`: `MainKt$main$1<T>` with `<T:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/Comparator;`,
+/// the name of the Java declaration, not of the callee's type parameter).
+fn sam_interface_type_names(facades: &Module<'_>, owner: &str) -> Vec<String> {
+    let source = facades.class_type_scope(owner);
+    if source.is_empty() {
+        facades.classpath_type_param_names(owner)
+    } else {
+        source.into_iter().map(|(_, param)| param).collect()
+    }
+}
+
 fn sam_supertype(facades: &Module<'_>, owner: &str, interface: &str) -> String {
-    let parameters: String = facades
-        .class_type_scope(owner)
+    let parameters: String = sam_interface_type_names(facades, owner)
         .iter()
-        .map(|(_, param)| format!("{param}:Ljava/lang/Object;"))
+        .map(|param| format!("{param}:Ljava/lang/Object;"))
         .collect();
     let parameters = if parameters.is_empty() {
         String::new()
