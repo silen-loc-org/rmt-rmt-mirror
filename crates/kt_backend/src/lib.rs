@@ -1033,6 +1033,10 @@ fn sort_inner_classes(class: &mut kt_asm::tree::ClassNode, shared: &module::Modu
     class.inner_classes.sort_by_key(|entry| {
         (
             inner_class_sort_key(entry, &class.name, self_outer.as_ref(), shared),
+            // A class of an inline lambda body is created when its call expands, after the classes of
+            // the enclosing body, so kotlinc's insertion order lists it last
+            // (`ClassCodegen.kt:generateInnerAndOuterClasses`, `innerClasses` set).
+            shared.is_inlined_created(&entry.name),
             if entry.inner.is_some() {
                 usize::MAX
             } else {

@@ -7756,7 +7756,8 @@ fn expand_call<'a>(
             // A lambda that throws has no value, and the code after its `invoke` is dead, which kotlinc does not write.
             dead_after_lambda = diverges;
             // A lambda ending in a `Nothing` call is followed by `KotlinNothingValueException` (see `lambda_ends_with_nothing`).
-            let after_nothing = lambda_ends_with_nothing(&lambda);
+            let after_nothing =
+                lambda_ends_with_nothing(&lambda) || lambda_ends_with_throw(&lambda);
             last_virt = None;
             index += 1 + consumed;
             after_lambda = true;
@@ -7802,7 +7803,7 @@ fn expand_call<'a>(
                     }))
             {
                 if after_nothing {
-                    code.line_unvisited(call_line);
+                    code.line_unvisited_kept(call_line);
                 } else {
                     code.line_again(call_line);
                 }
@@ -9608,6 +9609,24 @@ fn lambda_ends_with_nothing(lambda: &Lambda<'_>) -> bool {
         }
 }
 
+/// Whether a lambda's body ends with a `throw` or with an inline call of a function returning `Nothing`
+/// (`error("no")`), so that the code after its `invoke` is dead. Such a body gets no `KotlinNothingValueException`;
+/// kotlinc writes the call's line again at the handler of the library's `try` (derived from kotlinc output,
+/// sweep `s15u22d`: `runCatching { error("no") }`, `line 2: 0` after the lambda's `line 2: 11`).
+fn lambda_ends_with_throw(lambda: &Lambda<'_>) -> bool {
+    let ends = |last: &Expr<'_>| {
+        matches!(last, Expr::Throw { .. })
+            || (matches!(last, Expr::Call { .. }) && code::is_nothing(&last.ty()))
+    };
+    lambda_diverges(lambda)
+        && match &*lambda.body {
+            Expr::Block { statements, .. } => {
+                matches!(statements.last(), Some(Statement::Expr(last)) if ends(last))
+            }
+            body => ends(body),
+        }
+}
+
 /// The virtual lines of a library expansion: each run of consecutive source lines of the library's
 /// file that its code uses gets consecutive virtual lines, from the file's next free line. Returns
 /// the virtual line of each line of the class's line table, and the virtual line of each source line.
@@ -9848,7 +9867,11 @@ fn inline_lambda<'a>(
     // Its type operators are lowered with a builder of its own, which leaves the caller's position.
     // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LowerUtils.kt:IrBuildingTransformer.visitFunction
     let type_op_line = code.type_op_line;
-    let consumed = inline_lambda_body(code, facades, lambda, callee, below, following, hints);
+    // Its classes are created when the call expands it, after the classes of the enclosing body
+    // (`InnerClasses` order, `lib.rs:referenced_nested`).
+    let consumed = facades.inline_expansion(|| {
+        inline_lambda_body(code, facades, lambda, callee, below, following, hints)
+    });
     code.inside_condition = inside_condition;
     code.lambda_anchor = anchor;
     code.type_op_line = type_op_line;

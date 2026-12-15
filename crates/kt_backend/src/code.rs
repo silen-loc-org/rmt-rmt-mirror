@@ -1418,6 +1418,16 @@ impl<'a> Code<'a> {
         self.lines.push((label, mapped));
     }
 
+    /// `line_unvisited` whose entry the dead-code cleanup keeps: its label is never placed, so the cleanup would
+    /// otherwise drop it as a label outside the code. Derived from kotlinc output, sweep `s15u22d`
+    /// (`runCatching { error("no") }`: `line 2: 0` after the lambda's `line 2: 11`, before the call's `line 2: 34`).
+    pub(crate) fn line_unvisited_kept(&mut self, line: u32) {
+        self.line_unvisited(line);
+        if let Some(&(label, _)) = self.lines.last() {
+            self.unvisited_lines.insert(label);
+        }
+    }
+
     /// Keeps the last line entry when the cleanup would drop it as a repeat of the entry before it
     /// (`drop_duplicate_lines`).
     pub fn keep_last_line(&mut self) {
@@ -13412,13 +13422,31 @@ pub(crate) fn erased_number_read_checked<'a>(
     kind: &str,
     check: bool,
 ) -> String {
+    // A Java getter read as a synthetic property (`l.first`) is checked under the getter's text
+    // (`getFirst(...)`), as the call `l.getFirst()` is (derived from kotlinc output, probe `r`).
+    // The getter's result is checked whatever its type (`Int` after the substitution for `LinkedHashSet`).
+    let accessor = match expr {
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::JavaAccessor { getter, .. },
+            ..
+        } if is_java_accessor_erased(expr) => Some(format!("{}(...)", getter.name)),
+        _ => None,
+    };
+    let text = if is_java_list_remove_at(facades, expr) {
+        Some("removeAt(...)".to_owned())
+    } else {
+        accessor.clone()
+    };
+    // A platform `Int!` value (`Flexible`) is checked even though its upper bound is nullable.
     if check
         && pushed == OBJECT_DESCRIPTOR
-        && !is_nullable(&expr.ty())
-        && is_java_list_remove_at(facades, expr)
+        && (accessor.is_some()
+            || matches!(expr.ty(), Type::Flexible(..))
+            || !is_nullable(&expr.ty()))
+        && let Some(text) = text
     {
         code.op(op::DUP);
-        code.insn(Insn::Ldc(Constant::String("removeAt(...)".to_owned())));
+        code.insn(Insn::Ldc(Constant::String(text)));
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             "kotlin/jvm/internal/Intrinsics".to_owned(),
@@ -13580,6 +13608,16 @@ pub(crate) fn is_erased_property(expr: &Expr<'_>) -> bool {
         property: kt_front::fir::PropertyTarget::Property(symbol),
         ..
     } if matches!(symbol.ty, Type::Param { .. }))
+        || is_java_accessor_erased(expr)
+}
+
+/// A Java getter read as a synthetic property (`l.first` of `LinkedList<Int>`, `getFirst()` returning `E`)
+/// whose JVM getter returns `Object`: it is erased the same way as the call `l.getFirst()`.
+fn is_java_accessor_erased(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::GetProperty {
+        property: kt_front::fir::PropertyTarget::JavaAccessor { getter, .. },
+        ..
+    } if getter.jvm_descriptor.as_deref().is_some_and(|d| d.ends_with(")Ljava/lang/Object;")))
 }
 
 /// The array of a receiver read from an erased type parameter (`arr.value[0]` of `Box<IntArray>`, a property of type `T`

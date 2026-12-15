@@ -245,6 +245,11 @@ pub struct Module<'a> {
     synthetic: RefCell<Vec<kt_asm::tree::ClassNode>>,
     /// The order in which the synthetic classes were added, by name.
     creations: RefCell<HashMap<String, usize>>,
+    /// How many inline lambda bodies are being expanded (`library::inline_lambda`); a class added
+    /// meanwhile is `inlined_created`.
+    inline_expansions: Cell<u32>,
+    /// The synthetic classes added while an inline lambda body was expanded by a call.
+    inlined_created: RefCell<HashSet<String>>,
     /// The enclosing `(owner, method)` of each anonymous or synthetic class, for `InnerClasses`
     /// sorting (`ClassCodegen.kt:generateInnerAndOuterClasses`).
     outers: RefCell<HashMap<String, (String, Option<String>)>>,
@@ -875,6 +880,8 @@ impl<'a> Module<'a> {
             enum_entry_bodies,
             synthetic: RefCell::new(Vec::new()),
             creations: RefCell::new(HashMap::new()),
+            inline_expansions: Cell::new(0),
+            inlined_created: RefCell::new(HashSet::new()),
             outers: RefCell::new(HashMap::new()),
             lambda_outers: RefCell::new(HashMap::new()),
             generated: RefCell::new(Vec::new()),
@@ -1673,7 +1680,24 @@ impl<'a> Module<'a> {
             let next = creations.len();
             creations.entry(class.name.clone()).or_insert(next);
         }
+        if self.inline_expansions.get() > 0 {
+            self.inlined_created.borrow_mut().insert(class.name.clone());
+        }
         self.synthetic.borrow_mut().push(class);
+    }
+
+    /// Runs `expand` as the expansion of an inline lambda body: the synthetic classes it adds are
+    /// `inlined_created`.
+    pub fn inline_expansion<T>(&self, expand: impl FnOnce() -> T) -> T {
+        self.inline_expansions.set(self.inline_expansions.get() + 1);
+        let result = expand();
+        self.inline_expansions.set(self.inline_expansions.get() - 1);
+        result
+    }
+
+    /// Whether a synthetic class was added while an inline lambda body was expanded.
+    pub fn is_inlined_created(&self, name: &str) -> bool {
+        self.inlined_created.borrow().contains(name)
     }
 
     /// Records the enclosing class and optional method of an anonymous or synthetic class.
