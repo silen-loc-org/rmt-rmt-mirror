@@ -730,6 +730,8 @@ pub struct Code<'a> {
     pub(crate) call_discarded: bool,
     /// Whether the inline call lowered next is the argument of `println` (`println(b?.let { })`), set from `println_call`.
     pub(crate) println_argument_call: bool,
+    /// Whether the value lowered next is an inline call that is the argument of `println` (`println(5.let { it + 1L })`).
+    pub(crate) println_inline_call: bool,
     /// The key of the receiver in `receiver` (a receiver lambda's own key, or `None` for a method's).
     pub(crate) receiver_key: Option<u32>,
     /// The receivers that a receiver lambda hides, innermost last, with their keys.
@@ -748,6 +750,12 @@ pub struct Code<'a> {
     pub(crate) platform_value_locals: HashSet<LocalId>,
     /// Set by an inlined copy's `compare` for the selector it inlines next; consumed by `inline_lambda_body`.
     pub(crate) platform_selector: bool,
+    /// The entry parameters of an inlined call over a Java map's `entries` (`HashMap<K, V>.entries`): their entries are
+    /// platform values (`MutableEntry<K!, V!>`), so the `key` read of one is checked under the getter's name
+    /// (`library::platform_entries_receiver`; derived from kotlinc output, probe `target/probe-15u39e10a2b2aaa`).
+    pub(crate) platform_entry_locals: HashSet<LocalId>,
+    /// Set for the lambda of an inline call over a Java map's `entries`; consumed by `inline_lambda_body`.
+    pub(crate) platform_entry_selector: bool,
     /// Set while the arguments of a `sortedWith` on a platform element are lowered: the comparator (`compareBy { .. }`)
     /// is expanded with the element as a platform type, so its selector is checked as the `keys` one is
     /// (`library::expand_call`, derived from kotlinc output, row 15u43c1a). Taken by that expansion.
@@ -5512,6 +5520,20 @@ pub fn primitive_value_class_box(ty: &Type) -> Option<String> {
 }
 
 /// Whether a type (nullable or not) is a value class of the module.
+/// The local a property is read from, when the property's receiver is a plain local (`it.key` gives `it`).
+fn receiver_entry(expr: &Expr<'_>) -> Option<LocalId> {
+    match expr {
+        Expr::GetProperty {
+            dispatch: Some(receiver),
+            ..
+        } => match receiver.as_ref() {
+            Expr::GetLocal { id, .. } => Some(*id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub fn is_module_value_class(ty: &Type) -> bool {
     matches!(ty, Type::Class { id, .. } if VALUE_CLASSES.with(|table| table.borrow().contains_key(&id.internal_name())))
 }
@@ -5888,6 +5910,22 @@ pub fn expression<'a>(
         && let Type::Class { id, .. } = expr.ty()
         && let Some(underlying) = value_class_underlying(&id)
     {
+        // The key of a `Map.Entry` is a platform value (`K!`, the Java getter's result), so it is null-checked under the
+        // getter's name before its cast: `dup; ldc "<get-key>(...)"; checkNotNullExpressionValue; checkcast UserId;
+        // unbox-impl`. Derived from kotlinc output, probe `target/probe-15u39e10a2b2aaa/q/c6` (fixture `entrykey15u39e10a2b2aaa`).
+        if symbol.name == "key"
+            && matches!(receiver_entry(expr), Some(id) if code.platform_entry_locals.contains(&id))
+        {
+            code.op(op::DUP);
+            code.insn(Insn::Ldc(Constant::String("<get-key>(...)".to_owned())));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullExpressionValue".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
         code.insn(Insn::Type(op::CHECKCAST, id.internal_name()));
         code.insn(Insn::Method(
             op::INVOKEVIRTUAL,
@@ -22965,7 +23003,10 @@ fn println<'a>(
     // `expand_call` reserves for a local's initializer (`in_place_let_receiver`). Derived from kotlinc output, sweep `a03`.
     code.println_argument_call = matches!(value, Expr::Call { function, extension, dispatch, .. }
         if function.flags.inline && matches!(extension.as_deref().or(dispatch.as_deref()), Some(Expr::GetLocal { .. })));
+    code.println_inline_call =
+        matches!(value, Expr::Call { function, .. } if function.flags.inline);
     let pushed = expression(code, facades, value);
+    code.println_inline_call = false;
     code.println_argument_call = false;
     code.inline_object_sink = false;
     code.check_platform_load = false;
@@ -35608,6 +35649,23 @@ fn while_tail_if<'a>(
     let scope = code.open_scope();
     block_statements(code, facades, rest)?;
     code.line(line);
+    // A `||` chain of `local == constant` on one local is a switch whose default is the `goto` back, a then-branch
+    // that returns included (derived from kotlinc output, probe s15u41jdaa `returning`: `tableswitch` with `default: 41`,
+    // the `goto 2` back jump; probe s15u41jda `ints`).
+    if let Some((variable, slot)) = if_switch_variable(code, condition, then, line) {
+        let split = lateinit_split(code);
+        let branches = [kt_front::fir::WhenBranch {
+            conditions: vec![(*condition).clone()],
+            body: then.clone(),
+            line,
+        }];
+        int_when(code, facades, variable, slot, &branches, None, None)?;
+        lateinit_join(code, split, false);
+        let end = code.here();
+        code.close_scope(scope, end);
+        code.insn(Insn::Jump(op::GOTO, head));
+        return Ok(());
+    }
     if ends_with_return(then) {
         jump(code, facades, condition, head, false)?;
         branch(code, facades, then)?;
@@ -35634,6 +35692,24 @@ fn loop_tail_if<'a>(
     let scope = code.open_scope();
     block_statements(code, facades, rest)?;
     code.line(line);
+    // A tail `if` whose condition is a `||` chain of `local == constant` on one local is a switch, as a mid-body `if`
+    // is (`if_statement`; derived from kotlinc output, probe s15u41jda `captured`: a `for` body ending in
+    // `if (ch == 'x' || ch == 'y') bump()` is a `tableswitch`).
+    if let Some((variable, slot)) = if_switch_variable(code, condition, then, line) {
+        let split = lateinit_split(code);
+        let branches = [kt_front::fir::WhenBranch {
+            conditions: vec![(*condition).clone()],
+            body: then.clone(),
+            line,
+        }];
+        int_when(code, facades, variable, slot, &branches, None, None)?;
+        lateinit_join(code, split, false);
+        let end = code.here();
+        code.close_scope(scope, end);
+        // The switch's default falls to the caller's end label, where the back jump is written (a then-branch that
+        // returns included: derived from kotlinc output, probe s15u41jdaa `listHit`, `default: 69` is the `goto 15`).
+        return Ok(true);
+    }
     jump(code, facades, condition, head, false)?;
     branch(code, facades, then)?;
     let end = code.here();

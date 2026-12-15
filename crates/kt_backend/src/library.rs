@@ -257,6 +257,19 @@ fn is_anonymous(internal: &str) -> bool {
 /// A call whose result keeps the element type of its receiver (`List<T>` of `Iterable<T>.sortedBy`) keeps the platform
 /// element: `counts.keys.sortedBy { it.raw }.map { it.raw }` checks the `it` of `map` as the `keys` element does
 /// (derived from kotlinc output, sweep `s15u39e10a2b`: `box-impl; checkNotNull` before `Long.valueOf` in `main`).
+/// Whether the receiver of an inline call is the `entries` of a Java map (`counts.entries.map { it.key.raw }` of a
+/// `HashMap` or `LinkedHashMap`): its elements are `MutableEntry<K!, V!>` platform values, whose `key` is checked
+/// (`Code::platform_entry_locals`). A Kotlin map's `entries` (`Map`, `MutableMap`) is not one: its `key` is not platform
+/// (derived from kotlinc output, probes `target/probe-15u39e10a2b2aaa/pk1`: `a`, `b` no check, `c` `LinkedHashMap` checked).
+fn platform_entries_receiver(receiver: Option<&Expr<'_>>) -> bool {
+    matches!(receiver, Some(Expr::GetProperty {
+        property: kt_front::fir::PropertyTarget::Property(symbol),
+        dispatch: Some(map),
+        ..
+    }) if symbol.name == "entries"
+        && matches!(map.ty(), Type::Class { id, .. } if id.package.starts_with("java.util")))
+}
+
 fn platform_keys_receiver(receiver: Option<&Expr<'_>>) -> bool {
     match receiver {
         Some(Expr::GetProperty {
@@ -4693,6 +4706,7 @@ fn expand_call<'a>(
     let outer_erased_box = std::mem::take(&mut code.lambda_erased_box);
     let call_discarded = std::mem::take(&mut code.call_discarded);
     let println_argument = std::mem::take(&mut code.println_argument_call);
+    let println_inline = std::mem::take(&mut code.println_inline_call);
     let stacked_inline = std::mem::take(&mut code.stacked_inline_receiver);
     // The comparator of a `sortedWith` on a platform element (`code.platform_comparator_argument`).
     let platform_argument = std::mem::take(&mut code.platform_comparator_argument);
@@ -7744,6 +7758,7 @@ fn expand_call<'a>(
             // class `it` is checked before its property is read (`box-impl; checkNotNull`), as in the selector copies.
             // Derived from kotlinc output, probe `target/probe-15u39e10a2b2a` (fixture `vcmap15u39e10a2b2a`).
             code.platform_selector = platform_keys_receiver(receiver) || platform_argument;
+            code.platform_entry_selector = platform_entries_receiver(receiver);
             let consumed_lambda = inline_lambda(
                 code,
                 facades,
@@ -8045,13 +8060,17 @@ fn expand_call<'a>(
                                 // A library body's `return` nop is optional (cleaned up as kotlinc's
                                 // `RedundantNopsCleanupMethodTransformer` does, derived from kotlinc output:
                                 // `maxByOrNull { it.area() }`, fixture `maxdouble15u44c1`, has `goto` straight to the cast).
-                                if library.inline_only {
+                                // A `let` that is the argument of `println` has no `nop` before its result's store
+                                // (derived from kotlinc output: fixture `letalso15u46bcaa`, `a` and `d`).
+                                if library.inline_only && !println_inline {
                                     code.op(op::NOP);
-                                } else {
+                                } else if !library.inline_only {
                                     code.optional_nop();
                                 }
                                 if library.inline_only {
-                                    code.trailing_inline_only_nop = Some(nop_idx);
+                                    if !println_inline {
+                                        code.trailing_inline_only_nop = Some(nop_idx);
+                                    }
                                     if cast_before {
                                         // The lambda's scope ends after its `return` `nop` (its `$i$a$` entry
                                         // covers it), so the labels that closed it move past it.
@@ -10130,6 +10149,7 @@ fn inline_lambda_body<'a>(
     // (`stored_unit_call`, read here so that the body's lambdas do not take it).
     let stored_unit = std::mem::take(&mut code.stored_unit_call);
     let platform_selector = std::mem::take(&mut code.platform_selector);
+    let platform_entry = std::mem::take(&mut code.platform_entry_selector);
     let (parameters, return_type) = lambda::function_types(&lambda.ty)?;
     // The one value of a lambda with a receiver is its receiver, which the body reads as `this`;
     // otherwise each parameter of the lambda is a value of the call.
@@ -10580,6 +10600,10 @@ fn inline_lambda_body<'a>(
                     if crate::code::value_class_underlying(class_id).as_deref() == Some(descriptors[0].as_str()))
             {
                 code.platform_value_locals.insert(*id);
+            }
+            // The entry of a Java map's `entries` (`platform_entries_receiver`) is a platform value.
+            if platform_entry && index == 0 {
+                code.platform_entry_locals.insert(*id);
             }
         }
     }
