@@ -1458,15 +1458,26 @@ impl<'s, 'a> Checker<'s, 'a> {
         // of order (`Box({ .. }, Locale::toLanguageTag)` numbers the lambda `$1` and the reference `$2`, derived from
         // kotlinc output, fixture `multiline15g6bj`). A receiver or a nested call before them is checked first, so
         // they are not numbered here.
+        // A literal or a name before them numbers nothing, so it does not stop the scan (`pipeline("ab", { .. },
+        // finish = String::length)` numbers the lambda `$1` and the reference `$2`, derived from kotlinc output).
         if matches!(callee, ast::Expr::Name { .. }) {
             for argument in arguments {
-                if !matches!(
-                    argument.value,
-                    ast::Expr::Lambda(_) | ast::Expr::CallableReference { .. }
-                ) {
-                    break;
+                match &argument.value {
+                    ast::Expr::Lambda(_) | ast::Expr::CallableReference { .. } => {
+                        self.pre_number_argument(&argument.value);
+                    }
+                    ast::Expr::Integer { .. }
+                    | ast::Expr::Real { .. }
+                    | ast::Expr::Char { .. }
+                    | ast::Expr::Boolean { .. }
+                    | ast::Expr::Null { .. }
+                    | ast::Expr::Name { .. } => {}
+                    ast::Expr::String { parts, .. }
+                        if parts
+                            .iter()
+                            .all(|part| matches!(part, ast::StringPart::Text(_))) => {}
+                    _ => break,
                 }
-                self.pre_number_argument(&argument.value);
             }
         }
         match callee {

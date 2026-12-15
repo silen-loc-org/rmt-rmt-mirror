@@ -10450,11 +10450,21 @@ fn expression_inner<'a>(
         Expr::If {
             condition,
             then,
+            otherwise: None,
+            line,
+            ..
+        } if if_switch_variable(code, condition, then, *line).is_some() => {
+            if_statement(code, facades, condition, then, None, *line)?;
+            Ok("V".to_owned())
+        }
+        Expr::If {
+            condition,
+            then,
             otherwise,
             ty,
-            ..
+            line,
         } if is_unit(ty) => {
-            if_statement(code, facades, condition, then, otherwise.as_deref())?;
+            if_statement(code, facades, condition, then, otherwise.as_deref(), *line)?;
             Ok("V".to_owned())
         }
         Expr::Throw { value, line } => {
@@ -14928,7 +14938,15 @@ fn object_field_receiver<'a>(
         } => code.this_class.as_deref() == Some(class.internal_name().as_str()),
         _ => false,
     };
-    if own_this && code.this_slot.is_some() && !code.foreign_this {
+    // In an inlined lambda's body (receiver-less inline call) the object's `this` is its singleton
+    // (see `load_this`), so the receiver is computed and popped even inside the object's own method.
+    // Derived from kotlinc output (fixture `objlam15u41ja`: `require(..) { "$now" }` in an object is
+    // `getstatic INSTANCE; pop; getstatic now`). An extension's receiver temporary (`run { .. }` on
+    // `this`) is read from its local as before.
+    let in_lambda = !code.marker_scope.is_empty()
+        && code.inline_this.is_none()
+        && code.inline_receivers.is_empty();
+    if own_this && code.this_slot.is_some() && !code.foreign_this && !in_lambda {
         return Ok(());
     }
     let pushed = expression(code, facades, receiver)?;
@@ -26620,13 +26638,48 @@ pub(crate) fn unit_if_branches<'a>(
 
 /// `if (condition) then else otherwise` as a statement. The condition jumps to the `else` (or the
 /// end) on its negation; the `then` branch ends with a `goto` unless it returns.
+/// The local an `if` without `else` switches on: its condition is a `||` chain of `local == constant` leaves, as
+/// `switch_variable` takes a `when` branch (`Kotlin: SwitchGenerator.generate`).
+fn if_switch_variable(
+    code: &Code<'_>,
+    condition: &Expr<'_>,
+    then: &Expr<'_>,
+    line: u32,
+) -> Option<(LocalId, u16)> {
+    switch_variable(
+        code,
+        &[kt_front::fir::WhenBranch {
+            conditions: vec![condition.clone()],
+            body: then.clone(),
+            line,
+        }],
+    )
+}
+
 fn if_statement<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     condition: &Expr<'a>,
     then: &Expr<'a>,
     otherwise: Option<&Expr<'a>>,
+    line: u32,
 ) -> Result<(), String> {
+    // An `if` without `else` whose condition is `local == constant` `||` chains on one `Int` or `Char` local, with two
+    // or more constants, is a `when` with one branch: kotlinc switches on the local (`Kotlin: SwitchGenerator.generate`,
+    // derived from kotlinc output, probe s15u41jda: `if (ch == 'z' || ch == 'q') continue` is a `lookupswitch`).
+    if otherwise.is_none() {
+        let branches = [kt_front::fir::WhenBranch {
+            conditions: vec![condition.clone()],
+            body: then.clone(),
+            line,
+        }];
+        if let Some((variable, slot)) = switch_variable(code, &branches) {
+            let split = lateinit_split(code);
+            int_when(code, facades, variable, slot, &branches, None, None)?;
+            lateinit_join(code, split, false);
+            return Ok(());
+        }
+    }
     let else_label = code.new_label();
     jump(code, facades, condition, else_label, false)?;
     branch_line(code, then, None);
@@ -29525,7 +29578,7 @@ fn statement_after<'a>(
             ..
         }) => {
             code.line(*line);
-            if_statement(code, facades, condition, then, otherwise.as_deref())
+            if_statement(code, facades, condition, then, otherwise.as_deref(), *line)
         }
         // The getter of a local delegated property is a method of the facade, written before the lambdas
         // (kotlinc's method order: `main$lambda$1` before `main$lambda$0`, derived from kotlinc output, row 15u35a).

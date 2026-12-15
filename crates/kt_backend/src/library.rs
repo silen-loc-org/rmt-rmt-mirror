@@ -10181,8 +10181,11 @@ fn inline_lambda_body<'a>(
                 .enumerate()
                 .rev()
                 .map(|(index, descriptor)| {
+                    // kotlinc's inliner numbers an unused `_` as a slot too; the method's unused-slot removal
+                    // drops it unless a later local uses that number (derived from kotlinc output, probes
+                    // `target/probe-15u46bc/p1/P1..P5`: `getOrElse(f()) { _ -> 5L }` is marker slot 3 when a later call stores slot 2).
                     if unused[index] {
-                        u16::MAX
+                        code.temporary(descriptor)
                     } else if let Some(Some(slot)) = reused.get(index) {
                         *slot
                     } else {
