@@ -3608,6 +3608,27 @@ fn lower_lambda_invoke<'a>(
             body.parameter(*id, descriptor, start);
         }
     }
+    // A Java SAM's platform parameter over a reference value class is a nullable value: its property reads are
+    // null-safely boxed and checked (`Code::platform_nullable_value_locals`; derived from kotlinc output, probe
+    // `target/probe-15u35g2bcabaab/p1`).
+    if lambda
+        .sam
+        .as_ref()
+        .is_some_and(|(_, sam)| sam.origin == kt_front::symbols::Origin::Java)
+    {
+        for (id, ty) in lambda.parameters.iter().zip(parameters) {
+            if let Type::Flexible(lower, _) = ty
+                && let Type::Class {
+                    id: class_id,
+                    nullable: false,
+                    ..
+                } = lower.as_ref()
+                && code::value_class_underlying(class_id).is_some_and(|d| d.starts_with('L'))
+            {
+                body.platform_nullable_value_locals.insert(*id);
+            }
+        }
+    }
     // A non-null reference parameter is checked on entry, as a parameter of a function is.
     for (id, ty) in lambda.parameters.iter().zip(parameters) {
         let Some((slot, descriptor)) = body.slots.get(id).cloned() else {

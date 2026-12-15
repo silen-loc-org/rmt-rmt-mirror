@@ -754,6 +754,10 @@ pub struct Code<'a> {
     /// platform values (`MutableEntry<K!, V!>`), so the `key` read of one is checked under the getter's name
     /// (`library::platform_entries_receiver`; derived from kotlinc output, probe `target/probe-15u39e10a2b2aaa`).
     pub(crate) platform_entry_locals: HashSet<LocalId>,
+    /// The platform parameters of a Java SAM lambda over a reference value class (`compare-3l-vTnI(String, String)`):
+    /// a read of their property is null-safely boxed and checked first (`Code` arm of `GetProperty`; derived from
+    /// kotlinc output, probe `target/probe-15u35g2bcabaab/p1`).
+    pub(crate) platform_nullable_value_locals: HashSet<LocalId>,
     /// Set for the lambda of an inline call over a Java map's `entries`; consumed by `inline_lambda_body`.
     pub(crate) platform_entry_selector: bool,
     /// Set while the arguments of a `sortedWith` on a platform element are lowered: the comparator (`compareBy { .. }`)
@@ -861,6 +865,9 @@ pub struct Code<'a> {
     pub(crate) keep_vararg_array: bool,
     /// The marker suffix of each lambda inlined so far, by the lambda's address.
     pub(crate) lambda_markers: HashMap<usize, String>,
+    /// The name base (`main$lambda$1`) of each library-inlined lambda so far, by the lambda's address: a lambda the
+    /// body calls twice (`minByOrNull`'s selector) takes one number, as kotlinc numbers the lambdas of the source.
+    pub(crate) lambda_bases: HashMap<usize, String>,
     /// The lambdas of a user inline function's parameter that a library inline call takes by name (`xs.map(f)`),
     /// by the lambda's address: the marker of the user call that gave the lambda (numbered when it is inlined)
     /// and the user function's name, which the marker is named after.
@@ -897,6 +904,10 @@ pub struct Code<'a> {
     /// The labels of line entries that an inline call on `operand_line` writes again at the same position
     /// (`s.substring(1).toInt() + 1`): kotlinc keeps both, so `drop_duplicate_lines` does not drop them.
     pub(crate) kept_line_labels: HashSet<usize>,
+    /// The labels of line entries that an `@InlineOnly` call's end wrote (`raw_line` of its return): the entry at
+    /// the end of the code is kept when a value is stored after it, as kotlinc's `markLineNumberAfterInlineIfNeeded`
+    /// writes the line again at the next instruction (`letalso15u46bcaab`, `a`: `line 2: 8` at the `lstore`).
+    pub(crate) inline_end_lines: HashSet<usize>,
     /// The labels of line entries in dead code that kotlinc keeps at offset 0 (its `goto` after a `return` in a
     /// discarded safe inline lambda, `early` of fixture `discardlet15u43j1`); `eliminate_dead_code` keeps them.
     pub(crate) unvisited_lines: HashSet<usize>,
@@ -1471,6 +1482,13 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// Marks the last line entry as the end of an `@InlineOnly` call (see `inline_end_lines`).
+    pub fn keep_inline_end_line(&mut self) {
+        if let Some(&(label, _)) = self.lines.last() {
+            self.inline_end_lines.insert(label);
+        }
+    }
+
     /// Keeps the last line entry when the cleanup would drop it as a repeat of the entry before it
     /// (`drop_duplicate_lines`).
     pub fn keep_last_line(&mut self) {
@@ -1609,7 +1627,7 @@ impl<'a> Code<'a> {
         let Some(&(label, entry)) = self.lines.last() else {
             return;
         };
-        if entry != line {
+        if entry != line || self.inline_end_lines.contains(&label) {
             return;
         }
         // The label of the entry is followed by labels only: no instruction is after it.
@@ -9957,6 +9975,56 @@ fn expression_inner<'a>(
             let desc = descriptor(&symbol.ty)?;
             push_constant(code, &constant, &desc);
             Ok(desc)
+        }
+        // A property of a platform value class over a reference, a parameter of a Java SAM lambda (`a.name` of
+        // `Comparator { a, b -> .. }` over `Tag`), is read after a null-safe box and check:
+        // `load; dup; ifnull; box-impl; goto; pop; aconst_null; checkNotNull; load` (derived from kotlinc output, probe
+        // `target/probe-15u35g2bcabaab/p1`, `MainKt$main$1.compare-3l-vTnI`).
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(_),
+            dispatch: Some(receiver),
+            extension: None,
+            ..
+        } if matches!(receiver.as_ref(), Expr::GetLocal { id, .. } if code.platform_nullable_value_locals.contains(id)) => {
+            let Expr::GetLocal { id, .. } = receiver.as_ref() else {
+                return Err("a platform value class read is not a local".to_owned());
+            };
+            let id = *id;
+            let class = match receiver.ty() {
+                Type::Flexible(lower, _) => *lower,
+                other => other,
+            };
+            let Type::Class { id: class_id, .. } = &class else {
+                return Err("a platform value class read has no class".to_owned());
+            };
+            let class_name = class_id.internal_name();
+            let underlying = value_class_underlying(class_id).unwrap_or_default();
+            let null = code.new_label();
+            let end = code.new_label();
+            load_local(code, id)?;
+            code.op(op::DUP);
+            code.insn(Insn::Jump(op::IFNULL, null));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                class_name.clone(),
+                "box-impl".to_owned(),
+                format!("({underlying})L{class_name};"),
+                false,
+            ));
+            code.insn(Insn::Jump(op::GOTO, end));
+            code.mark(null);
+            code.op(op::POP);
+            code.op(op::ACONST_NULL);
+            code.mark(end);
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNull".to_owned(),
+                "(Ljava/lang/Object;)V".to_owned(),
+                false,
+            ));
+            // The slot holds the underlying value, which is the property's value.
+            load_local(code, id)
         }
         // A property of a platform value class over a primitive (the `it` of `counts.keys.sortedBy { it.raw }`) is read
         // after its null check on the box: `load; box-impl; checkNotNull; load` (derived from kotlinc output, fixture

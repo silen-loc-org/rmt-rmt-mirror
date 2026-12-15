@@ -5700,6 +5700,18 @@ fn expand_call<'a>(
             remapped.entry(local.index as u32).or_insert(1);
         }
     }
+    // A stacked inline-call receiver of `maxOfOrNull`/`maxByOrNull` takes no slot of the body: kotlinc's body
+    // iterator is the slot the stacked call's frame left free (`filter{}.maxOfOrNull{}`: iterator 3, not 4;
+    // `map{}.maxOfOrNull{}`: 2). Derived from kotlinc output (probe `v` of row 15u46aa). Other functions
+    // (`sumOf`, `count`) keep their slot: the same rule for them broke nine fixtures.
+    if library.inline_only
+        && matches!(function.name.as_str(), "maxOfOrNull" | "maxByOrNull")
+        && matches!(passed.first(), Some(Passed::Value(Expr::Call { function, .. })) if function.flags.inline)
+        && !aliases.contains_key(&slot_of[0])
+        && !stored.contains(&slot_of[0])
+    {
+        remapped.entry(slot_of[0]).or_insert(1);
+    }
     let block = if stacked_primitive_let && crate::code::STACKED_LOCAL_LINK.with(|flag| flag.get())
     {
         0
@@ -8049,6 +8061,9 @@ fn expand_call<'a>(
                                 // `nop` (`getOrPut`'s `line 461`, derived from kotlinc output).
                                 if library.inline_only || last_virt.is_none() {
                                     raw_line(code, call_line);
+                                    if library.inline_only {
+                                        code.keep_inline_end_line();
+                                    }
                                 }
                                 // The value is cast after a branch that merged a `null` (an inline call with jumps
                                 // whose else path is `null`, as `pick` returns). Its return gets a second `nop` on the
@@ -10540,15 +10555,24 @@ fn inline_lambda_body<'a>(
     let outer_receiver_key = code.receiver_key;
     // A lambda inlined inside another inlined lambda is numbered in that lambda's scope
     // (`match$lambda$0$1`), as kotlinc names the lambdas it inlines.
-    let base = if let Some((outer, count)) = code.lambda_scope.last_mut() {
-        *count += 1;
-        format!("{outer}${}", *count - 1)
-    } else if code.is_lambda {
-        let index = code.next_lambda_index(facades);
-        format!("{}${index}", code.function_name)
+    // A lambda the body calls again (`minByOrNull`'s selector, called for the first element and in the loop) is
+    // numbered once: the second copy reuses the first one's name. Derived from kotlinc output, probe `pb` of row
+    // 15u35g2bcaa (`listOf(3, 1).minByOrNull { it }`, then `mapValues { l.sortedBy { } }` is `$lambda$1`, not `$lambda$2`).
+    let base = if let Some(base) = code.lambda_bases.get(&lambda_key) {
+        base.clone()
     } else {
-        let index = code.next_lambda_index(facades);
-        format!("{}$lambda${index}", code.function_name)
+        let base = if let Some((outer, count)) = code.lambda_scope.last_mut() {
+            *count += 1;
+            format!("{outer}${}", *count - 1)
+        } else if code.is_lambda {
+            let index = code.next_lambda_index(facades);
+            format!("{}${index}", code.function_name)
+        } else {
+            let index = code.next_lambda_index(facades);
+            format!("{}$lambda${index}", code.function_name)
+        };
+        code.lambda_bases.insert(lambda_key, base.clone());
+        base
     };
     if receiver {
         code.name_local(
