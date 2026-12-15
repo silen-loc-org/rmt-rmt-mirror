@@ -581,8 +581,9 @@ pub fn class<'a>(
             }),
             // A `var` sets the `IS_VAR` flag. A `val` with a literal initializer sets `HAS_CONSTANT`,
             // which the default flags (`518`) carry too. A `const val` sets `IS_CONST | HAS_CONSTANT`.
+            // An abstract property keeps its visibility (`protected abstract val`: `548`, probe `p2`).
             flags: if is_abstract {
-                518 + ABSTRACT_BITS
+                512 | (visibility_bits(property.visibility) << 1) | ABSTRACT_BITS
             } else if is_const {
                 (visibility_bits(property.visibility) << 1) | 512 | (1 << 11) | HAS_CONSTANT_BIT
             } else {
@@ -1000,7 +1001,8 @@ pub fn class<'a>(
             .and_then(|initialized| initialized.getter_field);
         let mut method = if property.modality == Modality::Abstract {
             MethodNode {
-                access: op::ACC_PUBLIC | op::ACC_ABSTRACT,
+                // An abstract `protected` property's getter is `protected abstract` (probe `p2`, row 15u43q1a).
+                access: abstract_accessor_visibility(property) | op::ACC_ABSTRACT,
                 name: getter.clone(),
                 descriptor: format!("(){descriptor}"),
                 signature: None,
@@ -3592,6 +3594,16 @@ fn setter_access_visibility(property: &kt_front::symbols::PropertySymbol<'_>) ->
     code::setter_visibility(property).unwrap_or(property.visibility)
 }
 
+/// The visibility bit of an abstract property's accessors: `protected` for a `protected` property, else
+/// `public` (derived from kotlinc output, probe `p2`: `protected abstract String getAb()`).
+fn abstract_accessor_visibility(property: &kt_front::symbols::PropertySymbol<'_>) -> i32 {
+    if property.visibility == Visibility::Protected {
+        op::ACC_PROTECTED
+    } else {
+        op::ACC_PUBLIC
+    }
+}
+
 /// The access of a getter: visibility matches the property (`protected` -> `ACC_PROTECTED`), and
 /// an `override` or `open` getter is not `final`.
 fn getter_access(property: &kt_front::symbols::PropertySymbol<'_>) -> i32 {
@@ -4868,7 +4880,7 @@ fn interface_class<'a>(
             let descriptor = code::descriptor(&property.ty)?;
             let reference = descriptor.starts_with('L') || descriptor.starts_with('[');
             group.push(MethodNode {
-                access: op::ACC_PUBLIC | op::ACC_ABSTRACT,
+                access: abstract_accessor_visibility(property) | op::ACC_ABSTRACT,
                 name: code::setter_name(&property.name),
                 descriptor: format!("({descriptor})V"),
                 signature: generic_property_signature(&property.ty, &class_scope, facades)?

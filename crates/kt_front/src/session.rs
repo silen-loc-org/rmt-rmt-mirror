@@ -1966,10 +1966,28 @@ impl<'a> Session<'a> {
                         is_const: false,
                         is_jvm_field: has_annotation(&parameter.modifiers, "JvmField"),
                         is_lateinit: false,
-                        visibility: visibility_of_modifiers(
+                        visibility: inherited_visibility(
+                            self,
+                            &parameter.name,
                             &parameter.modifiers,
-                            Visibility::Public,
-                        ),
+                            &supertypes,
+                            |class| {
+                                class
+                                    .properties
+                                    .iter()
+                                    .filter(|candidate| {
+                                        candidate.name == parameter.name
+                                            && !candidate.is_static
+                                            && candidate.receiver.is_none()
+                                            && candidate.visibility != Visibility::Private
+                                    })
+                                    .map(|candidate| candidate.visibility)
+                                    .collect()
+                            },
+                        )?
+                        .unwrap_or_else(|| {
+                            visibility_of_modifiers(&parameter.modifiers, Visibility::Public)
+                        }),
                         modality: modality_of_modifiers(&parameter.modifiers, kind),
                         java_field: false,
                         is_static: false,
@@ -2009,18 +2027,59 @@ impl<'a> Session<'a> {
             for member in &body.members {
                 match member {
                     Member::Declaration(Declaration::Function(function)) => {
-                        functions.push(Rc::new(self.source_function(
-                            function,
-                            owner.clone(),
-                            &context,
-                            origin,
-                        )?));
+                        let mut symbol =
+                            self.source_function(function, owner.clone(), &context, origin)?;
+                        if let Some(inherited) = inherited_visibility(
+                            self,
+                            &symbol.name,
+                            &function.modifiers,
+                            &supertypes,
+                            |class| {
+                                class
+                                    .functions
+                                    .iter()
+                                    .filter(|candidate| {
+                                        candidate.name == symbol.name
+                                            && !candidate.flags.is_static
+                                            && candidate.receiver.is_none()
+                                            && candidate.visibility != Visibility::Private
+                                            && candidate.params.len() == symbol.params.len()
+                                            && candidate
+                                                .params
+                                                .iter()
+                                                .zip(&symbol.params)
+                                                .all(|(a, b)| a.ty == b.ty)
+                                    })
+                                    .map(|candidate| candidate.visibility)
+                                    .collect()
+                            },
+                        )? {
+                            symbol.visibility = inherited;
+                        }
+                        functions.push(Rc::new(symbol));
                     }
                     Member::Declaration(Declaration::Property(property)) => {
                         let mut symbol =
                             self.source_property(property, owner.clone(), &context, origin, kind)?;
-                        if let Some(inherited) = inherited_visibility(self, property, &supertypes)?
-                        {
+                        if let Some(inherited) = inherited_visibility(
+                            self,
+                            &property.name,
+                            &property.modifiers,
+                            &supertypes,
+                            |class| {
+                                class
+                                    .properties
+                                    .iter()
+                                    .filter(|candidate| {
+                                        candidate.name == property.name
+                                            && !candidate.is_static
+                                            && candidate.receiver.is_none()
+                                            && candidate.visibility != Visibility::Private
+                                    })
+                                    .map(|candidate| candidate.visibility)
+                                    .collect()
+                            },
+                        )? {
                             symbol.visibility = inherited;
                         }
                         properties.push(Rc::new(symbol));
@@ -2674,10 +2733,11 @@ fn annotation_string_arg(modifiers: &Modifiers, name: &str) -> Option<String> {
 /// default `public`.
 fn inherited_visibility(
     session: &Session<'_>,
-    property: &PropertyDeclaration,
+    name: &str,
+    modifiers: &Modifiers,
     supertypes: &[Type],
+    overridden: impl Fn(&crate::symbols::ClassSymbol<'_>) -> Vec<Visibility>,
 ) -> Result<Option<Visibility>, String> {
-    let modifiers = &property.modifiers;
     if !modifiers.has("override")
         || ["private", "protected", "internal", "public"]
             .iter()
@@ -2692,13 +2752,8 @@ fn inherited_visibility(
             let Some(class) = session.class(&id)? else {
                 continue;
             };
-            for candidate in class.properties.iter().filter(|candidate| {
-                candidate.name == property.name
-                    && !candidate.is_static
-                    && candidate.receiver.is_none()
-                    && candidate.visibility != Visibility::Private
-            }) {
-                match candidate.visibility {
+            for visibility in overridden(&class) {
+                match visibility {
                     Visibility::Public => return Ok(None),
                     Visibility::Protected => protected = true,
                     Visibility::Internal => internal = true,
@@ -2710,7 +2765,7 @@ fn inherited_visibility(
     match (protected, internal) {
         (true, true) => Err(format!(
             "override of `{}` with protected and internal overridden properties is not supported yet (row 15u37n2a)",
-            property.name
+            name
         )),
         (true, false) => Ok(Some(Visibility::Protected)),
         (false, true) => Ok(Some(Visibility::Internal)),

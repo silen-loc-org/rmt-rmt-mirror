@@ -3866,7 +3866,7 @@ impl<'a> Code<'a> {
         // output, probe `k`: `finally` rethrow temporary in slot 0).
         let (insns, locals) = remove_unused_local_variables(insns, locals, self.parameter_end);
         let lines = drop_duplicate_lines(&insns, lines, &self.kept_line_labels);
-        let lines = drop_box_line_repeats(&insns, lines);
+        let lines = drop_box_line_repeats(&insns, lines, &handlers);
         let insns = remove_redundant_nops(insns, &lines, &locals, &handlers);
         let referenced = label_references(&insns, &lines, &handlers, &locals);
         let insns = negate_jumps_over_gotos(insns, &referenced);
@@ -5055,9 +5055,6 @@ pub fn method_name(function: &FunctionSymbol<'_>) -> String {
     if matches!(function.origin, Origin::Source { .. })
         && matches!(function.owner, Owner::Class(_))
         && function.visibility == kt_front::symbols::Visibility::Internal
-        && !function
-            .declaration
-            .is_some_and(|d| d.modifiers.has("override"))
         && !function_published_api(function)
     {
         MODULE_SUFFIX.with(|suffix| {
@@ -19672,7 +19669,11 @@ pub const OPTIONAL_NOP: i32 = -2;
 /// kotlinc writes no entry of its own.
 // Derived from kotlinc output: probe `pk` (`listOf('a', 'b').map { it.uppercaseChar() }` in `println`),
 // and sweep programs b23, c04, c36, e06 (the same line as the entry before it).
-fn drop_box_line_repeats(insns: &[Insn], lines: Vec<(usize, u32)>) -> Vec<(usize, u32)> {
+fn drop_box_line_repeats(
+    insns: &[Insn],
+    lines: Vec<(usize, u32)>,
+    handlers: &[TryCatchNode],
+) -> Vec<(usize, u32)> {
     let mut position: HashMap<usize, usize> = HashMap::new();
     for (index, insn) in insns.iter().enumerate() {
         if let Insn::Label(label) = insn {
@@ -19682,16 +19683,28 @@ fn drop_box_line_repeats(insns: &[Insn], lines: Vec<(usize, u32)>) -> Vec<(usize
     let mut kept: Vec<(usize, u32)> = Vec::with_capacity(lines.len());
     for (label, line) in lines {
         let boxed = position.get(&label).is_some_and(|&at| {
-            let before = insns[..at]
+            let mut before_insns = insns[..at]
                 .iter()
                 .rev()
-                .find(|insn| !matches!(insn, Insn::Label(_)));
+                .filter(|insn| !matches!(insn, Insn::Label(_)));
+            let before = before_insns.next();
+            // The `nop` that ends a lambda's scope right before the `valueOf` (`move_line_after_box`'s first branch).
+            let nop_before = matches!(before_insns.next(), Some(Insn::Op(op::NOP | OPTIONAL_NOP)));
             let after = insns[at..]
                 .iter()
                 .find(|insn| !matches!(insn, Insn::Label(_)));
+            // A store inside a try range keeps its entry (popul15s7c: `Long.valueOf` after the `nop` of an inlined `use`
+            // in a `try`, `astore 8` in its range, kotlinc keeps `line 11`).
+            let in_try = handlers.iter().any(|handler| {
+                matches!((position.get(&handler.start), position.get(&handler.end)), (Some(&start), Some(&end)) if start <= at && at < end)
+            });
             matches!(before, Some(Insn::Method(op::INVOKESTATIC, owner, name, _, _))
                 if name == "valueOf" && matches!(owner.as_str(), "java/lang/Integer" | "java/lang/Long" | "java/lang/Character" | "java/lang/Boolean" | "java/lang/Short" | "java/lang/Byte" | "java/lang/Double" | "java/lang/Float"))
-                && matches!(after, Some(Insn::Var(op::ALOAD, _)) | Some(Insn::Op(op::SWAP)))
+                && (matches!(after, Some(Insn::Var(op::ALOAD, _)) | Some(Insn::Op(op::SWAP)))
+                    // Derived from kotlinc output: sweeps x09 (`Integer.valueOf` after `nop`, before `astore 28`),
+                    // e06 (`nop`, `valueOf`, `astore 29`). `forelvis15s7k`'s `Long.valueOf` has no `nop` before it,
+                    // and kotlinc keeps its entry before `astore 7`.
+                    || (nop_before && !in_try && matches!(after, Some(Insn::Var(op::ASTORE, _)))))
         });
         if boxed && kept.last().is_some_and(|&(_, last)| last == line) {
             continue;
@@ -35405,6 +35418,13 @@ fn safe_access_link<'a>(
                 if matches!(code.types.get(id), Some(Type::Flexible(..))))
         {
             unbox_primitive_wrapper(code, &wanted);
+            wanted.clone()
+        } else if unbox_wrapper_receiver(code, receiver_descriptor.clone(), target, &wanted)
+            == wanted
+        {
+            // A boxed receiver of its own wrapper (a captured `var acc: Int?` smart cast to `Int` in an inlined lambda)
+            // is read with the wrapper's accessor, no `checkcast Number` (derived from kotlinc output, probe
+            // `safeprim15u40o`: `aload_1; dup; ifnull; invokevirtual Integer.intValue`).
             wanted.clone()
         } else {
             crate::lambda::unbox_result(code, &wanted)?

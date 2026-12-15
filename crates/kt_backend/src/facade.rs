@@ -2740,6 +2740,65 @@ fn type_parameter_name(
 
 /// The names of the type parameters of a function, which must be unbounded: a bound is not
 /// lowered yet.
+/// The type parameters of the enclosing class (or function) that a local function's signature mentions,
+/// in the order the signature first names them: its captured values, its receiver, its parameters, its
+/// result. Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LocalDeclarationsLowering.kt:createTransformedSimpleFunction
+/// (`closure.capturedTypeParameters` copied into the lifted function). The order and the body-only
+/// mentions are derived from kotlinc output (probes `p7`, `p12`, `p13`): `f$two(A, Int)` takes `<A>` only,
+/// and `f$r(B)` whose body names `A` takes `<B, A>`. A mention in the body alone, or through a called
+/// local, is not counted yet (rows 15u42a3a1, 15u42a3a2).
+fn mentioned_class_params(
+    class_scope: &[(kt_front::types::TypeParamId, String)],
+    symbol: &FunctionSymbol<'_>,
+    captures: &[Capture],
+) -> Vec<(kt_front::types::TypeParamId, String)> {
+    use kt_front::types::{Type, TypeArg};
+    fn walk(
+        ty: &Type,
+        scope: &[(kt_front::types::TypeParamId, String)],
+        out: &mut Vec<(kt_front::types::TypeParamId, String)>,
+    ) {
+        match ty {
+            Type::Param { id, .. } => {
+                if let Some(entry) = scope.iter().find(|(param, _)| param == id)
+                    && !out.iter().any(|(param, _)| param == id)
+                {
+                    out.push(entry.clone());
+                }
+            }
+            Type::Class { args, meta, .. } => {
+                for arg in args.iter().chain(meta.outer_args()) {
+                    if let TypeArg::Type(_, inner) = arg {
+                        walk(inner, scope, out);
+                    }
+                }
+            }
+            Type::Flexible(lower, upper) => {
+                walk(lower, scope, out);
+                walk(upper, scope, out);
+            }
+            Type::Error => {}
+        }
+    }
+    let mut out = Vec::new();
+    for capture in captures {
+        if let Capture::Local { ty, .. } = capture {
+            walk(ty, class_scope, &mut out);
+        }
+    }
+    if let Some(receiver) = &symbol.receiver {
+        walk(receiver, class_scope, &mut out);
+    }
+    for value in &symbol.params {
+        match &value.vararg_element {
+            Some(element) => walk(element, class_scope, &mut out),
+            None => walk(&value.ty, class_scope, &mut out),
+        }
+    }
+    walk(&symbol.return_type, class_scope, &mut out);
+    out
+}
+
 fn type_parameter_names<'a>(symbol: &FunctionSymbol<'a>) -> Result<Vec<String>, String> {
     if symbol.type_params.is_empty() {
         return Ok(Vec::new());
@@ -2905,6 +2964,17 @@ pub fn lower_function<'a>(
             }
             facades.class_type_scope(class)
         }
+        // A local function without type parameters of its own takes the class's type parameters that its
+        // signature mentions, as its own (`inOrder$walk` takes `<T>` for `T` in its captured `ArrayList<T>`).
+        // A local of a top-level generic function takes the function's type parameters the same way
+        // (its scope is `fields.type_params`, probe `p5`).
+        _ if fields.local_name.is_some() && symbol.type_params.is_empty() => {
+            let scope = match fields.local_this.as_deref() {
+                Some(class) => facades.class_type_scope(class),
+                None => fields.type_params.clone(),
+            };
+            mentioned_class_params(&scope, symbol, &fields.local_captures)
+        }
         _ => Vec::new(),
     };
     scope.extend(implicit.iter().cloned());
@@ -2994,6 +3064,20 @@ pub fn lower_function<'a>(
                 Some(class) => class.to_owned(),
                 None => facades.get(*file).cloned().unwrap_or_default(),
             };
+            // The type parameters of a top-level generic function, which its locals see (a member's locals see
+            // the class's through `local_this`).
+            let enclosing_params: crate::code::TypeScope = if instance.is_none() {
+                let names = type_parameter_names(&function.symbol)?;
+                function
+                    .symbol
+                    .type_params
+                    .iter()
+                    .copied()
+                    .zip(names)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             // A local of a local function is named from the function's own name (`main$g$h`, not `g$h`), as
             // kotlinc names it from its enclosing local class's name (derived from kotlinc output, `s15u31b`).
             let enclosing = fields
@@ -3026,6 +3110,7 @@ pub fn lower_function<'a>(
                 local_owner: Some(owner.clone()),
                 local_captures: captures.clone(),
                 local_this: instance.map(str::to_owned),
+                type_params: enclosing_params,
                 ..Fields::default()
             };
             // Registered before its body is lowered, so that a call of the local inside its own
