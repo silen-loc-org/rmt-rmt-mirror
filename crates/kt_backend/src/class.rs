@@ -11957,9 +11957,21 @@ fn special_bridges(
         }
         if let Some(default) = &default {
             for (slot, wanted) in slots.iter().zip(&target_parameters).take(default.checked) {
-                let Some(internal) = wanted.strip_prefix('L').and_then(|w| w.strip_suffix(';'))
-                else {
-                    continue;
+                // A primitive parameter (`containsValue(int)` of `Map<K, Int>`) is checked against its
+                // wrapper: `instanceof Integer`. Derived from kotlinc output (`mapabs15u42a6b2baa`).
+                let internal = match wanted.as_str() {
+                    "I" => "java/lang/Integer",
+                    "J" => "java/lang/Long",
+                    "D" => "java/lang/Double",
+                    "F" => "java/lang/Float",
+                    "S" => "java/lang/Short",
+                    "B" => "java/lang/Byte",
+                    "C" => "java/lang/Character",
+                    "Z" => "java/lang/Boolean",
+                    _ => match wanted.strip_prefix('L').and_then(|w| w.strip_suffix(';')) {
+                        Some(internal) => internal,
+                        None => continue,
+                    },
                 };
                 if wanted == OBJECT_DESCRIPTOR {
                     continue;
@@ -11974,7 +11986,10 @@ fn special_bridges(
                         "(Ljava/lang/Object;)Z".to_owned(),
                         false,
                     ));
-                } else if default.null_accepted && BOXED_PRIMITIVES.contains(&internal) {
+                } else if default.null_accepted
+                    && wanted.starts_with('L')
+                    && BOXED_PRIMITIVES.contains(&internal)
+                {
                     // A boxed primitive element (`ArrayList<Int>`) accepted by `remove(element)` is
                     // `x == null || x is Int` (`dup; ifnonnull; pop; iconst_1; goto; instanceof`).
                     // Derived from kotlinc output (`probe-15u42a6b` I): `contains`, `indexOf` and
@@ -11995,7 +12010,11 @@ fn special_bridges(
                 code.insn(Insn::Jump(op::IFNE, checked));
                 match default.value {
                     SpecialValue::Constant(opcode) => code.op(opcode),
-                    SpecialValue::SecondArgument => code.load(&parameters[1], slots[1]),
+                    SpecialValue::SecondArgument => {
+                        code.load(&parameters[1], slots[1]);
+                        // A primitive default (`getOrDefault(Object, int)`) answers the boxed value (`Integer.valueOf`).
+                        crate::lambda::box_value(&mut code, &parameters[1]);
+                    }
                 }
                 code.return_value(result_of(&descriptor));
                 code.mark(checked);
@@ -12007,9 +12026,32 @@ fn special_bridges(
             if parameter != wanted {
                 match wanted.strip_prefix('L').and_then(|w| w.strip_suffix(';')) {
                     Some(internal) => code.insn(Insn::Type(op::CHECKCAST, internal.to_owned())),
+                    // A primitive parameter is read from the erased `Object` with its wrapper's accessor
+                    // (`checkcast Number; intValue`; `Boolean`, `Character` their own). Derived from kotlinc
+                    // output (`mapabs15u42a6b2baa`, `containsValue(Object)`).
                     None => {
-                        return Err(format!(
-                            "a special bridge of a primitive parameter {wanted} is not lowered yet"
+                        let (wrapper, method) = match wanted.as_str() {
+                            "Z" => ("java/lang/Boolean", "booleanValue"),
+                            "C" => ("java/lang/Character", "charValue"),
+                            "I" => ("java/lang/Number", "intValue"),
+                            "J" => ("java/lang/Number", "longValue"),
+                            "D" => ("java/lang/Number", "doubleValue"),
+                            "F" => ("java/lang/Number", "floatValue"),
+                            "S" => ("java/lang/Number", "shortValue"),
+                            "B" => ("java/lang/Number", "byteValue"),
+                            _ => {
+                                return Err(format!(
+                                    "a special bridge of a primitive parameter {wanted} is not lowered yet"
+                                ));
+                            }
+                        };
+                        code.insn(Insn::Type(op::CHECKCAST, wrapper.to_owned()));
+                        code.insn(Insn::Method(
+                            op::INVOKEVIRTUAL,
+                            wrapper.to_owned(),
+                            method.to_owned(),
+                            format!("(){wanted}"),
+                            false,
                         ));
                     }
                 }
@@ -12125,84 +12167,103 @@ fn java_collection_bridges(
             .function
             .as_ref()
             .is_some_and(|function| function.name != member.java_name);
-        let (name, descriptor, signature, kotlin_names, default, unsubstituted) =
-            match (&member.function, &member.property) {
-                (Some(function), _) => {
-                    let symbol = substituted_function(function, &substitution);
-                    let descriptor = code::function_descriptor(&symbol)?;
-                    let signature =
-                        member_generic_signature(&symbol, &descriptor, class_scope, facades)?;
-                    let names: Vec<String> = symbol.params.iter().map(|p| p.name.clone()).collect();
-                    // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SpecialBridgeMethods.kt
-                    // (`specialMethodsWithDefaults`)
-                    // `MutableCollection.remove(element)` answers `false`, `Map.remove(key)` `null`.
-                    let collection_default = special_generic_default(function);
-                    let (value, checked_count, unsubstituted) =
-                        match (function.name.as_str(), function.params.len()) {
-                            ("remove", 1) if collection_default.is_some() => (
-                                SpecialValue::Constant(collection_default.unwrap_or(op::ICONST_0)),
-                                1,
-                                false,
-                            ),
-                            ("get" | "remove", 1) => {
-                                (SpecialValue::Constant(op::ACONST_NULL), 1, true)
-                            }
-                            ("getOrDefault", 2) => (SpecialValue::SecondArgument, 1, true),
-                            ("remove", 2) => (SpecialValue::Constant(op::ICONST_0), 2, false),
-                            _ => (
-                                SpecialValue::Constant(collection_default.unwrap_or(op::ICONST_0)),
-                                1,
-                                false,
-                            ),
-                        };
-                    let unsubstituted = unsubstituted.then(|| {
-                        format!(
-                            "({}){OBJECT_DESCRIPTOR}",
-                            OBJECT_DESCRIPTOR.repeat(symbol.params.len())
-                        )
-                    });
-                    let default = SpecialDefault {
-                        value,
-                        checked: checked_count,
-                        mutable_check: None,
-                        null_accepted: function.name == "remove" && collection_default.is_some(),
+        let (name, descriptor, signature, kotlin_names, default, unsubstituted) = match (
+            &member.function,
+            &member.property,
+        ) {
+            (Some(function), _) => {
+                let symbol = substituted_function(function, &substitution);
+                let boxed_descriptor = code::function_descriptor(&symbol)?;
+                // A non-null type argument as a parameter stays primitive (`containsValue(int)` of `Map<K, Int>`),
+                // the result is boxed (`getOrDefault(String, int)` answers `Integer`). Derived from kotlinc
+                // output (`mapabs15u42a6b2baa`).
+                // Only a stdlib `AbstractMap` superclass is handled so far: a Java superclass (`HashMap`) keeps the
+                // wrapper (`containsValue(Integer)`), and so does a `List` or `Set` element. Derived from kotlinc output.
+                let map_owner = kt_front::check::lookup::is_stdlib_abstract_collection(superclass)
+                    && matches!(&function.owner, Owner::Class(owner)
+                        if matches!(owner.internal_name().as_str(), "kotlin/collections/Map" | "kotlin/collections/MutableMap"));
+                let descriptor = if map_owner {
+                    let raw_symbol = substituted_function(function, &member.substitution);
+                    let raw_descriptor = code::function_descriptor(&raw_symbol)?;
+                    format!(
+                        "({}){}",
+                        descriptor_parameters(&raw_descriptor).concat(),
+                        result_of(&boxed_descriptor)
+                    )
+                } else {
+                    boxed_descriptor.clone()
+                };
+                let signature =
+                    member_generic_signature(&symbol, &descriptor, class_scope, facades)?;
+                let names: Vec<String> = symbol.params.iter().map(|p| p.name.clone()).collect();
+                // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SpecialBridgeMethods.kt
+                // (`specialMethodsWithDefaults`)
+                // `MutableCollection.remove(element)` answers `false`, `Map.remove(key)` `null`.
+                let collection_default = special_generic_default(function);
+                let (value, checked_count, unsubstituted) =
+                    match (function.name.as_str(), function.params.len()) {
+                        ("remove", 1) if collection_default.is_some() => (
+                            SpecialValue::Constant(collection_default.unwrap_or(op::ICONST_0)),
+                            1,
+                            false,
+                        ),
+                        ("get" | "remove", 1) => (SpecialValue::Constant(op::ACONST_NULL), 1, true),
+                        ("getOrDefault", 2) => (SpecialValue::SecondArgument, 1, true),
+                        ("remove", 2) => (SpecialValue::Constant(op::ICONST_0), 2, false),
+                        _ => (
+                            SpecialValue::Constant(collection_default.unwrap_or(op::ICONST_0)),
+                            1,
+                            false,
+                        ),
                     };
-                    // The Kotlin name: `removeAt` is the bridge of the Java `remove(int)`, and has no
-                    // checked argument (no special default). Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SpecialBridgeMethods.kt:specialMethods
-                    let default = (function.name != "removeAt").then_some(default);
-                    (
-                        function.name.clone(),
-                        descriptor,
-                        signature,
-                        names,
-                        default,
-                        unsubstituted,
+                let unsubstituted = unsubstituted.then(|| {
+                    format!(
+                        "({}){OBJECT_DESCRIPTOR}",
+                        OBJECT_DESCRIPTOR.repeat(symbol.params.len())
                     )
-                }
-                (None, Some(property)) => {
-                    let ty = kt_front::session::substitute(&property.ty, &substitution);
-                    let descriptor = format!("(){}", code::descriptor(&ty)?);
-                    special_signature = generic_property_signature(&ty, class_scope, facades)?
-                        .map(|signature| format!("(){signature}"));
-                    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:addBridge
-                    // (`returnType = bridge.overridden.returnType.eraseTypeParameters()`) and the special bridge
-                    // `addSpecialBridge` (`substitutedReturnType`): the getter that calls the superclass (`getValues`)
-                    // erases every type parameter of the substituted type, its arguments included (`Collection<Object>`
-                    // for `V`, `Integer` stays for a concrete argument). `values()` keeps the substituted type.
-                    let erased = erase_type_parameters(&ty);
-                    let signature = generic_property_signature(&erased, class_scope, facades)?
-                        .map(|signature| format!("(){signature}"));
-                    (
-                        crate::mangle::getter_name(&property.name, &property.ty),
-                        descriptor,
-                        signature,
-                        Vec::new(),
-                        None,
-                        None,
-                    )
-                }
-                (None, None) => continue,
-            };
+                });
+                let default = SpecialDefault {
+                    value,
+                    checked: checked_count,
+                    mutable_check: None,
+                    null_accepted: function.name == "remove" && collection_default.is_some(),
+                };
+                // The Kotlin name: `removeAt` is the bridge of the Java `remove(int)`, and has no
+                // checked argument (no special default). Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SpecialBridgeMethods.kt:specialMethods
+                let default = (function.name != "removeAt").then_some(default);
+                (
+                    function.name.clone(),
+                    descriptor,
+                    signature,
+                    names,
+                    default,
+                    unsubstituted,
+                )
+            }
+            (None, Some(property)) => {
+                let ty = kt_front::session::substitute(&property.ty, &substitution);
+                let descriptor = format!("(){}", code::descriptor(&ty)?);
+                special_signature = generic_property_signature(&ty, class_scope, facades)?
+                    .map(|signature| format!("(){signature}"));
+                // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:addBridge
+                // (`returnType = bridge.overridden.returnType.eraseTypeParameters()`) and the special bridge
+                // `addSpecialBridge` (`substitutedReturnType`): the getter that calls the superclass (`getValues`)
+                // erases every type parameter of the substituted type, its arguments included (`Collection<Object>`
+                // for `V`, `Integer` stays for a concrete argument). `values()` keeps the substituted type.
+                let erased = erase_type_parameters(&ty);
+                let signature = generic_property_signature(&erased, class_scope, facades)?
+                    .map(|signature| format!("(){signature}"));
+                (
+                    crate::mangle::getter_name(&property.name, &property.ty),
+                    descriptor,
+                    signature,
+                    Vec::new(),
+                    None,
+                    None,
+                )
+            }
+            (None, None) => continue,
+        };
         let special = match &default {
             Some(default) => {
                 let mut parameters = descriptor_parameters(&descriptor);
@@ -12242,8 +12303,18 @@ fn java_collection_bridges(
                 ));
             }
             code.insn(Insn::Var(op::ALOAD, 0));
-            for (slot, parameter) in &slots {
+            let java_parameters = descriptor_parameters(java_descriptor);
+            for (index, (slot, parameter)) in slots.iter().enumerate() {
                 code.load(parameter, *slot);
+                // The Java method erases a primitive argument of a type parameter to its wrapper
+                // (`containsValue(int)` calls `containsValue(Object)` with `Integer.valueOf`). Derived from kotlinc
+                // output (`mapabs15u42a6b2baa`).
+                if java_parameters
+                    .get(index)
+                    .is_some_and(|java| java.starts_with('L'))
+                {
+                    crate::lambda::box_value(&mut code, parameter);
+                }
             }
             code.insn(Insn::Method(
                 op::INVOKESPECIAL,

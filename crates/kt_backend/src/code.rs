@@ -20344,7 +20344,17 @@ fn remove_redundant_nops(
         match insn {
             Insn::Label(label) => {
                 let lines_here = line_count.get(label).copied().unwrap_or(0);
-                if boundaries.contains(label) || lines_here > 0 {
+                // A local's end label right before a `nop` (`$i$a$-getOrElse` of a primitive `getOrElse` initializer,
+                // probe `intgetorelsenop15u36ac3`: the `nop` is the sole instruction between two line labels) does not
+                // end the range: kotlinc keeps that `nop`.
+                let end_before_nop = in_range
+                    && lines_here == 0
+                    && locals.iter().any(|local| local.end == *label)
+                    && matches!(
+                        insns[index + 1..].iter().find(|insn| !matches!(insn, Insn::Label(_))),
+                        Some(insn) if is_nop(insn)
+                    );
+                if (boundaries.contains(label) && !end_before_nop) || lines_here > 0 {
                     if in_range && let Some(nop) = first_nop {
                         required.insert(nop);
                     }

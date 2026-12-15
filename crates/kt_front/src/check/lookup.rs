@@ -1844,6 +1844,18 @@ pub fn java_collection_special_members<'a>(
                 matches!(s, Type::Class { id, .. } if matches!(session.class(id), Ok(Some(c)) if c.kind == ClassKind::Class))
             }).cloned();
         }
+        // A method the superclasses do not declare but the built-in interface implements by default
+        // (`AbstractMap.getOrDefault`, `Map`'s default method): `invokespecial` still resolves to it.
+        // Derived from kotlinc output (`mapabs15u42a6b2baa`).
+        // (Metadata functions carry no JVM descriptor, so the built-in's name and arity are matched.)
+        let implementation = implementation.or_else(|| {
+            let arity = (*arity)?;
+            owner
+                .functions
+                .iter()
+                .find(|f| f.name == *name && f.params.len() == arity && !f.flags.is_static)
+                .map(Rc::clone)
+        });
         let Some(implementation) = implementation else {
             continue;
         };
@@ -1894,6 +1906,7 @@ pub fn is_stdlib_abstract_collection(internal: &str) -> bool {
         "kotlin/collections/AbstractList"
             | "kotlin/collections/AbstractSet"
             | "kotlin/collections/AbstractCollection"
+            | "kotlin/collections/AbstractMap"
     )
 }
 

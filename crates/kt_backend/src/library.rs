@@ -7578,6 +7578,10 @@ fn expand_call<'a>(
                     .unwrap_or(0);
                 code.set_next_slot(code.next_slot().max(reused_end));
             }
+            // `counts.keys.map { it.raw }`: the `it` of `map` over a `Map.keys` receiver is a platform element, so a value
+            // class `it` is checked before its property is read (`box-impl; checkNotNull`), as in the selector copies.
+            // Derived from kotlinc output, probe `target/probe-15u39e10a2b2a` (fixture `vcmap15u39e10a2b2a`).
+            code.platform_selector = function.name == "map" && platform_keys_receiver(receiver);
             let consumed_lambda = inline_lambda(
                 code,
                 facades,
