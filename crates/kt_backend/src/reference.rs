@@ -212,6 +212,10 @@ pub fn needs_lambda(function: &FunctionSymbol<'_>) -> bool {
     {
         return true;
     }
+    // A member of a class, primitive parameter or result included, is a class of its own (probe v1).
+    if matches!(function.owner, Owner::Class(_)) {
+        return false;
+    }
     let Ok(descriptor) = code::function_descriptor(function) else {
         return false;
     };

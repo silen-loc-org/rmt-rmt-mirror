@@ -18603,6 +18603,11 @@ fn receiver_argument_type(code: &Code<'_>, function: &FunctionSymbol<'_>, ty: &T
     let Owner::Class(declaring) = &function.owner else {
         return ty.clone();
     };
+    // A Java member's parameter is a platform type, so kotlinc checks nothing for it (derived from kotlinc
+    // output, probe `v1` of row 15u37i10ab: `LinkedList<String>.addFirst(Login::class.java.name)` has no check).
+    if matches!(function.origin, Origin::Java) {
+        return ty.clone();
+    }
     match args.as_slice() {
         [kt_front::types::TypeArg::Type(_, argument)]
             if *function_address == std::ptr::from_ref(function) as usize
@@ -25647,7 +25652,15 @@ fn instance_when<'a>(
             if !matches!(branches[index].body, Expr::Block { .. }) {
                 code.line(branches[index].line);
             }
-            when_branch(code, facades, &branches[index].body, result)?;
+            // The `else` branch of a `when` statement that is `Unit` (`else -> Unit`) writes a `nop` where the branch is;
+            // the jumps to the end go past it (derived from kotlinc output, probe p1 and sweep e05: `ifeq 22; ...; goto 23;
+            // 22: nop; 23: return`, for a `when (o) { is String -> n++; else -> Unit }`). A `Unit` branch with a
+            // condition writes nothing (fixture unitwhen15u41j `w`: `ifne 15` with no `nop`).
+            if result.is_none() && is_unit_object(&branches[index].body) {
+                code.op(op::NOP);
+            } else {
+                when_branch(code, facades, &branches[index].body, result)?;
+            }
         }
         None if exhaustive => {
             const NO_WHEN_BRANCH: &str = "kotlin/NoWhenBranchMatchedException";
