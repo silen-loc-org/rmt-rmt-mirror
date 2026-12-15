@@ -1686,7 +1686,21 @@ pub fn class<'a>(
                 | "java/util/Map$Entry"
         )
     });
-    if has_readonly_collection
+    // A `MutableMap.MutableEntry` carries `KMutableMap$Entry` instead, and no `KMappedMarker` (derived from kotlinc
+    // output, probe `15u42a6b3ba`, `class E : MutableMap.MutableEntry<String, Int>`: interfaces and `Signature` end in
+    // `KMutableMap$Entry`).
+    let mutable_entry = symbol.supertypes.iter().any(|ty| {
+        matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/collections/MutableMap$MutableEntry")
+    });
+    if has_readonly_collection && mutable_entry {
+        let marker = "kotlin/jvm/internal/markers/KMutableMap$Entry";
+        if !interfaces.iter().any(|i| i == marker) {
+            interfaces.push(marker.to_owned());
+            if let Some(sig) = signature.as_mut() {
+                sig.push_str("Lkotlin/jvm/internal/markers/KMutableMap$Entry;");
+            }
+        }
+    } else if has_readonly_collection
         && !interfaces
             .iter()
             .any(|i| i == "kotlin/jvm/internal/markers/KMappedMarker")
@@ -11590,6 +11604,36 @@ fn property_override_bridges(
             &erased,
             &target,
             &[],
+            false,
+        )?);
+    }
+    // A `var` that overrides a `var` of a type parameter (`override var item: Int` of `Box<Int>`) has a setter whose
+    // parameter is the primitive, and a bridge takes `Object` and casts it (`checkNotNull`-free `checkcast Number;
+    // intValue` as `override_bridge_with` writes it). Derived from kotlinc output, probe `15u42a6b3ba`: `IntBox.setItem(Object)V`
+    // after `getItem()Object`. The setter keeps its own descriptor.
+    for (own, overridden) in &checked.property_overrides {
+        if !own.is_var || !overridden.is_var || !matches!(overridden.ty, Type::Param { .. }) {
+            continue;
+        }
+        let own_descriptor = code::descriptor(&own.ty)?;
+        let target = format!("({own_descriptor})V");
+        let erased = "(Ljava/lang/Object;)V".to_owned();
+        let method = code::setter_name(&own.name);
+        if target == erased
+            || code::private_setter(own)
+            || methods
+                .iter()
+                .any(|known| known.name == method && known.descriptor == erased)
+        {
+            continue;
+        }
+        methods.push(override_bridge(
+            name,
+            checked.line,
+            &method,
+            &erased,
+            &target,
+            &["<set-?>".to_owned()],
             false,
         )?);
     }

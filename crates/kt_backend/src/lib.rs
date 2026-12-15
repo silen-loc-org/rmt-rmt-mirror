@@ -772,7 +772,17 @@ fn referenced_nested(
         }
         // A nested supertype is listed too (`E : Map.Entry` lists `java/util/Map$Entry`), as
         // kotlinc's class file does (derived from kotlinc output).
-        owners.extend(class.interfaces.iter().cloned());
+        // The `KMutableMap$Entry` marker of a `MutableMap.MutableEntry` is not listed (derived from kotlinc output, probe
+        // `15u42a6b3ba`: `E`'s `InnerClasses` has `Map$Entry` only).
+        owners.extend(
+            class
+                .interfaces
+                .iter()
+                .filter(|interface| {
+                    interface.as_str() != "kotlin/jvm/internal/markers/KMutableMap$Entry"
+                })
+                .cloned(),
+        );
         owners.extend(class.super_name.iter().cloned());
     }
     for method in class.methods.iter().filter(|method| match scan {

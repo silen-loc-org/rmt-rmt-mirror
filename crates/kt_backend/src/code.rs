@@ -27282,7 +27282,7 @@ fn jump<'a>(
                 && !matches!(right.ty(), Type::Flexible(..))
             {
                 return platform_left_tail(
-                    code, facades, *operator, &first, &prim, right, label, when_true,
+                    code, facades, *operator, &first, &prim, right, label, when_true, false,
                 );
             }
             let descriptor = operands_after(code, facades, left, first, right)?;
@@ -28057,6 +28057,12 @@ fn platform_equality<'a>(
     let generic_wrapper = matches!(left, Expr::Call { function, .. }
         if matches!(function.origin, Origin::Java | Origin::Builtin) && mentions_type_param(&function.return_type))
         && matches!(left.ty(), Type::Flexible(..));
+    // A platform local already checked for `null` (`println(z)` before `z == 2`) is known non-null: its `==`
+    // tests the unboxed value with no `dup; ifnonnull`. Derived from kotlinc output, probe `s15u40e1aaaa`
+    // (`aload_2; iconst_2; istore_3; intValue; iload_3; if_icmpne`).
+    let known_checked = matches!(left, Expr::GetLocal { id, .. }
+        if matches!(left.ty(), Type::Flexible(..))
+            && code.slots.get(id).is_some_and(|(slot, _)| code.checked_platform_slots.contains(&i32::from(*slot))));
     code.keep_platform_wrapper = matches!(left, Expr::GetLocal { .. });
     code.keep_generic_wrapper = generic_wrapper.then(|| std::ptr::from_ref(left) as usize);
     let pushed = expression(code, facades, left);
@@ -28065,7 +28071,15 @@ fn platform_equality<'a>(
     let pushed = pushed?;
     if platform_wrapper_primitive(left).is_some() {
         return platform_left_tail(
-            code, facades, operator, &pushed, prim, right, label, when_true,
+            code,
+            facades,
+            operator,
+            &pushed,
+            prim,
+            right,
+            label,
+            when_true,
+            known_checked,
         );
     }
     platform_right_tail(
@@ -28085,6 +28099,7 @@ fn platform_left_tail<'a>(
     right: &Expr<'a>,
     label: usize,
     when_true: bool,
+    known_checked: bool,
 ) -> Result<(), String> {
     use kt_front::fir::EqualityOperator as Eq;
     let jump_when_equal = matches!(operator, Eq::Equals) == when_true;
@@ -28138,7 +28153,11 @@ fn platform_left_tail<'a>(
         return Err(unsupported());
     }
     code.store(prim, slot);
-    if pushed == crate::lambda::boxed(prim) {
+    if known_checked && pushed == crate::lambda::boxed(prim) {
+        unbox_primitive_wrapper(code, prim);
+        code.load(prim, slot);
+        compare_primitives(code, prim, jump_when_equal, label);
+    } else if pushed == crate::lambda::boxed(prim) {
         let unboxed = code.new_label();
         let fallthrough = code.new_label();
         code.op(op::DUP);
@@ -29343,6 +29362,12 @@ fn statement_after<'a>(
             } else {
                 None
             };
+            // A platform local copied from one already checked (`val z = y` after `println(y)`) is known non-null,
+            // so the copy is not checked on its own loads. Derived from kotlinc output, probe `s15u40e1aaaa`
+            // (`aload_1; astore_2; aload_2; intValue`: no `checkNotNull` on `z`).
+            let checked_copy = matches!(value, Expr::GetLocal { id: source, .. }
+                if matches!(code.types.get(id), Some(Type::Flexible(..)))
+                    && code.slots.get(source).is_some_and(|(slot, _)| code.checked_platform_slots.contains(&i32::from(*slot))));
             let mut pushed = match value {
                 Expr::Try {
                     body,
@@ -29681,6 +29706,9 @@ fn statement_after<'a>(
                 }
                 (None, Some(slot)) => {
                     code.store(&descriptor, slot);
+                    if checked_copy {
+                        code.checked_platform_slots.insert(i32::from(slot));
+                    }
                     let start = code.here();
                     code.declare_at(*id, &descriptor, slot, start);
                     // The initializer's temporaries (the array a `vararg` builds, `arrayOf(...)`) are
@@ -29710,6 +29738,9 @@ fn statement_after<'a>(
                         code.skip_holes()
                     };
                     code.store(&descriptor, slot);
+                    if checked_copy {
+                        code.checked_platform_slots.insert(i32::from(slot));
+                    }
                     let start = code.here();
                     if lambda_value {
                         code.declare_at(*id, &descriptor, slot, start);

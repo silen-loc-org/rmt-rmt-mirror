@@ -10969,6 +10969,8 @@ fn unboxing(result: &str, following: &[Insn]) -> Option<()> {
         "J" => ("java/lang/Long", "longValue", "()J"),
         "D" => ("java/lang/Double", "doubleValue", "()D"),
         "F" => ("java/lang/Float", "floatValue", "()F"),
+        "S" => ("java/lang/Short", "shortValue", "()S"),
+        "B" => ("java/lang/Byte", "byteValue", "()B"),
         "C" => ("java/lang/Character", "charValue", "()C"),
         _ => return None,
     };
@@ -10986,7 +10988,9 @@ fn unboxing(result: &str, following: &[Insn]) -> Option<()> {
         }
         // A generic result read as a `Number` (`thenComparator`'s `comparison(a, b)` of an `Int`, `maxOf { it.weight }`
         // of a `Double`): the inlined body's primitive is the value as it is (derived from kotlinc output, the copy has
-        // no box; fixture `r15u38t_maxof`). `Long` is not measured here (fixture `getorelsenop15u36ac` keeps it out).
+        // no box; fixture `r15u38t_maxof`). A constant `Long`, `Float`, `Short` or `Byte` lambda body (`longArrayOf(..)
+        // .getOrElse(i) { 5L }`, row 15u45ab, fixture `getorelse15u45ab`; `floatArrayOf`, `shortArrayOf`, `byteArrayOf`
+        // in sweep `s15u45ab`) has no box either: kotlinc writes the constant and the `nop` there, with no unboxing (derived from kotlinc output).
         [
             Insn::Type(op::CHECKCAST, cast),
             Insn::Method(op::INVOKEVIRTUAL, owner, name, descriptor, _),
@@ -10995,7 +10999,7 @@ fn unboxing(result: &str, following: &[Insn]) -> Option<()> {
             && owner == "java/lang/Number"
             && name == method
             && descriptor == method_descriptor
-            && matches!(result, "I" | "D") =>
+            && matches!(result, "I" | "D" | "J" | "F" | "S" | "B") =>
         {
             Some(())
         }
