@@ -837,6 +837,9 @@ pub struct Code<'a> {
     pub(crate) quiet_when: bool,
     /// Set by `when_branch` for a block branch of a `quiet_when`, read by `branch`.
     pub(crate) branch_quiet: bool,
+    /// Set by `if_statement` for a postfix increment that is the `else` branch of an `if` statement: kotlinc keeps its
+    /// old value (`iload; pop`) instead of discarding it, read by `branch` (derived from kotlinc output, probe `p1`, row 15u41jabba).
+    pub(crate) else_branch_value: bool,
     /// Set by `when_expression` for the `else` branch, or the last check that falls into the end: a bare safe inline
     /// call there keeps its null-path `nop`, as no `goto` follows it (derived from kotlinc output, probe `p1`, row 15u41jabb).
     pub(crate) branch_last: bool,
@@ -23039,7 +23042,15 @@ fn println<'a>(
             || is_non_null_result(&value.ty()));
     // A nullable value class already read as its `Object` (an erased generic call, `println(onlyOne(xs))`) is the box
     // already: kotlinc passes it as it is, with no null check (derived from kotlinc output, probe `a8`, sweep `d01`).
-    let pushed = if module_class && is_nullable(&value.ty()) && pushed != OBJECT_DESCRIPTOR {
+    // A safe access of a nullable value class (`println(e?.id)` over `Long`) is already its box, null-checked by the
+    // access itself: kotlinc passes it as it is, with no second null check (derived from kotlinc output, sweep
+    // `s15u39e10a2b1n`, probe `evid15u39e10a2b2ca`: `dup; ifnull; box-impl; goto; pop; aconst_null; getstatic`).
+    let already_boxed = module_class
+        && is_nullable(&value.ty())
+        && matches!(value.ty(), Type::Class { id, .. } if pushed == format!("L{};", id.internal_name()));
+    let pushed = if already_boxed {
+        pushed
+    } else if module_class && is_nullable(&value.ty()) && pushed != OBJECT_DESCRIPTOR {
         let null = code.new_label();
         let end = code.new_label();
         code.op(op::DUP);
@@ -26805,6 +26816,10 @@ fn if_statement<'a>(
     branch_line(code, then, None);
     let mut split = lateinit_split(code);
     code.if_branch = otherwise.is_some() && matches!(then, Expr::Block { .. });
+    // A bare safe inline call as the `then` of an `if` with `else`: the `goto` that follows it makes its null path
+    // `pop; goto`, with no `nop` (`quiet_tail`). Derived from kotlinc output, probe `p1` of row 15u41jabb (fixture `pullsink15u41jabba`).
+    code.branch_quiet = otherwise.is_some()
+        && matches!(then, Expr::Call { safe: true, function, .. } if function.flags.inline);
     branch(code, facades, then)?;
     code.if_branch = false;
     lateinit_then_done(code, &mut split, then);
@@ -26817,6 +26832,7 @@ fn if_statement<'a>(
             code.mark(else_label);
             branch_line(code, otherwise, Some(then_inline_call(then)));
             code.if_branch = matches!(otherwise, Expr::Block { .. });
+            code.else_branch_value = matches!(otherwise, Expr::IncDec { .. });
             branch(code, facades, otherwise)?;
             code.if_branch = false;
             lateinit_join(code, split, is_nothing(&otherwise.ty()));
@@ -27088,6 +27104,7 @@ fn condition_value<'a>(
 }
 
 fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Result<(), String> {
+    let kept_value = std::mem::take(&mut code.else_branch_value);
     match expr {
         Expr::Block { statements, .. } => {
             // Only a primitive value (`out.add(v)`: `Z`, `c + 1`: `I`) discarded in an `if` with `else` ends the scope before its
@@ -27165,6 +27182,7 @@ fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Res
             // A postfix increment that is the whole branch (`while (i < n) i++`) is a statement: its value is
             // not loaded (as `statement` does for an increment statement).
             code.statement_increment = matches!(other, Expr::IncDec { .. })
+                && !kept_value
                 && !code
                     .value_popped_bodies
                     .contains(&(std::ptr::from_ref(other) as usize));

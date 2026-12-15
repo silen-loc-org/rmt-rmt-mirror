@@ -197,6 +197,9 @@ pub struct Lambda<'a> {
     /// wrapper method adapts to the interface (a lambda given to a JDK member of a mapped collection
     /// class, `keys.removeIf { }`).
     pub sam_via_function: bool,
+    /// The SAM is a Java interface whose type has an `in` projection (`Comparator<in T>`), as `sortedWith`'s
+    /// (`check/call.rs`).
+    pub sam_in_projection: bool,
     /// Source-order 1-based local-class number within the enclosing function (`$1`, `$2`, ...),
     /// shared with anonymous objects and callable references (`0` when nested or outside a function).
     pub local_number: u32,

@@ -13426,6 +13426,13 @@ pub(crate) fn function_bridge_named(
         ));
     } else if let Some(ty) = result
         && return_descriptor.starts_with('L')
+        && matches!(ty, Type::Class { id, nullable: true, .. } if crate::code::value_class_underlying(id).as_deref() == Some(return_descriptor))
+    {
+        // A nullable value class over a reference is boxed null-safely (`dup; ifnull; box-impl; goto; pop; aconst_null`),
+        // as kotlinc's bridge of `(Order?) -> Email?` writes it (row 15u35g2bd; probe `target/probe-15u35g2bd/p2`).
+        crate::code::box_checked(&mut code, return_descriptor, ty);
+    } else if let Some(ty) = result
+        && return_descriptor.starts_with('L')
         && matches!(ty, Type::Class { id, .. } if crate::code::value_class_underlying(id).as_deref() == Some(return_descriptor))
     {
         // A value class over a reference is boxed as well (`box-impl`).

@@ -933,7 +933,12 @@ fn lambda_with<'a>(
                     Type::Flexible(lower, _) => lower.as_ref(),
                     other => other,
                 };
-                code::is_any_value_class(input) && sam.origin == kt_front::symbols::Origin::Java
+                // A Java SAM over a primitive value class is a wrapper only when its type has an `in` projection
+                // (`sortedWith`'s `Comparator<in T>`); `sortDescending`'s `Comparator<T>` over `Rank(Int)` is the
+                // indy of the lambda's body (derived from kotlinc output, probe `d16` / fixture `samvc15u35g2bca`).
+                code::is_any_value_class(input)
+                    && (lambda.sam_in_projection || !code::is_primitive_value_class(input))
+                    && sam.origin == kt_front::symbols::Origin::Java
             })
         })
     });
@@ -1064,8 +1069,10 @@ fn lambda_with<'a>(
     // So is a lambda that takes or returns a value class over a non-null reference, which
     // `LambdaMetafactory` cannot adapt (`TypeAdaptationConstraint.CONFLICT`).
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/indy/LambdaMetafactoryArguments.kt:getTypeAdaptationConstraint
+    // A nullable one (`Email?` over `String`) is a class too (row 15u35g2bd; derived from kotlinc output, probes
+    // `target/probe-15u35g2bd/v`: `(Order?) -> Email?`, `(Email?) -> String`, `(Order) -> Email?` are `$main$N$1`).
     let value_conflict = |ty: &kt_front::types::Type| {
-        matches!(ty, kt_front::types::Type::Class { id, nullable: false, .. }
+        matches!(ty, kt_front::types::Type::Class { id, .. }
             if code::value_class_underlying(id).is_some_and(|u| u.starts_with('L') || u.starts_with('['))
                 && code::value_class_underlying_non_null(id))
     };

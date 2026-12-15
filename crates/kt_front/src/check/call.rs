@@ -2667,20 +2667,24 @@ impl<'s, 'a> Checker<'s, 'a> {
                             // wrapper adapts. A `? extends` and a `? super Any` are not projections there (derived
                             // from kotlinc output, `optsam15s4i6`, `gensam15s4i6`, `anysam15s4i6`).
                             // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/indy/LambdaMetafactoryArguments.kt:getLambdaMetafactoryArguments
-                            let java_in_projection = candidate.function.origin == Origin::Java
-                                && converted.sam.as_ref().is_some_and(|(_, sam)| sam.origin == Origin::Java)
-                                && matches!(
-                                    match &target {
-                                        Type::Flexible(lower, _) => lower.as_ref(),
-                                        other => other,
-                                    },
-                                    Type::Class { args, .. }
-                                        if args.iter().any(|arg| matches!(
-                                            arg,
-                                            TypeArg::Type(Variance::In, bound)
-                                                if !is_non_null_any(bound)
-                                        ))
-                                );
+                            let java_sam = converted.sam.as_ref().is_some_and(|(_, sam)| sam.origin == Origin::Java);
+                            let in_projection = matches!(
+                                match &target {
+                                    Type::Flexible(lower, _) => lower.as_ref(),
+                                    other => other,
+                                },
+                                Type::Class { args, .. }
+                                    if args.iter().any(|arg| matches!(
+                                        arg,
+                                        TypeArg::Type(Variance::In, bound)
+                                            if !is_non_null_any(bound)
+                                    ))
+                            );
+                            let java_in_projection =
+                                candidate.function.origin == Origin::Java && java_sam && in_projection;
+                            // A Kotlin function's `Comparator<in T>` (`sortedWith`) takes a lambda over a primitive value
+                            // class as a wrapper too (`sam_in_projection`, read by the backend, `lambda.rs`).
+                            converted.sam_in_projection = java_sam && in_projection;
                             converted.sam_via_function = mapped_interface.is_some() || java_in_projection;
                             if let Some(function) = self.sam_function_type(&target)? {
                                 converted.ty = function;

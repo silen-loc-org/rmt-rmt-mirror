@@ -3049,6 +3049,13 @@ fn build_lambda_class<'a>(
                     nullable: false,
                     ..
                 } if code::value_class_underlying(id).is_some() => Some(id.internal_name()),
+                // A nullable value class over a reference is unboxed null-safely by the bridge (row 15u35g2bd; derived
+                // from kotlinc output, probe `target/probe-15u35g2bd/g`: `checkcast Email; dup; ifnull; unbox-impl`).
+                Type::Class {
+                    id, nullable: true, ..
+                } if code::value_class_underlying(id).is_some_and(|d| d.starts_with('L')) => {
+                    Some(format!("?{}", id.internal_name()))
+                }
                 _ => None,
             })
             .collect();
