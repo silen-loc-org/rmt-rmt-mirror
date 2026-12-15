@@ -4429,6 +4429,7 @@ pub fn expand<'a>(
     // The lambdas made from this call's callable references are gone: their addresses are free.
     for key in code.reference_markers.split_off(references_before) {
         code.lambda_markers.remove(&key);
+        code.lambda_marker_slots.remove(&key);
     }
     code.library_depth -= 1;
     expanded
@@ -10291,8 +10292,20 @@ fn inline_lambda_body<'a>(
     let by_name_lambda = code
         .by_name_lambdas
         .contains_key(&(std::ptr::from_ref(lambda) as usize));
+    // A lambda the body calls again (the second selector copy of `sortedBy`'s comparator) keeps its first copy's
+    // marker slot, and its spilled values go past that slot, with the marker stored after them. Derived from
+    // kotlinc output, row 15u35g2bcaaa: `astore 5` (spill), `iconst_0; istore 4` (marker), LVT `$i$a$-sortedBy` in 4.
+    let repeated_marker = if by_name_lambda || top_level || below.is_empty() {
+        None
+    } else {
+        code.lambda_marker_slots
+            .get(&(std::ptr::from_ref(lambda) as usize))
+            .copied()
+    };
     let marker_first = if by_name_lambda {
         true
+    } else if repeated_marker.is_some() {
+        false
     } else if code.user_inline_depth > 0 && code.marker_scope.is_empty() {
         below.is_empty()
     } else {
@@ -10306,6 +10319,12 @@ fn inline_lambda_body<'a>(
     // The slot of each value under the lambda, from the bottom of the stack up: a top-level lambda's
     // and a marker-first one's are numbered from the bottom up, and in an inlined lambda the top
     // value takes the first free slot.
+    // The first copy's marker slot is taken while the values are spilled (the marker itself is stored after them).
+    if let Some(slot) = repeated_marker
+        && !marker_first
+    {
+        code.pass_slot(slot);
+    }
     let mut slots: Vec<u16> = vec![0; below.len()];
     let placeholder = !top_level && code.body_depth > 0;
     let mut offset = code.spill_depth;
@@ -10318,7 +10337,7 @@ fn inline_lambda_body<'a>(
         // Numbered on the lambda's node by `renumber_lambda_bodies`: the slots here take nothing from
         // the frame (the body's locals skip none), and are used only if the body keeps its numbers.
         let mut at = code.next_slot();
-        let order: Vec<usize> = if marker_first {
+        let order: Vec<usize> = if marker_first || repeated_marker.is_some() {
             (0..below.len()).collect()
         } else {
             (0..below.len()).rev().collect()
@@ -10327,7 +10346,7 @@ fn inline_lambda_body<'a>(
             slots[index] = at;
             at += if below[index].wide() { 2 } else { 1 };
         }
-    } else if marker_first {
+    } else if marker_first || repeated_marker.is_some() {
         for (index, kind) in below.iter().enumerate() {
             slots[index] = code.spill_temporary(kind.descriptor());
         }
@@ -10347,7 +10366,15 @@ fn inline_lambda_body<'a>(
         spill_total += if kind.wide() { 2 } else { 1 };
     }
     if !marker_first {
-        marker_slot = code.marker_temporary();
+        marker_slot = match repeated_marker {
+            Some(slot) => {
+                if let Some(at) = code.reserved.iter().rposition(|&taken| taken == slot) {
+                    code.reserved.remove(at);
+                }
+                slot
+            }
+            None => code.marker_temporary(),
+        };
         code.note_marker(marker_slot);
     }
     if alias.is_none() {
@@ -10551,6 +10578,9 @@ fn inline_lambda_body<'a>(
     // The marker's variable is declared first, so that it ends before the parameter, as kotlinc's
     // table lists them.
     code.name_local(&marker, "I", marker_slot, marker_start);
+    code.lambda_marker_slots
+        .entry(std::ptr::from_ref(lambda) as usize)
+        .or_insert(marker_slot);
     let outer_receiver = code.receiver;
     let outer_receiver_key = code.receiver_key;
     // A lambda inlined inside another inlined lambda is numbered in that lambda's scope

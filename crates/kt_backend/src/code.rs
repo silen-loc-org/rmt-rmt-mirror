@@ -865,6 +865,8 @@ pub struct Code<'a> {
     pub(crate) keep_vararg_array: bool,
     /// The marker suffix of each lambda inlined so far, by the lambda's address.
     pub(crate) lambda_markers: HashMap<usize, String>,
+    /// The slot of each library-inlined lambda's marker by the lambda's address, from its first copy.
+    pub(crate) lambda_marker_slots: HashMap<usize, u16>,
     /// The name base (`main$lambda$1`) of each library-inlined lambda so far, by the lambda's address: a lambda the
     /// body calls twice (`minByOrNull`'s selector) takes one number, as kotlinc numbers the lambdas of the source.
     pub(crate) lambda_bases: HashMap<usize, String>,
@@ -3522,6 +3524,13 @@ impl<'a> Code<'a> {
     /// (`reserve_spilled`) is taken again, which other temporaries skip (derived from kotlinc output:
     /// `run { map { }.map { } }` spills both maps' destinations in slot 11, while `filterNot`'s
     /// marker after a `map` skips the kept slot, `letmarker15g6dw`).
+    /// Moves the first free slot past `slot`, a marker slot that is stored after the values spilled before it.
+    pub fn pass_slot(&mut self, slot: u16) {
+        if self.next_slot <= slot {
+            self.next_slot = slot + 1;
+        }
+    }
+
     pub fn spill_temporary(&mut self, descriptor: &str) -> u16 {
         let slot = self.next_slot;
         let width = width(descriptor);
@@ -7372,7 +7381,11 @@ fn expression_inner<'a>(
                     _ => None,
                 }
             {
-                expression(code, facades, receiver)?;
+                let pushed = expression(code, facades, receiver)?;
+                // An erased generic read of a primitive type (`it.value` of a `Map.Entry<_, Int>`) is unboxed before
+                // `Integer.hashCode(I)`, as kotlinc has it (derived from kotlinc output, probe `hashcodeentry15u39e10a2b2aaaaaa`:
+                // `checkcast Number; intValue; Integer.hashCode(I)`). Without it the verifier sees an `Object`.
+                unbox_erased_part(code, receiver, pushed, &primitive)?;
                 code.insn(Insn::Method(
                     op::INVOKESTATIC,
                     wrapper.to_owned(),

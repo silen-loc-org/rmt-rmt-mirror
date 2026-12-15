@@ -1400,11 +1400,18 @@ pub fn class<'a>(
         let Type::Class { id: interface, .. } = &delegate.interface else {
             continue;
         };
+        let (owner, interface_call) = delegation_call_owner(
+            delegate,
+            field_desc,
+            &code::jvm_name(&interface.internal_name()),
+            facades,
+        );
         let delegation = delegation_members(
             &name,
             field_name,
             field_desc,
-            &code::jvm_name(&interface.internal_name()),
+            &owner,
+            interface_call,
             delegate,
             checked,
             checked.start_line,
@@ -10211,11 +10218,18 @@ fn anonymous_class<'a>(
         let Type::Class { id: interface, .. } = &delegate.interface else {
             continue;
         };
+        let (owner, interface_call) = delegation_call_owner(
+            delegate,
+            field_desc,
+            &code::jvm_name(&interface.internal_name()),
+            facades,
+        );
         let delegation = delegation_members(
             &name,
             field_name,
             field_desc,
-            &code::jvm_name(&interface.internal_name()),
+            &owner,
+            interface_call,
             delegate,
             checked,
             checked.line,
@@ -13895,11 +13909,32 @@ struct DelegationMembers {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The owner of a delegated member's call on the delegate field, and whether it is an interface call.
+/// A delegate expression of a class type (`: Catalog by BookList(..)`) gets `invokevirtual` on that
+/// class, as kotlinc writes it; an interface-typed delegate keeps `invokeinterface` on the interface.
+// Kotlin: derived from kotlinc output (sweep e12, `Shelf.class`: `BookList.getSize` with `invokevirtual`)
+fn delegation_call_owner(
+    delegate: &kt_front::check::CheckedDelegate<'_>,
+    field_desc: &str,
+    interface: &str,
+    facades: &Module<'_>,
+) -> (String, bool) {
+    if let Type::Class { id, .. } = delegate.expr.ty() {
+        let internal = id.internal_name();
+        if field_desc == format!("L{internal};") && !code::owner_is_interface(facades, &id) {
+            return (code::jvm_name(&internal), false);
+        }
+    }
+    (interface.to_owned(), true)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn delegation_members(
     class: &str,
     field_name: &str,
     field_desc: &str,
     interface: &str,
+    interface_call: bool,
     delegate: &kt_front::check::CheckedDelegate<'_>,
     checked: &CheckedClass<'_>,
     line: u32,
@@ -13942,6 +13977,7 @@ fn delegation_members(
                     field_name,
                     field_desc,
                     interface,
+                    interface_call,
                     symbol,
                     class_scope,
                     facades,
@@ -14036,6 +14072,7 @@ fn delegation_members(
                     field_name,
                     field_desc,
                     interface,
+                    interface_call,
                     &getter,
                     &descriptor,
                     &called,
@@ -14079,6 +14116,7 @@ fn delegation_members(
                         field_name,
                         field_desc,
                         interface,
+                        interface_call,
                         &setter,
                         &descriptor,
                         &called,
@@ -14351,6 +14389,7 @@ fn delegated_member(
     field_name: &str,
     field_desc: &str,
     interface: &str,
+    interface_call: bool,
     member: &kt_front::symbols::FunctionSymbol<'_>,
     class_scope: &TypeScope,
     facades: &Module<'_>,
@@ -14365,6 +14404,7 @@ fn delegated_member(
         field_name,
         field_desc,
         interface,
+        interface_call,
         name,
         descriptor,
         called,
@@ -14511,6 +14551,7 @@ fn delegated_accessor(
     field_name: &str,
     field_desc: &str,
     interface: &str,
+    interface_call: bool,
     name: &str,
     descriptor: &str,
     called: &str,
@@ -14539,6 +14580,7 @@ fn delegated_accessor(
         field_name,
         field_desc,
         interface,
+        interface_call,
         name,
         &method_descriptor,
         &called_descriptor,
@@ -14563,6 +14605,7 @@ fn delegated_forwarder(
     field_name: &str,
     field_desc: &str,
     interface: &str,
+    interface_call: bool,
     name: &str,
     descriptor: &str,
     called: &str,
@@ -14605,11 +14648,15 @@ fn delegated_forwarder(
         code.load(pdesc, *slot);
     }
     code.insn(Insn::Method(
-        op::INVOKEINTERFACE,
+        if interface_call {
+            op::INVOKEINTERFACE
+        } else {
+            op::INVOKEVIRTUAL
+        },
         interface.to_owned(),
         name.to_owned(),
         called.to_owned(),
-        true,
+        interface_call,
     ));
     let result = result_of(descriptor).to_owned();
     // The interface's erased result is cast to the member's (`T` as `String`).
