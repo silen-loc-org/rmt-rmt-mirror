@@ -5210,6 +5210,29 @@ pub fn set_class_type_params(counts: HashMap<String, u32>) {
     CLASS_TYPE_PARAMS.with(|table| *table.borrow_mut() = counts);
 }
 
+/// Sets the own type parameter ids of each class the check loaded, by internal name, in declaration order (from
+/// `ModuleCheck::class_type_params`).
+pub fn set_class_type_param_ids(ids: HashMap<String, Vec<kt_front::types::TypeParamId>>) {
+    CLASS_TYPE_PARAM_IDS.with(|table| *table.borrow_mut() = ids);
+}
+
+thread_local! {
+    /// The own type parameter ids of each class the check loaded, by internal name. Set by `set_class_type_param_ids`.
+    static CLASS_TYPE_PARAM_IDS: RefCell<HashMap<String, Vec<kt_front::types::TypeParamId>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// The position of a type parameter among the own type parameters of a class, `None` if the class does not
+/// declare it (a member's own type parameter, or an outer class's).
+fn class_type_param_position(class: &str, param: kt_front::types::TypeParamId) -> Option<usize> {
+    CLASS_TYPE_PARAM_IDS.with(|table| {
+        table
+            .borrow()
+            .get(class)
+            .and_then(|ids| ids.iter().position(|id| *id == param))
+    })
+}
+
 thread_local! {
     /// The metadata id of the first own type parameter of the class being lowered: the type parameters of its
     /// enclosing classes come first, also for a nested class that is not inner (`Check.Ok`'s `T` is `TP#1` after
@@ -17973,6 +17996,7 @@ pub fn push_argument<'a>(
     let object_parameter = function.params.get(index).is_some_and(|parameter| {
         parameter_descriptor(parameter).as_deref() == Ok(OBJECT_DESCRIPTOR)
     });
+    let arg_saved_slots = code.save_slots();
     let pushed = if object_parameter
         && matches!(value, Expr::GetLocal { .. })
         && lambda_box_local(code, value).is_some()
@@ -17981,6 +18005,16 @@ pub fn push_argument<'a>(
     } else {
         expression(code, facades, value)
     };
+    // An `arrayOf(...)` argument is a fresh array: its vararg temporary is freed once the array is on the stack, so
+    // the next argument's temporary takes the same slot (`interleave(arrayOf(1, 2), arrayOf(3))`: `astore_0` for
+    // both). Derived from kotlinc output (probe `p1`, sweep `d15`), as for an `arrayOf` receiver (library.rs).
+    if pushed.is_ok()
+        && !code.in_reference
+        && matches!(value, Expr::Call { function, .. }
+            if function.name == "arrayOf" && matches!(function.origin, Origin::Builtin))
+    {
+        code.free_temporaries(arg_saved_slots);
+    }
     code.raw_generic_argument = None;
     code.inline_value_sink = false;
     code.inline_object_sink = false;
@@ -18364,7 +18398,14 @@ pub fn arguments_with_lines<'a>(
         let after_inline_arg = std::mem::take(&mut follows_inline);
         match argument {
             Argument::Value(value) => {
-                let arg_line = expr_start_line(value);
+                // An empty `arrayOf<E>()` argument marks no line of its own: the call that takes it is marked at the
+                // invoke (`largest(arrayOf<Long>())` in a `println`: kotlinc's `line 41` is at the `invokestatic`,
+                // derived from kotlinc output, sweep `d15`).
+                let arg_line = if is_empty_array_of(value) {
+                    0
+                } else {
+                    expr_start_line(value)
+                };
                 // A constant argument after an inline call argument: kotlinc marks the call's line at it, the
                 // first instruction after the inline result is loaded (derived from kotlinc output, probe
                 // `e`: `h(xs.sumOf { it }, 2)` has `line 9: 209` at the `iconst_2`).
@@ -18586,7 +18627,7 @@ pub(crate) fn check_platform_local(code: &mut Code<'_>, value: &Expr<'_>, receiv
 /// Derived from kotlinc output (probe `v`, row 15u37i10a: `names.add(c.getName())` with `names: MutableList<String>`
 /// is `dup; ldc "getName(...)"; checkNotNullExpressionValue; invokeinterface List.add`).
 fn receiver_argument_type(code: &Code<'_>, function: &FunctionSymbol<'_>, ty: &Type) -> Type {
-    let Type::Param { .. } = ty else {
+    let Type::Param { id: param, .. } = ty else {
         return ty.clone();
     };
     let Some((
@@ -18603,13 +18644,19 @@ fn receiver_argument_type(code: &Code<'_>, function: &FunctionSymbol<'_>, ty: &T
     let Owner::Class(declaring) = &function.owner else {
         return ty.clone();
     };
+    // The receiver's argument for `param` is the one at the declaring class's position of `param` (`MutableMap<K, V>`:
+    // `V` is argument 1). Derived from kotlinc output, probe `w` of row 15u37i10aaa: `MutableMap<String, String>.put`
+    // checks a platform value passed for `V` as `checkNotNullExpressionValue`.
+    let Some(position) = class_type_param_position(&declaring.internal_name(), *param) else {
+        return ty.clone();
+    };
     // A Java member's parameter is a platform type, so kotlinc checks nothing for it (derived from kotlinc
     // output, probe `v1` of row 15u37i10ab: `LinkedList<String>.addFirst(Login::class.java.name)` has no check).
     if matches!(function.origin, Origin::Java) {
         return ty.clone();
     }
-    match args.as_slice() {
-        [kt_front::types::TypeArg::Type(_, argument)]
+    match args.get(position) {
+        Some(kt_front::types::TypeArg::Type(_, argument))
             if *function_address == std::ptr::from_ref(function) as usize
                 && declaring == receiver_id
                 && !is_nullable(argument) =>
@@ -19328,6 +19375,14 @@ fn is_empty_type_parameter_array(expr: &Expr<'_>) -> bool {
 // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitReturn
 fn is_unbound_class_return(expr: &Expr<'_>) -> bool {
     matches!(expr, Expr::Return { value: Some(value), .. } if is_unbound_class(value))
+}
+
+/// Whether an expression is an empty builtin `arrayOf<E>()`.
+fn is_empty_array_of(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::Call { function, args, .. }
+        if function.name == "arrayOf"
+            && matches!(function.origin, Origin::Builtin)
+            && matches!(args.as_slice(), [Argument::Vararg(elements, _)] if elements.is_empty()))
 }
 
 /// Whether an expression is a call that starts with an empty `vararg` argument.
@@ -20839,6 +20894,13 @@ fn negate_jumps_over_gotos(insns: Vec<Insn>, referenced: &HashSet<usize>) -> Vec
         }
         at
     };
+    // The first instruction at or after `at` that is not a label, or the position of `label` among the labels.
+    let labels_to = |mut at: usize, label: usize| {
+        while matches!(insns.get(at), Some(Insn::Label(other)) if *other != label) {
+            at += 1;
+        }
+        at
+    };
     let mut out: Vec<Insn> = Vec::with_capacity(insns.len());
     let mut index = 0;
     while index < insns.len() {
@@ -20846,7 +20908,10 @@ fn negate_jumps_over_gotos(insns: Vec<Insn>, referenced: &HashSet<usize>) -> Vec
             && let Some(negated) = negated(*opcode)
             && let goto_at = skip_unreferenced(index + 1)
             && let Some(Insn::Jump(op::GOTO, target)) = insns.get(goto_at)
-            && let after = skip_unreferenced(goto_at + 1)
+            // The labels between the `goto` and the target are passed over, even when a local variable's range
+            // ends there: a `break` in a loop body whose local ends before the loop's `continue` label (derived
+            // from kotlinc output, probe `e40`: `if (a && b) break` jumps `if_acmpeq` to the break directly).
+            && let after = labels_to(goto_at + 1, *label)
             && matches!(insns.get(after), Some(Insn::Label(next)) if next == label)
         {
             out.push(Insn::Jump(negated, *target));
@@ -22532,7 +22597,9 @@ fn call_source_function<'a>(
         .ok_or_else(|| format!("{}: the file of the function is unknown", function.name))?;
     // The line that the call's statement wrote where its first argument, an empty `vararg` array, starts is
     // left out: kotlinc's line of the statement starts at the call (`println(sumVararg())`, probe `forvararg15u7a`).
-    let empty_first = starts_with_empty_vararg(args);
+    // An empty `arrayOf<E>()` given as a value is the same as an empty `vararg` (`largest(arrayOf<Long>())`).
+    let empty_first = starts_with_empty_vararg(args)
+        || matches!(args.first(), Some(Argument::Value(value)) if is_empty_array_of(value));
     let array_start = code.insns.len();
     let reset_before = (code.line_reset_at, code.source_reset_at);
     let mask = arguments_with_lines(code, facades, function, args, line, true, true)?;

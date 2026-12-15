@@ -33,7 +33,7 @@ use crate::module::class_name;
 use crate::names::ClassId;
 use crate::session::{Session, TypeContext};
 use crate::symbols::{ClassKind, ClassSymbol, FunctionSymbol, Origin, Owner, PropertySymbol};
-use crate::types::{Type, TypeArg, Variance};
+use crate::types::{Type, TypeArg, TypeParamId, Variance};
 use lookup::{IMPORT_KINDS, ImportKind};
 
 /// A problem found while checking: the file, the line, and what could not be resolved.
@@ -458,6 +458,9 @@ pub struct ModuleCheck<'a> {
     pub properties: Vec<Vec<CheckedProperty<'a>>>,
     /// The type parameters of the module, by id: their names, variances and bounds.
     pub type_params: Vec<crate::symbols::TypeParamData>,
+    /// The own type parameter ids of each class the check loaded (sources and library), by internal name, in
+    /// declaration order (`MutableMap` is `K`, `V`).
+    pub class_type_params: HashMap<String, Vec<TypeParamId>>,
 }
 
 /// A typealias of a file: its name, its expansion, its line and its `@Deprecated` annotation.
@@ -580,6 +583,7 @@ pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String
         functions: Vec::new(),
         properties: Vec::new(),
         type_params: Vec::new(),
+        class_type_params: HashMap::new(),
     };
     for file in 0..session.module.files.len() {
         let mut checker = Checker::new(
@@ -629,6 +633,7 @@ pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String
             .push(std::mem::take(&mut checker.properties));
     }
     result.type_params = session.type_params_table();
+    result.class_type_params = session.loaded_class_type_params();
     Ok(result)
 }
 

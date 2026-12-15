@@ -434,6 +434,7 @@ impl<'a> Module<'a> {
                 })
                 .collect(),
         );
+        crate::code::set_class_type_param_ids(check.class_type_params.clone());
         crate::code::set_class_type_params(
             check
                 .classes

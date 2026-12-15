@@ -2709,6 +2709,15 @@ pub fn lambda_class<'a>(
     build_lambda_class(code, facades, lambda, name, None, ordinal, true)
 }
 
+/// Whether the lambda's Kotlin SAM returns `kotlin.Result` (`fun interface H { fun handle(x: Int): Result<String> }`):
+/// its method is mangled (`handle-IoAF18A`) and returns the underlying value (`lambda.rs`, `mangled_sam_result`).
+pub(crate) fn sam_result_is_kotlin_result(lambda: &Lambda<'_>) -> bool {
+    lambda.sam.as_ref().is_some_and(|(_, sam)| {
+        sam.origin != kt_front::symbols::Origin::Java
+            && matches!(&sam.return_type, Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Result")
+    })
+}
+
 /// The class of a SAM conversion of a generic `fun interface` whose result is a value class over a reference
 /// (`Maker<Sku> { seed -> Sku(..) }`): kotlinc writes it as a class with `INSTANCE`, the mangled method
 /// (`make-2lwTowY`) and a bridge that boxes its result (derived from kotlinc output, probe `samref15u40c5a`).
@@ -3005,6 +3014,17 @@ fn build_lambda_class<'a>(
     );
     facades.end_body(body_file, stash);
     let (mut invoke, mut methods, reified, reified_enum) = lowered?;
+    // A Kotlin SAM whose result is `kotlin.Result` has a mangled method whose signature keeps the generic parameters
+    // and erases the result to `Object` (`(LEvent<LPayload;>;)Ljava/lang/Object;`, sweep `d40`); with no generic
+    // parameter it has none (probe `p3`). Derived from kotlinc output.
+    if sam_result_is_kotlin_result(lambda) {
+        invoke.signature = invoke.signature.take().and_then(|signature| {
+            let end = signature.rfind(')')?;
+            signature[..=end]
+                .contains('<')
+                .then(|| format!("{}Ljava/lang/Object;", &signature[..=end]))
+        });
+    }
     // A lambda over value classes has the mangled `invoke` of the underlying values (`invoke-0_IN3yc`),
     // which its bridge unboxes the arguments for and boxes the result of.
     let mangled = crate::mangle::suffix(parameters.iter(), &ret);
@@ -3458,6 +3478,9 @@ fn lower_lambda_invoke<'a>(
     String,
 > {
     let mut body = code.lambda_child(name);
+    // A SAM whose result is `kotlin.Result` is mangled (`handle-IoAF18A`) and returns the underlying value, not its
+    // box (`lambda.rs`, `mangled_sam_result`; derived from kotlinc output, probe `p3`).
+    body.sam_mangled_result = sam_result_is_kotlin_result(lambda);
     if copy_source.is_some() {
         body.file = code.callee_file;
         // The call-site lambda's lines are the caller's: the copy's source map names the caller's file as a source

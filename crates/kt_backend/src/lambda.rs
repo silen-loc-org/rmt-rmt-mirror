@@ -1096,7 +1096,11 @@ fn lambda_with<'a>(
         .as_ref()
         .is_some_and(|(_, sam)| sam.origin != kt_front::symbols::Origin::Java)
         && params.iter().any(value_conflict);
-    if value_sam_result || value_sam_input {
+    // A Kotlin SAM whose result is `kotlin.Result` (`fun interface H { fun handle(x: Int): Result<String> }`) is a class
+    // too: kotlinc writes `$main$h$1` with `INSTANCE` and the mangled method (`handle-IoAF18A`), not an `invokedynamic`
+    // (derived from kotlinc output, probe `target/probe-15u35g2ba/p3.kt`; sweep `d40`, `s15u39e10a2b1`).
+    if value_sam_result || value_sam_input || crate::reference::sam_result_is_kotlin_result(lambda)
+    {
         return crate::reference::sam_value_class_instance(code, facades, lambda, number, ordinal);
     }
     let outer_this = outer_this_capture(code, lambda);

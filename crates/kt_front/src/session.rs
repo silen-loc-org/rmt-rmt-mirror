@@ -262,6 +262,20 @@ impl<'a> Session<'a> {
         self.params.borrow().clone()
     }
 
+    /// The own type parameter ids of every class the check loaded, in declaration order, by internal name. The
+    /// back end maps a receiver's type arguments to a member's parameter type through them (`K` is argument 0).
+    pub fn loaded_class_type_params(&self) -> HashMap<String, Vec<TypeParamId>> {
+        self.classes
+            .borrow()
+            .iter()
+            .filter_map(|(id, class)| {
+                class
+                    .as_ref()
+                    .map(|class| (id.internal_name(), class.type_params.clone()))
+            })
+            .collect()
+    }
+
     fn new_param(&self, name: &str, variance: Variance, reified: bool) -> TypeParamId {
         let mut params = self.params.borrow_mut();
         params.push(TypeParamData {

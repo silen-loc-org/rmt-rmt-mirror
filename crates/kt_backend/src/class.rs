@@ -13497,6 +13497,29 @@ pub(crate) fn sam_bridge(
             && internal != "java/lang/Object"
         {
             code.insn(Insn::Type(op::CHECKCAST, internal.to_owned()));
+        } else if erased_param.starts_with('L') {
+            // A primitive parameter of the target (`Int` for a SAM's `T` instantiated to `Int`) is read from the erased
+            // `Object` with its wrapper's accessor, as `override_bridge_with` does (derived from kotlinc output, probe `p3`
+            // generic `RG<Int>`: `checkcast Number; intValue`).
+            let (wrapper, accessor) = match target_param.as_str() {
+                "Z" => ("java/lang/Boolean", "booleanValue"),
+                "C" => ("java/lang/Character", "charValue"),
+                "I" => ("java/lang/Number", "intValue"),
+                "J" => ("java/lang/Number", "longValue"),
+                "D" => ("java/lang/Number", "doubleValue"),
+                "F" => ("java/lang/Number", "floatValue"),
+                "S" => ("java/lang/Number", "shortValue"),
+                "B" => ("java/lang/Number", "byteValue"),
+                _ => continue,
+            };
+            code.insn(Insn::Type(op::CHECKCAST, wrapper.to_owned()));
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                wrapper.to_owned(),
+                accessor.to_owned(),
+                format!("(){target_param}"),
+                false,
+            ));
         }
     }
     code.insn(Insn::Method(

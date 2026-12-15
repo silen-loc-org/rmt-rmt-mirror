@@ -5,10 +5,111 @@
 
 use kt_asm::opcodes as op;
 use kt_asm::tree::{ClassNode, FieldNode, Insn, MethodNode, TryCatchNode};
-use kt_front::fir::{EqualityOperator, Expr, LocalId, WhenBranch};
+use kt_front::fir::{EqualityOperator, Expr, LocalId, Statement, WhenBranch};
+use kt_front::types::Type;
 
 use crate::code::{self, Code};
 use crate::module::Module;
+
+/// Numbers the enum `when`s nested in the branches of an enum `when` before that `when`, as kotlinc's
+/// lowering does (post-order: the inner `when` is lowered first). Derived from kotlinc output (fixture
+/// `enumnest15u41jd`): `Input`, the inner `when`'s enum, is `$EnumSwitchMapping$0` and `Gate`, the outer
+/// one, is `$EnumSwitchMapping$1`. Reaches the `when`s in blocks, `if`s, `try`s and nested `when`s; other
+/// expressions are not searched.
+pub fn number_nested(facades: &Module<'_>, owner: &str, branches: &[WhenBranch<'_>]) {
+    for branch in branches {
+        number_in(facades, owner, &branch.body);
+    }
+}
+
+fn number_in(facades: &Module<'_>, owner: &str, expr: &Expr<'_>) {
+    match expr {
+        Expr::Block { statements, .. } => {
+            for statement in statements {
+                match statement {
+                    Statement::Expr(value) => number_in(facades, owner, value),
+                    Statement::Local {
+                        value: Some(value), ..
+                    } => number_in(facades, owner, value),
+                    _ => {}
+                }
+            }
+        }
+        Expr::If {
+            then, otherwise, ..
+        } => {
+            number_in(facades, owner, then);
+            if let Some(otherwise) = otherwise {
+                number_in(facades, owner, otherwise);
+            }
+        }
+        Expr::Try {
+            body,
+            catches,
+            finally,
+            ..
+        } => {
+            number_in(facades, owner, body);
+            for catch in catches {
+                number_in(facades, owner, &catch.body);
+            }
+            if let Some(finally) = finally {
+                number_in(facades, owner, finally);
+            }
+        }
+        Expr::When {
+            subject: Some((temporary, value)),
+            branches,
+            ..
+        } => {
+            number_nested(facades, owner, branches);
+            if let Some(enum_class) = nested_enum(facades, *temporary, value, branches) {
+                for branch in branches {
+                    for condition in &branch.conditions {
+                        if let Some((class, entry)) = entry_condition(condition, *temporary)
+                            && class == enum_class
+                        {
+                            facades.enum_switch(owner, &class, &entry);
+                        }
+                    }
+                }
+                facades.enum_field(owner, &enum_class);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The enum class of a `when` over an enum subject, as `enum_when`'s caller finds it.
+fn nested_enum(
+    facades: &Module<'_>,
+    temporary: LocalId,
+    value: &Expr<'_>,
+    branches: &[WhenBranch<'_>],
+) -> Option<String> {
+    let entry_class = branches
+        .iter()
+        .flat_map(|branch| branch.conditions.iter())
+        .find_map(|condition| entry_condition(condition, temporary))
+        .map(|(class, _)| class);
+    if entry_class.is_some() {
+        return entry_class;
+    }
+    let has_null = branches
+        .iter()
+        .flat_map(|branch| branch.conditions.iter())
+        .any(|condition| null_condition(condition, temporary));
+    match value.ty() {
+        Type::Class { id, .. }
+            if has_null
+                && code::is_nullable(&value.ty())
+                && facades.is_enum(&id.internal_name()) =>
+        {
+            Some(id.internal_name())
+        }
+        _ => None,
+    }
+}
 
 /// The mappings of one owner class (a file facade): its enum classes, each with its entries in the
 /// order the `when`s name them.
@@ -287,6 +388,7 @@ pub fn enum_when<'a>(
     enum_class: &str,
     nullable: bool,
 ) -> Result<(), String> {
+    number_nested(facades, owner, branches);
     let mut cases: Vec<(i32, usize)> = Vec::new();
     let mut else_index = None;
     for (index, branch) in branches.iter().enumerate() {
