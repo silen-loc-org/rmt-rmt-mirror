@@ -9701,9 +9701,13 @@ fn anonymous_class<'a>(
         .iter()
         .any(|i| i == "kotlin/jvm/internal/markers/KMappedMarker")
     {
-        interfaces.push("kotlin/jvm/internal/markers/KMappedMarker".to_owned());
+        // A mutable one (`MutableMap.MutableEntry`) carries its `KMutable*` marker instead, as a named class does
+        // (`mutable_marker`; derived from kotlinc output, probe `ent15u45da`: `MainKt$mk$1` has `KMutableMap$Entry`).
+        let marker = mutable_marker(&symbol.supertypes)
+            .unwrap_or("kotlin/jvm/internal/markers/KMappedMarker");
+        interfaces.push(marker.to_owned());
         if let Some(sig) = signature.as_mut() {
-            sig.push_str("Lkotlin/jvm/internal/markers/KMappedMarker;");
+            sig.push_str(&format!("L{marker};"));
         }
     }
     let mut fields = Fields {
@@ -10100,12 +10104,24 @@ fn anonymous_class<'a>(
         let line = property.declaration.map_or(initialized.line, |d| d.line);
         // A computed getter is written from its expression, reading the captured values through the object's fields.
         let computed = initialized.initializer.is_none();
+        // An override of a generic property returns the wrapper (`override val value: Int` of `MutableEntry<String, Int>`
+        // is `getValue()Integer`, with a `getValue()Object` bridge), as a named class's getter does (`getter_type`
+        // in `class_fields`). Derived from kotlinc output, probe `ent15u45da`: `MainKt$mk$1.getValue()Integer`.
+        let getter_type = if computed {
+            overridden_getter_descriptor(
+                checked,
+                property,
+                generic_getter_descriptor(checked, property, descriptor.clone()),
+            )?
+        } else {
+            generic_getter_descriptor(checked, property, descriptor.clone())
+        };
         let mut method = getter_method(
             &name,
             line,
             property,
             &getter,
-            &descriptor,
+            &getter_type,
             if computed {
                 initialized.getter.as_ref()
             } else {
@@ -10229,7 +10245,14 @@ fn anonymous_class<'a>(
     )?);
     methods.extend(invoke_bridge);
     methods.extend(stubs);
-    override_bridges(checked, &name, &mut methods, false)?;
+    // Function and property overrides share one pass in declaration order, as a named class's bridges do.
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:lower
+    // (`getValue()Object` of an object's `override val value: Int` is a bridge too; derived from kotlinc output, probe `ent15u45da`).
+    let merged_start = methods.len();
+    let mut member_groups = Vec::new();
+    override_bridges_grouped(checked, &name, &mut methods, false, &mut member_groups)?;
+    property_override_bridges(checked, &name, &mut methods, &mut member_groups)?;
+    order_bridges_by_declaration(&mut methods, merged_start, &member_groups);
     methods.extend(forwarder_bridges);
     methods.extend(delegated_bridges);
     methods.extend(stub_bridges);

@@ -901,6 +901,8 @@ pub struct Code<'a> {
     pub(crate) unused_gaps: Vec<u16>,
     /// Variables whose scope has ended, in the order their scopes ended (the table's order).
     closed: Vec<LocalVariableNode>,
+    /// The end index in `closed` of each scope that closed variables (the variables of one scope are written together).
+    closed_batches: Vec<usize>,
     /// Variables whose scope is open, in declaration order.
     pub(crate) open: Vec<LocalVariableNode>,
     /// The parameters, which the table lists last.
@@ -2909,6 +2911,7 @@ impl<'a> Code<'a> {
             self.holes.retain(|slot| i32::from(*slot) != node.index);
             self.closed.push(node);
         }
+        self.closed_batches.push(self.closed.len());
         self.next_slot = scope.slot;
     }
 
@@ -2924,6 +2927,7 @@ impl<'a> Code<'a> {
             self.holes.retain(|slot| i32::from(*slot) != node.index);
             self.closed.push(node);
         }
+        self.closed_batches.push(self.closed.len());
         self.next_slot = scope.slot;
     }
 
@@ -3969,11 +3973,35 @@ impl<'a> Code<'a> {
         let mut locals = Vec::new();
         // The first part of each closed local is listed in the order of its ending; the parts after a copy's
         // gap follow them, in reverse order (kotlinc's `splitLocalVariableRangesByFinallyBlocks` tables).
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:writeLocalVariablesInTable
+        // (a scope writes each variable's parts together); the `$`-named locals keep the order of `fin15u22f1a` (row 15u45caa).
+        let closed = std::mem::take(&mut self.closed);
+        let batches = std::mem::take(&mut self.closed_batches);
+        let mut contiguous = vec![false; closed.len()];
+        let mut from = 0;
+        for &to in &batches {
+            let batch = &closed[from.min(closed.len())..to.min(closed.len())];
+            let split = batch
+                .iter()
+                .filter(|node| gaps.contains_key(&(node.index, node.start)))
+                .count();
+            let user = batch.iter().all(|node| !node.name.contains('$'));
+            if split >= 2 && user {
+                for flag in &mut contiguous[from.min(closed.len())..to.min(closed.len())] {
+                    *flag = true;
+                }
+            }
+            from = to;
+        }
         let mut tails = Vec::new();
-        for node in std::mem::take(&mut self.closed) {
-            let mut parts = split_local(node, &gaps).into_iter();
-            locals.extend(parts.next());
-            tails.push(parts.collect::<Vec<_>>());
+        for (node, whole) in closed.into_iter().zip(contiguous) {
+            if whole {
+                locals.extend(split_local(node, &gaps));
+            } else {
+                let mut parts = split_local(node, &gaps).into_iter();
+                locals.extend(parts.next());
+                tails.push(parts.collect::<Vec<_>>());
+            }
         }
         for group in tails.into_iter().rev() {
             locals.extend(group);

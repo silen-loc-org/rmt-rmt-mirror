@@ -3516,6 +3516,8 @@ struct BoxScan {
     replaced: Vec<Option<Vec<Insn>>>,
     boxes: usize,
     unboxed: HashMap<i32, char>,
+    /// The joins whose every path carries a box of one kind (`resolved` in `scan_boxes`).
+    joins: usize,
 }
 
 /// Whether a store of a non-range value to `slot` at `store` can reach a read of the range that the slot holds:
@@ -3638,6 +3640,7 @@ fn scan_boxes(
         replaced: vec![None; insns.len()],
         boxes: 0,
         unboxed: HashMap::new(),
+        joins: 0,
     };
     // The slots whose last store was a box, and its kind.
     let mut boxed: HashMap<i32, char> = seeds
@@ -3690,6 +3693,12 @@ fn scan_boxes(
         })
         .collect();
     let mut stored_since_label: HashSet<i32> = HashSet::new();
+    // The kind of the box (or `None` for a plain value) on the stack of each `goto` to a label, by label: a join
+    // whose every incoming path carries a box of one kind has its boxes removed with its unboxing (kotlinc's
+    // `RedundantBoxingMethodTransformer` merges equal boxes, derived from kotlinc output: `Result.fold` of an `Int`,
+    // fixture `intfold15u44b2ba`, both lambdas' `valueOf` and the `checkcast Number; intValue` after the join go).
+    let mut carried: HashMap<usize, Vec<Option<char>>> = HashMap::new();
+    let mut resolved: HashSet<usize> = HashSet::new();
     let mut index = 0;
     while index < insns.len() {
         match &insns[index] {
@@ -3707,12 +3716,31 @@ fn scan_boxes(
                         !matches!(insn, Insn::Jump(op::GOTO, _))
                             && !matches!(insn, Insn::Op(opcode) if (op::IRETURN..=op::RETURN).contains(opcode) || *opcode == op::ATHROW)
                     });
-                if join_targets.contains(label) && falls_in {
+                let direct = insns[..index]
+                    .iter()
+                    .rposition(|insn| !matches!(insn, Insn::Label(_)));
+                let incoming = carried.get(label).cloned().unwrap_or_default();
+                let direct_kind = stack.last().copied().flatten().map(|(kind, _)| kind);
+                if falls_in
+                    && !incoming.is_empty()
+                    && direct_kind.is_some()
+                    && incoming.iter().all(|kind| *kind == direct_kind)
+                    && stack.len() == 1
+                {
+                    // Every path brings a box of the same kind: the join keeps the boxes out, and the unboxing after it
+                    // is removed with them. The top entry is no `valueOf` of its own (`usize::MAX`), so a call that
+                    // takes it refuses the rewrite.
+                    if let Some(entry) = stack.last_mut() {
+                        *entry = direct_kind.map(|kind| (kind, usize::MAX));
+                    }
+                    resolved.insert(*label);
+                    scan.joins += 1;
+                } else if !incoming.iter().all(Option::is_none) {
+                    // A box carried to a join that does not merge equal boxes: the rewrite does not handle it.
+                    return None;
+                } else if join_targets.contains(label) && falls_in {
                     // The box just before the join (`valueOf; L: checkcast Number; intValue`) keeps its `valueOf`:
                     // the other path brings the erased value, so the unboxing after the join is not removed with it.
-                    let direct = insns[..index]
-                        .iter()
-                        .rposition(|insn| !matches!(insn, Insn::Label(_)));
                     for entry in stack.iter_mut() {
                         if let Some((_, origin)) = *entry
                             && origin != usize::MAX
@@ -4026,15 +4054,21 @@ fn scan_boxes(
                     stack.push(None);
                 }
             }
-            Insn::Jump(opcode, _) => {
+            Insn::Jump(opcode, jump_target) => {
                 match *opcode {
                     // A boxed value that a `goto` carries to its join (`if (c) boxed else other`, a
                     // `getOrDefault` of an `Int`) is read after the join with other values too: the
                     // linear scan does not follow it, so the boxes stay, as kotlinc keeps them.
                     // Derived from kotlinc output (`Result.getOrDefault` of an `Int`: `Integer.valueOf`
                     // is kept and the join is `checkcast Number; intValue`).
-                    op::GOTO if stack.iter().any(Option::is_some) => return None,
-                    op::GOTO => stack.clear(),
+                    op::GOTO if stack.iter().any(Option::is_some) && stack.len() != 1 => {
+                        return None;
+                    }
+                    op::GOTO => {
+                        let kind = stack.last().copied().flatten().map(|(kind, _)| kind);
+                        carried.entry(*jump_target).or_default().push(kind);
+                        stack.clear();
+                    }
                     153..=158 | 198 | 199 => take_plain(&mut stack, 1)?,
                     159..=166 => take_plain(&mut stack, 2)?,
                     _ => return None,
@@ -4051,6 +4085,13 @@ fn scan_boxes(
         index += 1;
     }
     if stack.iter().any(Option::is_some) {
+        return None;
+    }
+    // A box carried to a label that no join merged (a backward `goto`, or a join with a plain value) is refused.
+    if carried
+        .iter()
+        .any(|(label, kinds)| kinds.iter().any(Option::is_some) && !resolved.contains(label))
+    {
         return None;
     }
     Some(scan)
@@ -8004,6 +8045,24 @@ fn expand_call<'a>(
                             // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:processReturns
                             code.optional_nop_before_labels_at(call_line);
                             value_nop = true;
+                        } else if library.inline_only
+                            && (*opcode == op::IRETURN || *opcode == op::ARETURN)
+                            && returned_expansion
+                            && has_jumps
+                            && merges_values
+                            && result == OBJECT
+                            && expected.as_ref().is_some_and(|e| e.len() == 1)
+                            && lambda_slots.len() > 1
+                            && calls_function
+                            && !unit_expansion
+                            && !dead_after_lambda
+                            && lambda_invoke_before_return(&insns[..index])
+                        {
+                            // The same `nop` for a primitive value of a merged value (`Result.fold` of an `Int`, fixture
+                            // `intfold15u44b2ba`: `iconst_m1; nop; ireturn`; the body's `areturn` of the erased `R`, the other lambda's `goto` lands after it).
+                            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:processReturns
+                            code.optional_nop_before_labels_at(call_line);
+                            value_nop = true;
                         } else if !library.inline_only
                             && *opcode == op::ARETURN
                             && !lambda_slots.is_empty()
@@ -8504,10 +8563,10 @@ fn expand_call<'a>(
                         // last thing on the stack: the unboxing the caller would write (`checkcast Number;
                         // intValue`) goes into the expansion, so the box goes with it (`minOf { it.p + 1 }`,
                         // whose body returns its `R` as an erased `Comparable`).
-                        // A merged value (`getOrElse`'s) keeps its box, which the caller unboxes.
-                        if merges_values
-                            || !(matches!(expected.as_deref(), Some("I" | "J"))
-                                && matches!(function.return_type, Type::Param { .. }))
+                        // A merged value (`getOrElse`'s) keeps its box, which the caller unboxes; a merged value whose
+                        // every path is a box of one kind (`Result.fold` of an `Int`) goes too (`scan_boxes`).
+                        if !(matches!(expected.as_deref(), Some("I" | "J"))
+                            && matches!(function.return_type, Type::Param { .. }))
                         {
                             return None;
                         }
@@ -8526,6 +8585,17 @@ fn expand_call<'a>(
                             accessor_desc.to_owned(),
                             false,
                         ));
+                        // A merged value is unboxed here only when every path is a box (a join `scan_boxes` resolved).
+                        if merges_values
+                            && !scan_boxes(
+                                &with_unbox,
+                                &boxed_slots,
+                                &progression_next_calls(&with_unbox, &progression_receivers),
+                            )
+                            .is_some_and(|scan| scan.joins > 0)
+                        {
+                            return None;
+                        }
                         let (rewritten, slots, removed) =
                             unbox_erased_locals(&with_unbox, &boxed_slots, &progression_receivers)?;
                         // Only a box on the stack's top is unboxed here; any other value leaves the expansion as it is.
@@ -10713,6 +10783,8 @@ fn inline_lambda_body<'a>(
         } else if declared_result.as_deref() != Some(pushed.as_str()) {
             crate::lambda::checkcast_result(code, &pushed, &result)?;
         }
+        // The library's cast of an erased return, written after the lambda's scope (see `cast_in_scope` below).
+        let mut deferred_cast: Option<(u32, Insn)> = None;
         let mut consumed = match unboxing(&result, following) {
             Some(()) => 2,
             None => 0,
@@ -10791,7 +10863,15 @@ fn inline_lambda_body<'a>(
             // `safechain15s4`).
             let same_class = matches!(cast, Insn::Type(_, class) if pushed == format!("L{class};"));
             if !same_class {
-                code.insn(cast.clone());
+                // An erased return read as a reference (`maxByOrNull`'s `R`: `checkcast Comparable`) is cast after
+                // the lambda's scope ends, on the library's line of the `invoke`, as kotlinc writes it: the cast
+                // is the first instruction after the scope (derived from kotlinc output, fixture `maxby15u45b4a`:
+                // `line 19: 70` at the `checkcast`, the inlined `it` ends at 70).
+                // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
+                match invoke_line {
+                    Some(line) if read_erased => deferred_cast = Some((line, cast.clone())),
+                    _ => code.insn(cast.clone()),
+                }
                 cast_in_scope = true;
             }
             consumed = 1;
@@ -10903,6 +10983,10 @@ fn inline_lambda_body<'a>(
         }
         let body_end = code.scope_body_end();
         code.close_lambda_scope(scope, body_end, parameter_start);
+        if let Some((line, cast)) = deferred_cast.take() {
+            raw_line(code, line);
+            code.insn(cast);
+        }
         if !top_level && !placeholder && code.library_depth > 0 {
             for (slot, kind) in &spills {
                 code.reserve_spilled(*slot, if kind.wide() { 2 } else { 1 });
