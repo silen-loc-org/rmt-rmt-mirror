@@ -22008,7 +22008,9 @@ fn println<'a>(
             && width_one(&pushed)
             && (when_argument_stored(value, line)
                 || (!matches!(value, Expr::When { .. }) && !pushed.starts_with('L'))))
-        || (inlined_value && width_one(&pushed))
+        || (inlined_value
+            && width_one(&pushed)
+            && !(safe_inline_object(value) && pushed.starts_with('L')))
     {
         // The value is on the stack, so the argument's own temporaries (the array of a `vararg` argument,
         // `println(lengths(arrayOf("x", "yz")))`) are free: the printed value's temporary takes their slot.
@@ -22053,6 +22055,16 @@ fn println<'a>(
     print(code, &print_parameter(&pushed, &value.ty())?);
     code.free_temporaries(saved);
     Ok("V".to_owned())
+}
+
+/// A safe call with a lambda (`s?.let { it.length }`) whose result is a reference is a computed value: kotlinc
+/// leaves it on the stack under `System.out` (`ifnull; pop; aconst_null; getstatic; swap`), not in a temporary.
+/// A non-safe inline call's `Object` result still takes a temporary (derived from kotlinc output, probe
+/// `printlet15u44a2`: `s?.let { it.length }` and `s?.let { it + "x" }` swap; `s.let { it + "x" }` and `list.let { it }`
+/// store, as the `Int` ones do; fixture `printlet15u44a2`).
+fn safe_inline_object(value: &Expr<'_>) -> bool {
+    matches!(value, Expr::Call { function, safe: true, args, .. }
+        if function.flags.inline && args.iter().any(|argument| matches!(argument, Argument::Value(Expr::Lambda { .. }))))
 }
 
 /// A `Short` or `Byte` value boxed for `println(Object)`: `Short.valueOf` or `Byte.valueOf` on the value
@@ -32875,6 +32887,11 @@ fn destructure_element<'a>(
             } else {
                 (None, Some(Box::new(stacked)))
             };
+            // kotlinc keeps a slot for the element even when no component is stored from it: the next local (`b`
+            // of `for ((_, b) in arr)`) is one slot higher when the method stores another element. Measured: the
+            // reserved slot is gone again where no other element is stored (probe `d` alone, `k`: rmt matches
+            // kotlinc there). Derived from kotlinc output, probes `d`, `e`, `g`, `i`, `k`, `l`, `n` of row 15u44d2.
+            let _element_slot = code.temporary(element_descriptor);
             code.stacked = Some(element_descriptor.to_owned());
             let on_stack = Expr::Call {
                 function: function.clone(),

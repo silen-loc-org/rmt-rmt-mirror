@@ -3739,7 +3739,7 @@ fn scan_boxes(
                         || kind == 'C'
                         || matches!(next_store, Some(Insn::Var(op::ASTORE, slot))
                             if seeds.iter().any(|(seed, _)| *seed as i32 == *slot))
-                        || (kind == 'J' && comparable_store)
+                        || ((kind == 'J' || kind == 'D') && comparable_store)
                 };
                 if let Some(kind) = (*opcode == op::INVOKESTATIC && name == "valueOf")
                     .then(|| box_kind(owner, descriptor))
@@ -3797,6 +3797,34 @@ fn scan_boxes(
                     // `long`s (derived from kotlinc output, `minOf { it.toLong() }`: `lload; lload; lcmp; ifle`).
                     stack.truncate(stack.len() - 2);
                     scan.replaced[index] = Some(vec![Insn::Op(op::LCMP)]);
+                    if stack.iter().any(Option::is_some) {
+                        return None;
+                    }
+                    index += 1;
+                    continue;
+                } else if *opcode == op::INVOKEINTERFACE
+                    && owner == "java/lang/Comparable"
+                    && name == "compareTo"
+                    && descriptor == "(Ljava/lang/Object;)I"
+                    && matches!(insns.get(index + 1), Some(Insn::Jump(jump, _)) if (op::IFEQ..=op::IFLE).contains(jump))
+                    && stack.len() >= 2
+                    && stack[stack.len() - 2..]
+                        .iter()
+                        .all(|entry| matches!(entry, Some(('D', _))))
+                {
+                    // `a.compareTo(b)` of two boxed `Double`s (the erased locals of `maxByOrNull { it.area() }`'s
+                    // body: `Double.valueOf; checkcast Comparable; astore`) is `Double.compare` on the two
+                    // `double`s, then the jump on its `int` (derived from kotlinc output, `c37` `largest`:
+                    // `dload; dload; Double.compare(DD)I; ifge`; the inlined `compareTo` is the `Double` one).
+                    stack.truncate(stack.len() - 2);
+                    stack.push(None);
+                    scan.replaced[index] = Some(vec![Insn::Method(
+                        op::INVOKESTATIC,
+                        "java/lang/Double".to_owned(),
+                        "compare".to_owned(),
+                        "(DD)I".to_owned(),
+                        false,
+                    )]);
                     if stack.iter().any(Option::is_some) {
                         return None;
                     }
@@ -7669,7 +7697,14 @@ fn expand_call<'a>(
                                 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:processReturns
                                 let cast_before = code.cast_of_null_merge();
                                 let nop_idx = code.insn_count();
-                                code.op(op::NOP);
+                                // A library body's `return` nop is optional (cleaned up as kotlinc's
+                                // `RedundantNopsCleanupMethodTransformer` does, derived from kotlinc output:
+                                // `maxByOrNull { it.area() }`, fixture `maxdouble15u44c1`, has `goto` straight to the cast).
+                                if library.inline_only {
+                                    code.op(op::NOP);
+                                } else {
+                                    code.optional_nop();
+                                }
                                 if library.inline_only {
                                     code.trailing_inline_only_nop = Some(nop_idx);
                                     if cast_before {
