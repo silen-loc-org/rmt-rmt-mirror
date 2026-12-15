@@ -76,6 +76,54 @@ fn mapped_visible(
     super::mapped::is_visible(&class.jvm_name, &function.name, descriptor, mutable)
 }
 
+/// A member's name and erased parameter types, the key that a Java member and the Kotlin stub of the
+/// same JVM signature share.
+fn erased_members(session: &Session<'_>, function: &FunctionSymbol<'_>) -> (String, String) {
+    let params: Vec<String> = function
+        .params
+        .iter()
+        .map(|param| erased_name(session, &param.ty))
+        .collect();
+    (function.name.clone(), params.join(","))
+}
+
+/// The members (name and erased parameter types) that a Java class in the hierarchy inherits from a mapped
+/// Java collection and that the Kotlin view hides: a Java subclass of `ArrayList` sees
+/// `List.remove(int)` hidden (`removeAt` is its index form), while `remove(Object)` stays, because
+/// `MutableCollection.remove(element)` declares the same JVM signature.
+// Kotlin: compiler/fir/fir-jvm/src/org/jetbrains/kotlin/fir/scopes/jvm/JvmMappedScope.kt:processFunctionsByName
+// (the mapped Java members of a supertype are hidden from a Java class that inherits them);
+// derived from kotlinc output for `ArrayList<Int>().remove(3)` (`remove(Object)Z`, `removeAt(I)`).
+fn hidden_from_java_subclasses(
+    session: &Session<'_>,
+    classes: &[(ClassId, Substitution)],
+    mutable: bool,
+) -> Result<HashSet<(String, String)>, String> {
+    let mut hidden = HashSet::new();
+    let mut kotlin_declared = HashSet::new();
+    for (id, _) in classes {
+        let Some(class) = session.class(id)? else {
+            continue;
+        };
+        let collection = crate::types::java_to_kotlin(&class.jvm_name)
+            .is_some_and(|(read_only, _)| read_only.package == "kotlin.collections");
+        if class.origin == Origin::Java && collection && is_mapped_java(&class) {
+            for function in class.functions.iter().filter(|f| !f.flags.is_static) {
+                if !mapped_visible(&class, function, mutable) {
+                    hidden.insert(erased_members(session, function));
+                }
+            }
+        } else if id.package.starts_with("kotlin.collections") {
+            // Kotlin stubs carry no JVM descriptor, so a member is matched by its erased parameters.
+            for function in &class.functions {
+                kotlin_declared.insert(erased_members(session, function));
+            }
+        }
+    }
+    hidden.retain(|member| !kotlin_declared.contains(member));
+    Ok(hidden)
+}
+
 /// The Java superinterfaces of the mapped Java classes of a hierarchy that are not mapped
 /// themselves: `java.util.SequencedCollection` (JDK 21) is a superinterface of `java.util.List`, and
 /// its `reversed()`, `getFirst()`, ... are not members of `kotlin.collections.List`. kotlinc's
@@ -302,12 +350,14 @@ pub fn member_functions<'a>(
     let classes = hierarchy(session, ty)?;
     let mutable = is_mutable_collection(&classes);
     let outside_scope = outside_mapped_scope(session, &classes)?;
+    let hidden = hidden_from_java_subclasses(session, &classes, mutable)?;
     for (id, map) in classes {
         let Some(class) = session.class(&id)? else {
             continue;
         };
         let mapped = is_mapped_java(&class);
         let outside = outside_scope.contains(&id);
+        let java_subclass = class.origin == Origin::Java && !mapped;
         // Functions declared in the same class are overloads, never overrides of each other; only
         // record their keys into `signatures` after scanning the class so superclass methods with
         // the same erased signature are hidden while same-class overloads are kept.
@@ -318,6 +368,7 @@ pub fn member_functions<'a>(
             .filter(|f| f.name == name && !f.flags.is_static)
             .filter(|_| !outside)
             .filter(|f| !mapped || mapped_visible(&class, f, mutable))
+            .filter(|f| !java_subclass || !hidden.contains(&erased_members(session, f)))
         {
             let key = signature_key(session, function, &map);
             match signatures.get(&key) {

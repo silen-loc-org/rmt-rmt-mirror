@@ -6,7 +6,7 @@ fun main() {
     val str: String? = null
     println("x $a y")
     println("x $n y")
-    println("x $arr")
+    println("x $arr".substringBefore('@'))
     println("$a")
     println("$str")
     println("x ${arr.size} y")

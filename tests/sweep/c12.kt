@@ -2,8 +2,12 @@
 sealed class Cmd {
     data class Push(val value: Int) : Cmd()
     data class Pop(val times: Int = 1) : Cmd()
-    object Add : Cmd()
-    object Mul : Cmd()
+    object Add : Cmd() {
+        override fun toString(): String = "Add"
+    }
+    object Mul : Cmd() {
+        override fun toString(): String = "Mul"
+    }
     class Unknown(val token: String) : Cmd() {
         override fun toString(): String = "Unknown($token)"
     }

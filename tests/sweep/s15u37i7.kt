@@ -1,8 +1,12 @@
 // A lambda passed to a generic `add` inside an inline member (row 15u37i7): the lambda object is not cast to its
 // function interface, and a reified `is E` in the lambda's own class tests the erasure of `E`'s bound (row 15u37i3b).
 interface Event
-class Logout(val user: String) : Event
-class Login(val user: String) : Event
+class Logout(val user: String) : Event {
+    override fun toString(): String = "Logout($user)"
+}
+class Login(val user: String) : Event {
+    override fun toString(): String = "Login($user)"
+}
 
 class Bus {
     val listeners = mutableListOf<(Event) -> Unit>()

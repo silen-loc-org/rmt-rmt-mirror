@@ -1463,6 +1463,21 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// Whether the last line entry is written with no instruction after it (a join's mark, before the value is boxed).
+    pub fn line_marked_at_end(&self) -> bool {
+        let Some(&(label, _)) = self.lines.last() else {
+            return false;
+        };
+        self.insns
+            .iter()
+            .position(|insn| matches!(insn, Insn::Label(found) if *found == label))
+            .is_some_and(|start| {
+                self.insns[start + 1..]
+                    .iter()
+                    .all(|insn| matches!(insn, Insn::Label(_)))
+            })
+    }
+
     pub fn line_at_return(&mut self, line: u32) {
         let mapped = self.map_line(line);
         if self.lines.last().is_some_and(|(_, last)| *last == mapped) {
@@ -5094,6 +5109,25 @@ pub fn value_class_underlying(id: &ClassId) -> Option<String> {
         })
 }
 
+/// Whether the underlying value of a value class is declared non-null (`val raw: String`). `kotlin.Result` wraps
+/// `Any?`, which is nullable, so it is not one.
+pub fn value_class_underlying_non_null(id: &ClassId) -> bool {
+    let internal = id.internal_name();
+    if VALUE_CLASSES.with(|table| table.borrow().contains_key(&internal)) {
+        NON_NULL_UNDERLYING.with(|table| table.borrow().contains(&internal))
+    } else {
+        kt_front::symbols::library_value_class(&internal).is_some_and(|ty| {
+            matches!(
+                ty,
+                Type::Class {
+                    nullable: false,
+                    ..
+                }
+            )
+        })
+    }
+}
+
 /// The underlying descriptor of a value class of the module, given its internal name.
 pub fn module_value_class_underlying(internal: &str) -> Option<String> {
     VALUE_CLASSES.with(|table| table.borrow().get(internal).cloned())
@@ -6409,7 +6443,10 @@ fn expression_value<'a>(
                     || (code.println_call == std::ptr::from_ref(expr) as usize
                         && ((matches!(function.return_type, Type::Param { .. })
                             && matches!(expr.ty(), Type::Flexible(..)))
-                            || (function.name == "getOrDefault" && platform_text(expr).is_some()))))
+                            || (function.name == "getOrDefault" && platform_text(expr).is_some())))
+                    // `removeAt` of a Java list, directly or through a source subclass: a platform value of its
+                    // erased result, checked under its text (row 15u42a6b6; `erased_number_read_checked`).
+                    || (!is_nullable(&expr.ty()) && is_java_list_remove_at(facades, expr)))
                 && matches!(
                     function.return_type,
                     Type::Flexible(..) | Type::Param { .. }
@@ -10404,7 +10441,8 @@ fn expression_inner<'a>(
                         && let Some(wanted) = wanted_result.as_deref()
                         && matches!(wanted, "I" | "J" | "F" | "D")
                     {
-                        descriptor = erased_number_read(code, value, &descriptor, wanted);
+                        descriptor =
+                            erased_number_read_checked(code, facades, value, &descriptor, wanted, true);
                     }
                     // The value of a return out of a `try` with a `finally` is held in a temporary while the
                     // `finally` blocks are copied, then loaded (`generateFinallyBlocksIfNeeded`). A cast or a box
@@ -12464,7 +12502,9 @@ fn boxed_numeric_operand<'a>(
     if own.is_none() {
         return Ok(pushed);
     }
-    Ok(erased_number_read(code, expr, &pushed, kind))
+    Ok(erased_number_read_checked(
+        code, facades, expr, &pushed, kind, check,
+    ))
 }
 
 /// An arithmetic operator (`plus`, `minus`, `times`, `div`, `rem`) whose operands are of different numeric
@@ -13055,6 +13095,69 @@ pub(crate) fn erased_number_read<'a>(
         false,
     ));
     kind.to_owned()
+}
+
+/// `erased_number_read` of an argument or a result. A `removeAt` of a Java list, directly or through a
+/// source subclass (`class I : ArrayList<Int>()`), is a platform value: kotlinc checks it under the call's
+/// text before the cast (`dup; ldc "removeAt(...)"; checkNotNullExpressionValue; checkcast Number;
+/// intValue`). Derived from kotlinc output, sweep `s15u42a6b` and probes `pRemoveAt` and `q` (row 15u42a6b6).
+pub(crate) fn erased_number_read_checked<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    expr: &Expr<'a>,
+    pushed: &str,
+    kind: &str,
+    check: bool,
+) -> String {
+    if check
+        && pushed == OBJECT_DESCRIPTOR
+        && !is_nullable(&expr.ty())
+        && is_java_list_remove_at(facades, expr)
+    {
+        code.op(op::DUP);
+        code.insn(Insn::Ldc(Constant::String("removeAt(...)".to_owned())));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullExpressionValue".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
+    erased_number_read(code, expr, pushed, kind)
+}
+
+/// `platform_text` with the source subclasses of a Java list in view: `removeAt` of `class S : ArrayList<String>()`
+/// is checked under its text too (row 15u42a6b6).
+pub(crate) fn platform_text_in(facades: &Module<'_>, value: &Expr<'_>) -> Option<String> {
+    if !is_nullable(&value.ty()) && is_java_list_remove_at(facades, value) {
+        return Some("removeAt(...)".to_owned());
+    }
+    platform_text(value)
+}
+
+/// Whether `expr` is `removeAt` of a Java `ArrayList`, a receiver of that class or of a source class that
+/// extends it (the fake override of `removeAt` keeps the Java origin, as kotlinc's `remove(int)` does).
+// Derived from kotlinc output (sweep `s15u42a6b`, probes `pRemoveAt`, `q`); the Kotlin source was not consulted.
+fn is_java_list_remove_at(facades: &Module<'_>, expr: &Expr<'_>) -> bool {
+    let Expr::Call {
+        function,
+        dispatch: Some(receiver),
+        ..
+    } = expr
+    else {
+        return false;
+    };
+    if !(matches!(function.origin, Origin::Builtin) && function.name == "removeAt") {
+        return false;
+    }
+    let Some(class) = receiver_class(receiver) else {
+        return false;
+    };
+    let name = class.internal_name();
+    name == "java/util/ArrayList"
+        || (!name.starts_with("kotlin/")
+            && source_has_supertype(facades, &class, "java/util/ArrayList"))
 }
 
 /// A `Long` operator on primitive longs: the right side is a `Long`, or an `Int` that is widened.

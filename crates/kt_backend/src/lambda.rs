@@ -485,6 +485,14 @@ pub(crate) fn lower_body<'a>(
     return_descriptor: &str,
     line: u32,
 ) -> Result<(), String> {
+    // A lambda returning a non-null `kotlin.Result` is lowered as its `Object` (the underlying value, as a function
+    // returning `Result` is), and boxed by its `box-impl` after the whole value, not at each branch of it (derived from
+    // kotlinc output, probe `target/probe-15u44e2/c06`: `intParser$lambda$0` ends `box-impl; areturn` after the `?:`).
+    let wanted = if return_descriptor == "Lkotlin/Result;" {
+        OBJECT
+    } else {
+        return_descriptor
+    };
     match body {
         Expr::Block {
             statements,
@@ -567,10 +575,16 @@ pub(crate) fn lower_body<'a>(
             } else {
                 code.line(value.line());
             }
-            let pushed =
-                crate::code::expression_returning(code, facades, value, return_descriptor)?;
-            let pushed = keep_boxed_function_result(code, value, pushed, return_descriptor);
-            let pushed = box_lambda_result(code, value, pushed, return_descriptor);
+            let pushed = crate::code::expression_returning(code, facades, value, wanted)?;
+            let pushed = keep_boxed_function_result(code, value, pushed, wanted);
+            let unboxed = pushed.clone();
+            let join_mark = code.line_marked_at_end();
+            let pushed = box_lambda_result(code, value, pushed, wanted);
+            // A join's mark before the `box-impl` of a `Result` moves to the `areturn`, after the box (kotlinc:
+            // `line 13: 20`, `line 13: 42` in `orDefault$lambda$0`; `boolParser$lambda$0` ends `line 6: 88`).
+            if join_mark && unboxed != pushed && return_descriptor == "Lkotlin/Result;" {
+                code.line_at_return(value.line());
+            }
             if let Some(scope) = scope {
                 let end = code.here();
                 code.close_scope(scope, end);
@@ -579,8 +593,8 @@ pub(crate) fn lower_body<'a>(
             if pushed == "V" {
                 return Ok(());
             }
-            checked_platform_return(code, value, &pushed, return_descriptor);
-            checkcast_result(code, &pushed, return_descriptor)?;
+            checked_platform_return(code, value, &pushed, wanted);
+            checkcast_result(code, &pushed, wanted)?;
             let lines_before = code.line_count();
             let last_before = code.last_line();
             code::closing_line_of(code, value);
@@ -598,16 +612,10 @@ pub(crate) fn lower_body<'a>(
         }
         expression_body => {
             code.line(expression_body.line());
-            let pushed = crate::code::expression_returning(
-                code,
-                facades,
-                expression_body,
-                return_descriptor,
-            )?;
-            let pushed =
-                keep_boxed_function_result(code, expression_body, pushed, return_descriptor);
-            let pushed = box_lambda_result(code, expression_body, pushed, return_descriptor);
-            checked_platform_return(code, expression_body, &pushed, return_descriptor);
+            let pushed = crate::code::expression_returning(code, facades, expression_body, wanted)?;
+            let pushed = keep_boxed_function_result(code, expression_body, pushed, wanted);
+            let pushed = box_lambda_result(code, expression_body, pushed, wanted);
+            checked_platform_return(code, expression_body, &pushed, wanted);
             if return_descriptor == "V" {
                 discard(code, &pushed);
                 if expression_body.line() != line {
@@ -628,7 +636,7 @@ pub(crate) fn lower_body<'a>(
                 // A body that throws ends the method with its `athrow`, and has no value to return.
                 return Ok(());
             } else {
-                checkcast_result(code, &pushed, return_descriptor)?;
+                checkcast_result(code, &pushed, wanted)?;
                 let lines_before = code.line_count();
                 let last_before = code.last_line();
                 code::closing_line_of(code, expression_body);
@@ -1058,7 +1066,8 @@ fn lambda_with<'a>(
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/indy/LambdaMetafactoryArguments.kt:getTypeAdaptationConstraint
     let value_conflict = |ty: &kt_front::types::Type| {
         matches!(ty, kt_front::types::Type::Class { id, nullable: false, .. }
-            if code::value_class_underlying(id).is_some_and(|u| u.starts_with('L') || u.starts_with('[')))
+            if code::value_class_underlying(id).is_some_and(|u| u.starts_with('L') || u.starts_with('['))
+                && code::value_class_underlying_non_null(id))
     };
     if class_form
         && (code::is_nothing(&ret)
@@ -1314,6 +1323,11 @@ fn lambda_with<'a>(
         format!("L{class};")
     } else if (generic_sam_result && java_sam_result) || boxed_result {
         boxed(&lambda_return(&ret)?)
+    } else if !mangled_sam_result && crate::code::is_non_null_result(&ret) {
+        // A lambda returning a non-null `kotlin.Result` returns its box (`intParser$lambda$0(String)Lkotlin/Result;`), as
+        // kotlinc's lambda methods do; the `Function1` bridge erases it to `Object`. Derived from kotlinc output, probe
+        // `target/probe-15u44e2/c06`.
+        "Lkotlin/Result;".to_owned()
     } else {
         lambda_return(&ret)?
     };

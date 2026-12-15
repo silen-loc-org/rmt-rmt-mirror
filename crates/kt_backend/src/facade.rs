@@ -1499,7 +1499,14 @@ fn property_initializer<'a>(
         code.scope_enclosing = None;
         code.initializer_copy = copy;
         code.function_name = function;
-        let pushed = pushed?;
+        let mut pushed = pushed?;
+        // A class value stored in a property of a declared supertype is cast to it, as a field of a class or an
+        // object is (`class.rs`, `initialize_properties_and_inits`): `val plain: X = object : X { }` is
+        // `checkcast X; putstatic plain`. Derived from kotlinc output, probe `15u44e1b` (`MainKt.<clinit>`).
+        if pushed.starts_with('L') && descriptor.starts_with('L') && pushed != descriptor {
+            code::checkcast_parameter(&mut code, initializer, &pushed, &property.symbol.ty)?;
+            pushed = descriptor.clone();
+        }
         if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {
             return Err(format!(
                 "{}: the initializer does not have the type of the property",
@@ -3418,7 +3425,7 @@ pub fn lower_function<'a>(
             let platform_check = return_descriptor != "V"
                 && !code::is_nothing(&expression.ty())
                 && !code::is_nullable(&symbol.return_type)
-                && code::platform_text(expression).is_some();
+                && code::platform_text_in(facades, expression).is_some();
             let check = platform_check.then(|| code::PlatformCheck::begin(&mut code));
             // A library expansion's generic value is checked before its cast (`library::expand`).
             code.checked_before_cast = false;
@@ -3503,7 +3510,7 @@ pub fn lower_function<'a>(
                 && (pushed.starts_with('L') || pushed.starts_with('['))
                 && (return_descriptor.starts_with('L') || return_descriptor.starts_with('['))
                 && !code::is_nullable(&symbol.return_type)
-                && let Some(text) = code::platform_text(expression)
+                && let Some(text) = code::platform_text_in(facades, expression)
             {
                 // The check marks the value's line, written again after an inline call's
                 // expansion (which leaves no last line).
@@ -3671,8 +3678,14 @@ pub fn lower_function<'a>(
                 // An erased value of a type parameter read as a primitive result (`= W(3).v` of a `W<Int>`):
                 // `checkcast Number; intValue; ireturn`, as a `val` of that type is read (row 15u38u5f, the
                 // inner class of row 15u38u5 too).
-                let read =
-                    code::erased_number_read(&mut code, expression, &pushed, return_descriptor);
+                let read = code::erased_number_read_checked(
+                    &mut code,
+                    facades,
+                    expression,
+                    &pushed,
+                    return_descriptor,
+                    true,
+                );
                 debug_assert_eq!(read, return_descriptor);
                 code::closing_line_of(&mut code, expression);
                 code.return_value(return_descriptor);
