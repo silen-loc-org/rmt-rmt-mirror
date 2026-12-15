@@ -1,12 +1,19 @@
 @JvmInline
 value class Qty(val units: Int)
 
+fun show(x: Any): String = "show=$x"
+
 fun main() {
-    val l2: (Qty, Qty) -> Boolean = { p, q -> p == q }
-    val l3: (Qty) -> Boolean = { it == it }
-    val l4: (Qty) -> Boolean = { Qty(3) == it }
-    val l7: (Qty) -> String = { "a$it b${it}" }
-    val l8: (Qty) -> String = { "$it" }
-    val l9: (Qty) -> Boolean = { val q = Qty(3); it == q }
-    println(l2(Qty(1), Qty(2)).toString() + l3(Qty(1)).toString() + l4(Qty(3)).toString() + l7(Qty(5)) + l8(Qty(6)) + l9(Qty(3)))
+    val a: (Qty) -> String = { show(it) }
+    println(a(Qty(1)))
+    val b: (Qty) -> List<Any> = { listOf(it) }
+    println(b(Qty(2)))
+    val c: (Qty) -> Any? = { it }
+    println(c(Qty(3)))
+    val d: (Qty) -> Unit = { val o: Any = it; println(o) }
+    d(Qty(4))
+    val e: (Qty) -> Int = { listOf(it, it).size }
+    println(e(Qty(5)))
+    val f: (Qty) -> String = { it.toString() }
+    println(f(Qty(6)))
 }

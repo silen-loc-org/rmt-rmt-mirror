@@ -5445,8 +5445,9 @@ fn expand_call<'a>(
     // A receiver that is an inline call leaves the gap below its store only for a call that returns its
     // receiver's type (`also`, `let`). `sumOf` on an inline `filterIsInstance` (a `T`-free `Int` result) takes
     // the first free slot, as kotlinc does, with no gap (derived from kotlinc output, probes `p2`, `v` a1 and a4;
-    // sweep `a31`, `A31Kt.main` at offset 698).
-    if ((receiver_is_inline_call && (returns_type_param || returns_receiver_value))
+    // sweep `a31`, `A31Kt.main` at offset 698). A `T`-returning call (`takeIf`, `also`) on a source inline call takes
+    // no gap either: its receiver temporary is the first free slot (derived from kotlinc output, probes `gapA`, `gapAlso`).
+    if ((receiver_is_inline_call && returns_type_param)
         || (chain_from_inline && !primitive_let_receiver)
         || temporary_let_receiver)
         && library.inline_only
@@ -6115,6 +6116,19 @@ fn expand_call<'a>(
                 && std::mem::take(&mut code.line_after_expansion)
                 && matches!(value, Expr::Call { function, .. }
                     if function.flags.inline && is_inline_only(facades, function))
+            {
+                code.carry_line_at_end();
+            }
+            // A receiver that is a source-or-library inline call (not `@InlineOnly`) feeding an `@InlineOnly` body
+            // with a lambda: its line entry moves past the receiver's store, to the body's first load (`$this$takeIf`).
+            // Derived from kotlinc output: `xs.indexOfFirst { }.takeIf { }` has `line 1` at the `aload` after `astore`.
+            if index == 0
+                && receiver_is_inline_call
+                && library.inline_only
+                && !lambda_slots.is_empty()
+                && !code.in_reference
+                && loads.get(&slot_of[index]).copied().unwrap_or(0) > 1
+                && code.line_is_at_end()
             {
                 code.carry_line_at_end();
             }
@@ -10496,7 +10510,10 @@ fn inline_lambda_body<'a>(
                     || code.line_is_at_end())
             {
                 // In a copy of a library's method the value's line is the copy's mapped line (`4132`).
-                let mapped = if code.line_map.is_some() {
+                // A lambda literal written in a user inline body (`getOrPut { mutableListOf() }` in `Bus.subscribe`, copied
+                // into `main`: `line 16`, not the body's raw `line 5`) maps through the body's lines, as its own line does.
+                // Derived from kotlinc output: probes p5, p6 (`P5Kt` main), sweep `a31` (`line 22` extra entries).
+                let mapped = if code.line_map.is_some() || code.body_lines.is_some() {
                     code.map_line(end_line)
                 } else {
                     end_line

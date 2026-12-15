@@ -6582,7 +6582,8 @@ fn expression_inner<'a>(
         // A value class over a primitive that a lambda parameter holds is read as its box in a string template part
         // (`StringBuilder.append(Object)`, not unboxed; derived from kotlinc output, probe `s15u40e4`: `"v=$it"`).
         Expr::GetLocal { .. }
-            if code.template_part == std::ptr::from_ref(expr) as usize
+            if (code.template_part == std::ptr::from_ref(expr) as usize
+                || code.println_call == std::ptr::from_ref(expr) as usize)
                 && lambda_box_local(code, expr).is_some() =>
         {
             Ok(push_lambda_box(code, expr))
@@ -17114,7 +17115,19 @@ pub fn push_argument<'a>(
                 && parameter_descriptor(parameter).as_deref() == Ok(OBJECT_DESCRIPTOR)
         }))
     .then(|| std::ptr::from_ref(value) as usize);
-    let pushed = expression(code, facades, value);
+    // A lambda's box of a value class over a primitive given to an `Object` parameter is passed as it is, not unboxed
+    // and boxed again (derived from kotlinc output, probe `s15u40e4a`: `show(it)` is `aload_0; invokestatic show`).
+    let object_parameter = function.params.get(index).is_some_and(|parameter| {
+        parameter_descriptor(parameter).as_deref() == Ok(OBJECT_DESCRIPTOR)
+    });
+    let pushed = if object_parameter
+        && matches!(value, Expr::GetLocal { .. })
+        && lambda_box_local(code, value).is_some()
+    {
+        Ok(push_lambda_box(code, value))
+    } else {
+        expression(code, facades, value)
+    };
     code.raw_generic_argument = None;
     code.inline_value_sink = false;
     code.inline_object_sink = false;
@@ -18098,7 +18111,15 @@ pub(crate) fn vararg_array<'a>(
         if elem_line != 0 {
             code.line(elem_line);
         }
-        let mut pushed = expression(code, facades, value)?;
+        // A lambda's box of a value class passed as an element of its own class or of an `Object` array is stored as
+        // it is (derived from kotlinc output, probe `s15u40e4a`: `listOf(it, it)` is `aload_0; aastore` per element).
+        let mut pushed = if lambda_box_local(code, value).is_some_and(|(_, descriptor)| {
+            element_descriptor == OBJECT_DESCRIPTOR || descriptor == element_descriptor
+        }) {
+            push_lambda_box(code, value)
+        } else {
+            expression(code, facades, value)?
+        };
         // A call result of a function value that is stored as a reference (`listOf(a("1"))` with
         // `a: (String) -> Int`) stays the `Integer` that `invoke` returned: the unboxing that the
         // call's value took is removed, not undone by a second boxing.
@@ -21667,6 +21688,16 @@ fn println<'a>(
         print(code, &print_parameter(&pushed, &value.ty())?);
         return Ok("V".to_owned());
     }
+    // A lambda's box of a value class over a primitive is loaded after `System.out`, and passed to `println(Object)` as
+    // it is (derived from kotlinc output, probe `s15u40e4a`: `getstatic; aload_0; println`).
+    if matches!(value, Expr::GetLocal { .. }) && lambda_box_local(code, value).is_some() {
+        out(code);
+        code.println_call = std::ptr::from_ref(value) as usize;
+        let pushed = expression(code, facades, value);
+        code.println_call = 0;
+        print(code, &print_parameter(&pushed?, &value.ty())?);
+        return Ok("V".to_owned());
+    }
     let saved = code.save_slots();
     // An `Int` value of an inline call that returns its type parameter `R` (`println(with("abc") { length })`)
     // takes its result temporary before the call's expansion: kotlinc's receiver and marker come after it. The
@@ -21802,9 +21833,14 @@ fn println<'a>(
     let module_class = is_module_value_class(&value.ty());
     // A non-null `kotlin.Result` is boxed by its `box-impl` before `println(Object)` too: `println(r)` of a local is
     // `aload_0; box-impl; astore_1; getstatic; aload_1` (derived from kotlinc output, row 15u39c).
-    let value_class = (is_primitive_value_class(&value.ty()) && !pushed.starts_with('L'))
-        || module_class
-        || is_non_null_result(&value.ty());
+    // A lambda's box of a value class over a primitive is passed as it is (`aload_0; println`), not boxed again into a
+    // temporary (derived from kotlinc output, probe `s15u40e4a`: `println(it)` of a `(Qty) -> Unit` lambda).
+    let lambda_box =
+        matches!(value, Expr::GetLocal { .. }) && lambda_box_local(code, value).is_some();
+    let value_class = !lambda_box
+        && ((is_primitive_value_class(&value.ty()) && !pushed.starts_with('L'))
+            || module_class
+            || is_non_null_result(&value.ty()));
     // A nullable value class already read as its `Object` (an erased generic call, `println(onlyOne(xs))`) is the box
     // already: kotlinc passes it as it is, with no null check (derived from kotlinc output, probe `a8`, sweep `d01`).
     let pushed = if module_class && is_nullable(&value.ty()) && pushed != OBJECT_DESCRIPTOR {
@@ -24679,6 +24715,14 @@ pub fn expression_returning<'a>(
     expr: &Expr<'a>,
     wanted: &str,
 ) -> Result<String, String> {
+    // A lambda's box of a value class over a primitive returned as an `Object` is returned as it is, not unboxed and
+    // boxed again (derived from kotlinc output, probe `s15u40e4a`: `(Qty) -> Any = { it }` is `aload_0; areturn`).
+    if wanted == OBJECT_DESCRIPTOR
+        && matches!(expr, Expr::GetLocal { .. })
+        && lambda_box_local(code, expr).is_some()
+    {
+        return Ok(push_lambda_box(code, expr));
+    }
     if let Expr::If {
         condition,
         then,
@@ -28625,6 +28669,18 @@ fn statement_after<'a>(
                     {
                         // An elvis of a supertype declared for the local casts each branch (see `expression_returning`).
                         expression_returning(code, facades, value, &declared)
+                    } else if matches!(value, Expr::GetLocal { .. })
+                        && lambda_box_local(code, value).is_some()
+                        && code
+                            .types
+                            .get(id)
+                            .and_then(|ty| descriptor(ty).ok())
+                            .as_deref()
+                            == Some(OBJECT_DESCRIPTOR)
+                    {
+                        // A lambda's box stored in an `Object` local is stored as it is (derived from kotlinc output,
+                        // probe `s15u40e4a`: `val o: Any = it` is `aload_0; astore_1`).
+                        Ok(push_lambda_box(code, value))
                     } else {
                         expression(code, facades, value)
                     };
@@ -33000,6 +33056,51 @@ fn with_index_string<'a, 'b>(
     Some((receiver, kind, index, element?))
 }
 
+/// Whether a `for` iterable's element is platform typed through a Java map view: `values`, `keys` and `entries` of a
+/// `HashMap`, `LinkedHashMap` or `TreeMap` (and `entries` of a `SortedMap` or `NavigableMap`), or a Kotlin collection
+/// function that keeps the element (`sortedWith`, `toList`, `drop`, `take`, `distinct`, `reversed`) applied to one.
+// Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/lower/ForLoopsLowering.kt (`next(...)` check of a platform element)
+// Derived from kotlinc output (probes `platchain15u43f3c1` `a1`..`a8`, `b1`..`b7`): the chain keeps the flexible element, so
+// `sortedWith`, `toList`, `drop`, `reversed`, `take`, `distinct` and a second `toList` on it are checked; a `Map`, `List`
+// or `ArrayList` receiver is not.
+fn platform_element_source(iterable: &Expr<'_>) -> bool {
+    match iterable {
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(property),
+            dispatch: Some(receiver),
+            ..
+        } => {
+            (matches!(property.name.as_str(), "values" | "keys" | "entries")
+                && erased_class(&receiver.ty()).is_some_and(|id| {
+                    matches!(
+                        id.internal_name().as_str(),
+                        "java/util/HashMap" | "java/util/LinkedHashMap" | "java/util/TreeMap"
+                    )
+                }))
+                || (property.name == "entries"
+                    && erased_class(&receiver.ty()).is_some_and(|id| {
+                        matches!(
+                            id.internal_name().as_str(),
+                            "java/util/SortedMap" | "java/util/NavigableMap"
+                        )
+                    }))
+        }
+        Expr::Call {
+            function,
+            extension: Some(receiver),
+            ..
+        } => {
+            matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.collections")
+                && matches!(
+                    function.name.as_str(),
+                    "sortedWith" | "toList" | "drop" | "take" | "distinct" | "reversed"
+                )
+                && platform_element_source(receiver)
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn element_loop<'a>(
     code: &mut Code<'a>,
@@ -33069,18 +33170,7 @@ fn element_loop<'a>(
     // class decides), and for an `ArrayList` value, whose `iterator()` is checked too (`dup; ldc "iterator(...)"`).
     // Derived from kotlinc output (probes `p1`, `a`, `c`, `d`, `e`, `g`, `i`, `j`); a `Map`, `MutableMap`, `List` or
     // `Collection` receiver has no check.
-    let java_map_values = matches!(iterable,
-    Expr::GetProperty { property: kt_front::fir::PropertyTarget::Property(property), dispatch: Some(receiver), .. }
-        if matches!(property.name.as_str(), "values" | "keys" | "entries")
-            && erased_class(&receiver.ty()).is_some_and(|id| matches!(
-                id.internal_name().as_str(),
-                "java/util/HashMap" | "java/util/LinkedHashMap" | "java/util/TreeMap"
-            ))
-        || matches!(property.name.as_str(), "entries")
-            && erased_class(&receiver.ty()).is_some_and(|id| matches!(
-                id.internal_name().as_str(),
-                "java/util/SortedMap" | "java/util/NavigableMap"
-            )));
+    let java_map_values = platform_element_source(iterable);
     // `entries` of a `SortedMap` or `NavigableMap` is checked as a `TreeMap`'s is (derived from kotlinc output, probe `f`
     // of fixture `sorteddestr15u37j1`: `next(...)` check, then `<get-value>(...)` on `e.value`). Its `values` and `keys`
     // are not (`platloop15u41k3c`).
