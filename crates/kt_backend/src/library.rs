@@ -5634,6 +5634,9 @@ fn expand_call<'a>(
     // The descriptor of the value stored in each parameter's local, which a cast of the body to
     // the same class after its load leaves redundant.
     let mut stored_parameter_types: HashMap<u32, String> = HashMap::new();
+    // The temporary and descriptor of a receiver that is stored (not a caller's local), for the copy an outer
+    // `this` hoist makes below.
+    let mut receiver_temp: Option<(u16, String)> = None;
     // An in-place body's leading `new; dup` (a constructor's) is written before the arguments, which
     // are evaluated after it (`String(bytes, Charsets.UTF_8)`: `new; dup; aload_0; getstatic;
     // invokespecial`). The body starts after it.
@@ -6165,6 +6168,9 @@ fn expand_call<'a>(
                 code.line_forced(mapped);
             }
             code.store(&stored, new_slot(slot_of[index]));
+            if index == 0 && !matches!(value, Expr::GetLocal { .. }) {
+                receiver_temp = Some((new_slot(slot_of[index]), stored.clone()));
+            }
             if stacked_line {
                 code.line(call_line);
             }
@@ -6514,6 +6520,24 @@ fn expand_call<'a>(
         code.store(&outer_descriptor, slot);
         code.outer_hoist = Some((outer, slot, outer_descriptor));
         bound_end = bound_end.max(slot.saturating_add(1));
+        // A receiver stored in a temporary and read once by the body (`let`, `run`, `with`) is copied into the
+        // parameter's own local after the hoist, as kotlinc does (`aload_2; astore 4` with the hoist in slot 3;
+        // probes p1, p2, p5, p7 of row 15u42a3b). A receiver read twice (`apply`, `also`) is copied already.
+        if let Some((temp, temp_descriptor)) = receiver_temp.clone()
+            && loads.get(&slot_of[0]) == Some(&1)
+            && !aliases.contains_key(&slot_of[0])
+        {
+            let copy = new_slot_base(next_parameter);
+            code.reserve(1);
+            spill_shift.set(spill_shift.get() + 1);
+            code.load(&temp_descriptor, temp);
+            code.store(&temp_descriptor, copy);
+            late_slots.borrow_mut().insert(slot_of[0], copy);
+            bound_end = bound_end.max(copy.saturating_add(1));
+            // The receiver's temporary stays allocated after the expansion (kotlinc keeps its slot): a hole, as
+            // `hole_local` keeps a local's slot, so the next expansion's frame skips it.
+            code.hole_local(temp);
+        }
     }
     let hoist_to = code.insns().len();
     // The inlined body starts with a `nop`, which kotlinc keeps when it is the only instruction

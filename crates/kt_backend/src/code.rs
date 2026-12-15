@@ -10548,6 +10548,29 @@ fn part_text(facades: &Module<'_>, part: &Expr<'_>) -> Option<String> {
 /// `null` is `"null"`, and it folds such a part into the neighbouring literals (`"a${null}b"` is `ldc "anullb"`).
 /// Derived from kotlinc output (probes `tpl1`..`tpl4`: `"null=${null} nested=${"in${i * 2}ner"}"` is
 /// `ldc "null=null nested=in"` followed by `i * 2` and `"ner"`).
+/// A template part whose value is an inline call with a lambda (`items.sumOf { it }`), or a plain call on such a
+/// value (`items.sumOf { it }.toString()`): its expansion resets kotlinc's last line, so the part's `append` is
+/// marked again (row 15u43q1b). An inline call on a lambda's result (`?.let { }.orEmpty()`, `Parameters.kt`)
+/// does not count: kotlinc writes no line there.
+fn template_part_inline_lambda(facades: &Module<'_>, expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Call { function, args, .. } if function.flags.inline => {
+            args.iter()
+                .any(|a| matches!(a, Argument::Value(Expr::Lambda(_))))
+                && crate::library::invokes_lambdas_in_place(facades, function)
+        }
+        Expr::Call {
+            dispatch,
+            extension,
+            ..
+        } => [dispatch, extension]
+            .into_iter()
+            .flatten()
+            .any(|receiver| has_inline_lambda_call(facades, receiver)),
+        _ => false,
+    }
+}
+
 fn template_text_part(expr: &Expr<'_>) -> Option<String> {
     match expr {
         Expr::Const {
@@ -10895,6 +10918,9 @@ fn template<'a>(
         }
         let part_line = parts[index].line();
         let mut changed_line = false;
+        let reset_before = (code.line_reset_at, code.source_reset_at);
+        let part_is_inline_lambda_value = part_text(facades, parts[index]).is_none()
+            && template_part_inline_lambda(facades, parts[index]);
         let parameter = match part_text(facades, parts[index]) {
             Some(first) => {
                 // Consecutive string literals from flattened templates (`"...xx" + ".${code}"`)
@@ -10995,6 +11021,19 @@ fn template<'a>(
         index += 1;
         if changed_line && template_line != 0 {
             code.line(template_line);
+        }
+        // A part that expanded an inline call (`"$a${items.sumOf { it }}"`) reset kotlinc's last line, so the
+        // `append` of its value writes the template's line again, as the call after an inline argument does.
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+        // (derived from kotlinc output, probe `main.kt` of `target/probe-15u43q1b`: `line 4` at the `append(I)`).
+        if template_line != 0
+            && part_is_inline_lambda_value
+            && (code.line_reset_at, code.source_reset_at) != reset_before
+            && (code.source_reset_at == Some(code.line_count())
+                || code.line_reset_at == Some(code.line_count()))
+        {
+            let mapped = code.map_line(template_line);
+            code.line_mark(mapped);
         }
         code.insn(Insn::Method(
             op::INVOKEVIRTUAL,
@@ -24723,6 +24762,10 @@ pub fn expression_returning<'a>(
     {
         return Ok(push_lambda_box(code, expr));
     }
+    // A primitive `if` returned or stored as a box (`fun f(): Double? = if (c) a.toDouble() else b.toDouble()`): each branch
+    // is boxed before its `goto`, as kotlinc does (derived from kotlinc output, sweep `d14` `median` and probe `boxif15u40o2a`:
+    // `Double.valueOf; goto`). An `Object` return keeps the old lowering.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitWhen
     if let Expr::If {
         condition,
         then,
@@ -24732,9 +24775,16 @@ pub fn expression_returning<'a>(
     } = expr
         && !is_unit(ty)
         && wanted.starts_with('L')
-        && wanted != OBJECT_DESCRIPTOR
         && let Ok(own) = descriptor(ty)
-        && own.starts_with('L')
+        && (own.starts_with('L')
+            || (!own.starts_with('[')
+                && own != "V"
+                // A non-null result boxed only for the JVM (`override fun pick(a: Long, b: Long): Long` of a
+                // generic `T`, a lambda's `Qty`) is boxed once after the join (derived from kotlinc output, sweeps
+                // `z09` `Chooser.pick`, `d32` `boolMapper`, `s15u40e4` `main$lambda$6`).
+                && !code.returns_non_null
+                && !code.lambda_returns_non_null))
+        && (wanted != OBJECT_DESCRIPTOR || !own.starts_with('L'))
         && (own != wanted
             || matches!(
                 then.as_ref(),
@@ -24836,6 +24886,19 @@ pub fn expression_returning<'a>(
             return Ok(wanted.to_owned());
         }
         return Ok(pushed);
+    }
+    // A smart cast of a nullable box to its non-null primitive, returned as the box (`val x: Int? = if (c) 1 else 2;
+    // return x`, the initializer's type makes `x` an `Int`): the value is read as the box, with no unbox and box
+    // pair. Derived from kotlinc output (probe `pr2`, `lB`: `aload_1; areturn`).
+    if let Expr::TypeOp {
+        operator: kt_front::fir::TypeOperator::SmartCast,
+        operand,
+        ..
+    } = expr
+        && wanted.starts_with('L')
+        && descriptor(&operand.ty()).is_ok_and(|d| d == wanted)
+    {
+        return expression(code, facades, operand);
     }
     expression(code, facades, expr)
 }
@@ -28660,6 +28723,7 @@ fn statement_after<'a>(
                     } else if matches!(
                         value,
                         Expr::Elvis { .. }
+                            | Expr::If { .. }
                             | Expr::TypeOp {
                                 operator: kt_front::fir::TypeOperator::SmartCast,
                                 ..
