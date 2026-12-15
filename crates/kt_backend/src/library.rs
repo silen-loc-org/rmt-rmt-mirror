@@ -6009,10 +6009,17 @@ fn expand_call<'a>(
                         && (matches!(value, Expr::Const { .. }) || first_non_plain_in_place)
                         && !code.inside_condition
                     {
-                        if first_non_plain_in_place {
-                            code.line_before_in_place_argument(call_line);
+                        let moved = if first_non_plain_in_place {
+                            code.line_before_in_place_argument(call_line)
                         } else {
-                            code.line_before_non_load(call_line);
+                            code.line_before_non_load(call_line)
+                        };
+                        // A `Char.code` receiver reset the last line and left no entry to move, so the call's
+                        // line is written before the constant (`sb.append(ch.code.toString(16))` has `line 2: 8`
+                        // at the `bipush 16`, derived from kotlinc output: probe `p4` of 15u45b4).
+                        if !moved && code.char_code_reset_at == Some(code.line_count()) {
+                            let mapped = code.map_line(call_line);
+                            code.line_mark(mapped);
                         }
                     }
                     let pushed = expression(code, facades, value);

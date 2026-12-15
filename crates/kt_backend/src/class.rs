@@ -1694,15 +1694,17 @@ pub fn class<'a>(
     // A `MutableMap.MutableEntry` carries `KMutableMap$Entry` instead, and no `KMappedMarker` (derived from kotlinc
     // output, probe `15u42a6b3ba`, `class E : MutableMap.MutableEntry<String, Int>`: interfaces and `Signature` end in
     // `KMutableMap$Entry`).
-    let mutable_entry = symbol.supertypes.iter().any(|ty| {
-        matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/collections/MutableMap$MutableEntry")
-    });
-    if has_readonly_collection && mutable_entry {
-        let marker = "kotlin/jvm/internal/markers/KMutableMap$Entry";
+    // A class implementing a mutable collection interface carries the `KMutable*` marker of that interface instead
+    // (derived from kotlinc output, probe `15u42a6b3baab`: `Cursor : MutableIterator<String>` has `KMutableIterator`
+    // in its interfaces and `Signature`).
+    if let Some(marker) = has_readonly_collection
+        .then(|| mutable_marker(&symbol.supertypes))
+        .flatten()
+    {
         if !interfaces.iter().any(|i| i == marker) {
             interfaces.push(marker.to_owned());
             if let Some(sig) = signature.as_mut() {
-                sig.push_str("Lkotlin/jvm/internal/markers/KMutableMap$Entry;");
+                sig.push_str(&format!("L{marker};"));
             }
         }
     } else if has_readonly_collection
@@ -14582,4 +14584,33 @@ fn anonymous_class_type(ty: &Type) -> bool {
 /// field descriptor `LRecKt$f$Node;`).
 fn local_class_type(ty: &Type, facades: &Module<'_>) -> bool {
     matches!(ty, Type::Class { id, .. } if facades.is_declared_local(&id.internal_name()))
+}
+
+/// The `kotlin.jvm.internal.markers` interface a class directly implementing a mutable Kotlin collection interface
+/// carries instead of `KMappedMarker` (derived from kotlinc output, probe `15u42a6b3baab`: `Cursor : MutableIterator`).
+fn mutable_marker(supertypes: &[Type]) -> Option<&'static str> {
+    supertypes.iter().find_map(|ty| match ty {
+        Type::Class { id, .. } => match &*id.internal_name() {
+            "kotlin/collections/MutableIterable" => {
+                Some("kotlin/jvm/internal/markers/KMutableIterable")
+            }
+            "kotlin/collections/MutableIterator" => {
+                Some("kotlin/jvm/internal/markers/KMutableIterator")
+            }
+            "kotlin/collections/MutableCollection" => {
+                Some("kotlin/jvm/internal/markers/KMutableCollection")
+            }
+            "kotlin/collections/MutableList" => Some("kotlin/jvm/internal/markers/KMutableList"),
+            "kotlin/collections/MutableListIterator" => {
+                Some("kotlin/jvm/internal/markers/KMutableListIterator")
+            }
+            "kotlin/collections/MutableSet" => Some("kotlin/jvm/internal/markers/KMutableSet"),
+            "kotlin/collections/MutableMap" => Some("kotlin/jvm/internal/markers/KMutableMap"),
+            "kotlin/collections/MutableMap$MutableEntry" => {
+                Some("kotlin/jvm/internal/markers/KMutableMap$Entry")
+            }
+            _ => None,
+        },
+        _ => None,
+    })
 }

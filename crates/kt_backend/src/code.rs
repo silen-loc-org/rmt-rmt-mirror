@@ -812,6 +812,9 @@ pub struct Code<'a> {
     pub(crate) boxed_store: bool,
     /// Set while the right side of a boxed elvis is lowered (`boxed_platform_elvis`): a `valueOf` there stays boxed.
     pub(crate) boxed_elvis_right: bool,
+    /// Set while the right side of an elvis is lowered: a safe access there (`x ?: y?.let { }`) takes no in-place gap
+    /// (`safe_access_link`; derived from kotlinc output, fixture `letelvis15s4`).
+    pub(crate) elvis_right_access: bool,
     /// Set by `if_value` for a branch that is a block: the block's locals end where its value is computed.
     pub(crate) branch_block: bool,
     /// Set by `if_statement` for a block branch: the block's locals end before the `pop` of its last value.
@@ -9522,7 +9525,7 @@ fn expression_inner<'a>(
             }
             code.boxed_store = boxed_elvis;
             code.boxed_elvis_right = boxed_elvis;
-            let right_lowered = expression(code, facades, right);
+            let right_lowered = elvis_right_expression(code, facades, right);
             code.boxed_store = false;
             code.boxed_elvis_right = false;
             let mut right_descriptor = right_lowered?;
@@ -10657,6 +10660,14 @@ fn expression_inner<'a>(
                     // kotlinc output, row 15u39c2).
                     if !code.is_lambda && !code.returns_result && is_non_null_result(&value.ty()) {
                         descriptor = box_for(code, &descriptor, &value.ty());
+                    }
+                    // An erased primitive read (`items[i]` of `ArrayList<Int>`) returned for a reference result is cast to
+                    // its wrapper, not unboxed and boxed again: `fun f(items: ArrayList<Int>, i: Int): Any = items[i]` is
+                    // `checkcast Integer; areturn` (derived from kotlinc output, probe `15u42a6b3baab`).
+                    if let Some(wanted) = wanted_return.as_deref()
+                        && let Some(wrapped) = erased_read_as_wrapper(code, value, &descriptor, wanted)
+                    {
+                        descriptor = wrapped;
                     }
                     // A value class returned as another reference type (`return q` of a function that returns `Any`) is
                     // boxed by its `box-impl`, derived from kotlinc output (probe grid, row 15u40f).
@@ -22650,6 +22661,12 @@ fn println<'a>(
         code.mark(end);
         boxed
     } else if value_class {
+        // A value class read by an inline expansion (`println(b.toUByte())`) is boxed by its `box-impl` after the
+        // expansion's end, which writes no line of its own: kotlinc has no entry at the `box-impl` (derived from
+        // kotlinc output, probe `p6` of 15u45b4: `line 5: 0`, `line 5: 8`, no entry at the box).
+        if matches!(value, Expr::Call { function, .. } if function.flags.inline) {
+            code.drop_line_at_end(line);
+        }
         box_for(code, &pushed, &value.ty())
     } else if folded_safe_access(value) && is_nullable(&value.ty()) && !pushed.starts_with('L') {
         // A non-safe access of a nullable type that pushes a primitive: a safe call on a `val` known to be non-null
@@ -22737,7 +22754,7 @@ fn println<'a>(
             // A `Boolean` expansion (`isEmpty()`) ends its branches with an optional `nop` that kotlinc's cleanup drops,
             // so the entry before it goes too (derived from kotlinc output: probes `v1`, `q3`; an `Int` one, `with(..) { length }`,
             // keeps its entry).
-            if pushed == "Z" {
+            if pushed == "Z" || pushed == "C" {
                 code.drop_line_at_end_past_optional_nop(line);
             }
         }
@@ -23856,12 +23873,24 @@ fn elvis_boxed_left<'a>(
     descriptor(ty)
 }
 
+/// Lowers the right side of an elvis, with `elvis_right_access` set: a safe access there takes no in-place gap.
+fn elvis_right_expression<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    right: &Expr<'a>,
+) -> Result<String, String> {
+    code.elvis_right_access = true;
+    let lowered = expression(code, facades, right);
+    code.elvis_right_access = false;
+    lowered
+}
+
 fn elvis_right_value<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     right: &Expr<'a>,
 ) -> Result<String, String> {
-    let pushed = expression(code, facades, right)?;
+    let pushed = elvis_right_expression(code, facades, right)?;
     if matches!(right, Expr::Call { .. }) && is_nothing(&right.ty()) {
         discard(code, &pushed);
         nothing_value_exception(code);
@@ -25710,7 +25739,73 @@ pub fn expression_returning<'a>(
     {
         return expression(code, facades, operand);
     }
+    // An erased primitive read returned as a reference (`fun f(items: ArrayList<Int>, i: Int): Any = items[i]`) is cast
+    // to its wrapper here, not unboxed and boxed by the caller.
+    if wanted.starts_with('L') && erased_value_read(expr) && descriptor(&expr.ty()).is_ok() {
+        let pushed = expression(code, facades, expr)?;
+        return Ok(erased_read_as_wrapper(code, expr, &pushed, wanted).unwrap_or(pushed));
+    }
     expression(code, facades, expr)
+}
+
+/// A read whose erased result is a type parameter, as a platform value (`items[i]` of `ArrayList<Int>` is a call of
+/// `get` returning `Flexible(E, E?)`), or a call or property typed by a type parameter.
+fn erased_value_read(expr: &Expr<'_>) -> bool {
+    is_erased_call(expr)
+        || is_erased_property(expr)
+        || matches!(expr, Expr::Call { function, .. }
+            if matches!(&function.return_type, Type::Flexible(lower, _) if matches!(lower.as_ref(), Type::Param { .. })))
+}
+
+/// An erased primitive read (`items[i]` of `ArrayList<Int>`: `checkcast Number; intValue`) of a reference `wanted`
+/// result is cast to its wrapper instead (`checkcast Integer`), with no unbox and box pair. Returns the wrapper's
+/// descriptor when the read was rewritten. Derived from kotlinc output (probe `15u42a6b3baab`:
+/// `fun f(items: ArrayList<Int>, i: Int): Any = items[i]` is `checkcast Integer; areturn`).
+fn erased_read_as_wrapper(
+    code: &mut Code<'_>,
+    expr: &Expr<'_>,
+    pushed: &str,
+    wanted: &str,
+) -> Option<String> {
+    if !erased_value_read(expr) {
+        return None;
+    }
+    let (wrapper, method) = match pushed {
+        "I" => ("java/lang/Integer", "intValue"),
+        "J" => ("java/lang/Long", "longValue"),
+        "F" => ("java/lang/Float", "floatValue"),
+        "D" => ("java/lang/Double", "doubleValue"),
+        _ => return None,
+    };
+    // An `Object` result takes no cast; the wrapper's own result (`fun get(i: Int): Int` of `AbstractMutableList<Int>`,
+    // descriptor `(I)Ljava/lang/Integer;`) takes `checkcast` to it. Other results keep the unbox and box pair.
+    let cast = match wanted {
+        OBJECT_DESCRIPTOR => false,
+        _ if wanted == format!("L{wrapper};") => true,
+        _ => return None,
+    };
+    let length = code.insns.len();
+    if length < 2
+        || !matches!(&code.insns[length - 2], Insn::Type(op::CHECKCAST, class) if class == "java/lang/Number")
+        || !matches!(&code.insns[length - 1], Insn::Method(op::INVOKEVIRTUAL, owner, name, _, _) if owner == "java/lang/Number" && name == method)
+    {
+        return None;
+    }
+    // The value is already checked under its text (`dup; ldc "get(...)"; checkNotNullExpressionValue`) before the
+    // read; the return does not check it again.
+    let checked = length >= 5
+        && matches!(&code.insns[length - 5], Insn::Op(op::DUP))
+        && matches!(&code.insns[length - 3], Insn::Method(op::INVOKESTATIC, owner, name, _, _)
+            if owner == "kotlin/jvm/internal/Intrinsics" && name == "checkNotNullExpressionValue");
+    code.insns.pop();
+    code.insns.pop();
+    if checked {
+        code.checked_before_cast = true;
+    }
+    if cast {
+        code.insn(Insn::Type(op::CHECKCAST, wrapper.to_owned()));
+    }
+    Some(wanted.to_owned())
 }
 
 /// Whether an elvis, or an elvis nested in it, has a safe call or a safe property read on a left side. Those keep the
@@ -25820,7 +25915,7 @@ fn elvis_value<'a>(
             )?;
         }
         _ => {
-            let right_descriptor = expression(code, facades, right)?;
+            let right_descriptor = elvis_right_expression(code, facades, right)?;
             if right_descriptor != wanted && !is_nothing(&right.ty()) {
                 if !right_descriptor.starts_with('L') {
                     return Err(format!(
@@ -25892,7 +25987,7 @@ fn elvis_boxed_value<'a>(
     if right.line() != 0 {
         code.line(right.line());
     }
-    let right_descriptor = expression(code, facades, right)?;
+    let right_descriptor = elvis_right_expression(code, facades, right)?;
     if !is_nothing(&right.ty()) {
         crate::lambda::checkcast_result(code, &right_descriptor, wanted)?;
     }
@@ -36030,6 +36125,7 @@ fn safe_access_link<'a>(
     let discarding = std::mem::take(&mut code.safe_discard) && fallback.is_some();
     let elvis_cast = std::mem::take(&mut code.safe_elvis_cast);
     let elvis_init = std::mem::take(&mut code.local_elvis);
+    let elvis_right = std::mem::take(&mut code.elvis_right_access);
     let dropping = std::mem::take(&mut code.safe_drop) && fallback.is_none();
     let receiver_start = expr_start_line(receiver);
     // A safe access on a line of its own (`r.header("h")\n?.let { }`): the line entries between the
@@ -36580,20 +36676,23 @@ fn safe_access_link<'a>(
     // `expand_call`), so only a receiver whose return type is not its receiver's `T` (`maxByOrNull`) counts.
     // A link of a chain (`s?.let { }?.let { }`) keeps no gap for its receiver's inline call (derived from kotlinc
     // output, fixture `tri15g6hs`).
-    // An in-place `let`-like access (`b?.let { }`, `p.name?.let { }`, `val len = b?.let { } ?: 0`): kotlinc stores the
-    // receiver in a temporary before the lambda's parameter, and temporary elimination folds that store into `dup`s,
-    // leaving two gap slots below the inlined body (the temporary's and the receiver's). `drop_unused_gaps` drops each
+    // An in-place `let`-like access (`b?.let { }`, `p.name?.let { }`, as an argument, a `return`, a statement, or a
+    // local's elvis-initializer left side `val n = p.name?.let { } ?: 0`): kotlinc stores the receiver in a temporary
+    // before the lambda's parameter, and temporary elimination folds that store into `dup`s, leaving a gap slot below
+    // the inlined body. An elvis on the left keeps a second one (its own temporary), for a local initializer only: the
+    // elvis left as an argument or `return` value is not yet covered (row 15u43aaaa). `drop_unused_gaps` drops each
     // one that no instruction or table entry of the method uses. A parameter receiver keeps none (`tor15s7c`). A local
-    // initializer keeps the one gap that `library::expand` reserves (probes `letgap15u44a1a`).
+    // initializer keeps the one gap that `library::expand` reserves (probes `letgap15u44a1a`). The right side of an
+    // elvis keeps none (`elvis_right_expression`, fixture `letelvis15s4`). Derived from kotlinc output, probes
+    // `q1`, `q2` (`localRecv`, `paramRecv`), `q4`/`q5` (platform receivers), fixture `letshape15u43aaa`.
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/temporaryVals/TemporaryVariablesEliminationTransformer.kt
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/common/Util.kt:removeUnusedLocalVariables
     // (derived from kotlinc output: probes `lead15u43aa`, `p3`, `p4`, `A`-`D`, sweep `a07`, fixture `mapnull15u43a`).
     let in_place_let = chain_null.is_none()
-        && !discarding
         && !multiline
         && !chained
-        && fallback.is_some()
-        && elvis_init
+        && !elvis_right
+        && (fallback.is_none() || elvis_init)
         && temporary_slot.is_none()
         && !matches!(inner_receiver, Expr::GetLocal { id, .. }
             if code.slots.get(id).is_some_and(|(slot, _)| *slot < code.parameter_end))
@@ -36605,7 +36704,9 @@ fn safe_access_link<'a>(
                         if !matches!(receiver, Some(Type::Param { id, .. }) if id == returned)));
     if in_place_let && !code.local_initializer && !code.println_argument_call {
         code.reserve_gap();
-        code.reserve_gap();
+        if fallback.is_some() {
+            code.reserve_gap();
+        }
     }
     code.stacked_inline_receiver = !chained
         && matches!(inner_receiver, Expr::Call { function, .. }
@@ -36704,7 +36805,7 @@ fn safe_access_link<'a>(
             if fallback.line() != 0 {
                 code.line(fallback.line());
             }
-            let right = expression(code, facades, fallback)?;
+            let right = elvis_right_expression(code, facades, fallback)?;
             discard(code, &right);
         }
         code.mark(end);
@@ -36927,7 +37028,7 @@ fn safe_access_link<'a>(
         if fallback.line() != 0 {
             code.line(fallback.line());
         }
-        let right = expression(code, facades, fallback)?;
+        let right = elvis_right_expression(code, facades, fallback)?;
         if !right.starts_with('L') && !right.starts_with('[') && !is_nothing(&fallback.ty()) {
             return Err("the sides of an elvis have different types".to_owned());
         }
@@ -37065,7 +37166,7 @@ fn safe_access_link<'a>(
             code.temporary("Ljava/lang/Object;");
         }
     }
-    let right = expression(code, facades, fallback);
+    let right = elvis_right_expression(code, facades, fallback);
     code.free_temporaries(elvis_saved);
     let mut right = right?;
     // A primitive that is the wrapper of the left side's type is boxed to it.
