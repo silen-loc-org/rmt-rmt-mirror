@@ -2210,8 +2210,12 @@ impl<'a> Code<'a> {
         // kotlinc writes the line after an inline call when the next expression or the call
         // instruction marks it, after the value's coercion (derived from kotlinc output:
         // `xs.map { .. } + ys.map { .. }` has the line at `ys`'s load, after `checkcast`).
+        // The `Comparable` cast of a `compareBy` selector's value is the library body's own cast after
+        // the selector's `invoke`, and kotlinc writes the line before it (derived from kotlinc output:
+        // `counts.sortedBy { it.name!!.lowercase() }`, sweep `c08`: `line 101: 22` at the `checkcast`).
         if std::mem::take(&mut self.line_after_expansion)
             && matches!(insn, Insn::Type(op::CHECKCAST, _))
+            && !matches!(&insn, Insn::Type(op::CHECKCAST, class) if class == "java/lang/Comparable")
             && self.line_is_at_end()
             && let Some((_, line)) = self.lines.pop()
         {
@@ -3856,6 +3860,7 @@ impl<'a> Code<'a> {
         // output, probe `k`: `finally` rethrow temporary in slot 0).
         let (insns, locals) = remove_unused_local_variables(insns, locals, self.parameter_end);
         let lines = drop_duplicate_lines(&insns, lines, &self.kept_line_labels);
+        let lines = drop_box_line_repeats(&insns, lines);
         let insns = remove_redundant_nops(insns, &lines, &locals, &handlers);
         let referenced = label_references(&insns, &lines, &handlers, &locals);
         let insns = negate_jumps_over_gotos(insns, &referenced);
@@ -19462,6 +19467,40 @@ fn has_inline_lambda_call(facades: &Module<'_>, expr: &Expr<'_>) -> bool {
 /// The pseudo-opcode of an optional `nop` (`Code::optional_nop`); none is left after `finish`.
 pub const OPTIONAL_NOP: i32 = -2;
 
+/// Drops the entry written after a box's `valueOf` (`move_line_after_box`) when the instruction after it
+/// is a load, a store or a `swap`: the argument of an enclosing inline call (`mapTo`'s receiver), where
+/// kotlinc writes no entry of its own.
+// Derived from kotlinc output: probe `pk` (`listOf('a', 'b').map { it.uppercaseChar() }` in `println`),
+// and sweep programs b23, c04, c36, e06 (the same line as the entry before it).
+fn drop_box_line_repeats(insns: &[Insn], lines: Vec<(usize, u32)>) -> Vec<(usize, u32)> {
+    let mut position: HashMap<usize, usize> = HashMap::new();
+    for (index, insn) in insns.iter().enumerate() {
+        if let Insn::Label(label) = insn {
+            position.insert(*label, index);
+        }
+    }
+    let mut kept: Vec<(usize, u32)> = Vec::with_capacity(lines.len());
+    for (label, line) in lines {
+        let boxed = position.get(&label).is_some_and(|&at| {
+            let before = insns[..at]
+                .iter()
+                .rev()
+                .find(|insn| !matches!(insn, Insn::Label(_)));
+            let after = insns[at..]
+                .iter()
+                .find(|insn| !matches!(insn, Insn::Label(_)));
+            matches!(before, Some(Insn::Method(op::INVOKESTATIC, owner, name, _, _))
+                if name == "valueOf" && matches!(owner.as_str(), "java/lang/Integer" | "java/lang/Long" | "java/lang/Character" | "java/lang/Boolean" | "java/lang/Short" | "java/lang/Byte" | "java/lang/Double" | "java/lang/Float"))
+                && matches!(after, Some(Insn::Var(op::ALOAD, _)) | Some(Insn::Op(op::SWAP)))
+        });
+        if boxed && kept.last().is_some_and(|&(_, last)| last == line) {
+            continue;
+        }
+        kept.push((label, line));
+    }
+    kept
+}
+
 /// Keeps one of two entries of the same line at the same position (only labels between their
 /// labels), the later one: an inline call that ends an inlined lambda writes its line once, as
 /// kotlinc does (`pattern.toRegex().run { BiDiMapping(..) }` of `StringBiDiMappings.regex`).
@@ -22545,10 +22584,20 @@ fn finally_copy<'a>(
     }
 }
 
-/// The line of the closing brace of a `finally` block.
+/// The line of the closing brace of a `finally` block. A `finally` block of one `++`/`--` statement has
+/// no line of its own at its end: kotlinc's copy ends on the statement's line, which is already the
+/// current one, so the jump after the copy writes nothing (derived from kotlinc output, row 15u43q:
+/// `finally { i++ }` in `z22` `firstBig`, and `finally { ++i }`, `finally { i++ }` probes `p2` `b5`, `p1` `a2`).
 fn finally_end(finally: &Expr<'_>) -> u32 {
     match finally {
-        Expr::Block { end_line, .. } => *end_line,
+        Expr::Block {
+            statements,
+            end_line,
+            ..
+        } => match statements.as_slice() {
+            [Statement::Expr(Expr::IncDec { line, .. })] => *line,
+            _ => *end_line,
+        },
         other => other.line(),
     }
 }

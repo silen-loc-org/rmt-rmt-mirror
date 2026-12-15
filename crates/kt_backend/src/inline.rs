@@ -1198,6 +1198,15 @@ pub fn invoke_lambda<'a>(
         .lambda_returns
         .pop()
         .expect("the lambda's return target is pushed");
+    // The end line of a copy's lambda with no value maps through the body's lines while they are swapped in, as
+    // its first line does (derived from kotlinc output, sweep `s15u37i`: `line 23: 49`, where line 17 maps to 23).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/SourceMapper.kt:mapLineNumber
+    let lambda_end = match lambda.body.as_ref() {
+        Expr::Block { end_line, .. } => *end_line,
+        _ => lambda.line,
+    };
+    let end_virt =
+        (copied && value.as_ref().is_ok_and(|v| v == "V")).then(|| code.map_line(lambda_end));
     if copied {
         std::mem::swap(&mut code.body_lines, &mut code.copied_lines);
     }
@@ -1241,10 +1250,6 @@ pub fn invoke_lambda<'a>(
     if receiver {
         code.inline_receivers.remove(&lambda.key);
     }
-    let lambda_end = match lambda.body.as_ref() {
-        Expr::Block { end_line, .. } => *end_line,
-        _ => lambda.line,
-    };
     if value != "V" {
         let middle = code.here();
         code.close_scope(scope, middle);
@@ -1302,7 +1307,7 @@ pub fn invoke_lambda<'a>(
         .is_some_and(|tail| matches!(tail, Expr::Call { function, .. } if function.flags.inline))
         || tail_is_lambda_call(&lambda.body);
     if !returned_to && !discarded && (!copied || ends_inline) {
-        code.line_forced(lambda_end);
+        code.line_forced(end_virt.unwrap_or(lambda_end));
         code.op(op::NOP);
     }
     let middle = code.here();
