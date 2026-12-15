@@ -217,7 +217,78 @@ pub fn class<'a>(
             invisible_annotations: Vec::new(),
         });
     }
-    for property in properties {
+    // kotlinc lowers the declarations in source order, and each lowering registers the SMAP files of its
+    // inline calls (Y08Kt: `initials` registers `_Collections.kt` before the `vowelCount` getter registers
+    // `_Strings.kt`), so the properties and the functions are lowered together, by declaration key.
+    enum Declaration<'p, 'a> {
+        Property(&'p CheckedProperty<'a>),
+        Function(&'p CheckedFunction<'a>),
+    }
+    let mut signatures = Vec::new();
+    let mut overloads = Vec::new();
+    let mut declarations: Vec<((u32, u32), Declaration<'_, '_>)> = properties
+        .iter()
+        .map(|property| {
+            let key = (
+                property
+                    .symbol
+                    .declaration
+                    .map_or(0, |declaration| declaration.line),
+                property
+                    .symbol
+                    .declaration
+                    .map_or(0, |declaration| declaration.order),
+            );
+            (key, Declaration::Property(property))
+        })
+        .chain(functions.iter().map(|function| {
+            let key = (
+                function
+                    .symbol
+                    .declaration
+                    .map_or(0, |declaration| declaration.line),
+                function
+                    .symbol
+                    .declaration
+                    .map_or(0, |declaration| declaration.order),
+            );
+            (key, Declaration::Function(function))
+        }))
+        .collect();
+    declarations.sort_by_key(|(key, _)| *key);
+    for (_, declaration) in declarations {
+        let property = match declaration {
+            Declaration::Property(property) => property,
+            Declaration::Function(function) => {
+                let (method, produced, signature) =
+                    lower_function(function, facades, None, &Fields::default())
+                        .map_err(|error| format!("{}: {error}", function.symbol.name))?;
+                let line = function
+                    .symbol
+                    .declaration
+                    .map_or(0, |declaration| declaration.line);
+                let key = (
+                    line,
+                    function
+                        .symbol
+                        .declaration
+                        .map_or(0, |declaration| declaration.order),
+                );
+                overloads.extend(overload_methods(function, facades, None, facade, &method)?);
+                let mut group = vec![method];
+                let mut function_lambdas = produced;
+                // The lambdas of the default values follow the facade's functions, as the body's do.
+                let mut defaults = default_method_with(function, facades, None, group.first())?;
+                if !defaults.is_empty() {
+                    group.push(defaults.remove(0));
+                    function_lambdas.extend(defaults);
+                }
+                lambda_groups.push((key, function_lambdas));
+                members.push((key, group));
+                signatures.push(signature);
+                continue;
+            }
+        };
         let descriptor = code::descriptor(&property.symbol.ty)?;
         let line = property
             .symbol
@@ -384,36 +455,6 @@ pub fn class<'a>(
             )?];
             members.push((key, group));
         }
-    }
-    let mut signatures = Vec::new();
-    let mut overloads = Vec::new();
-    for function in functions {
-        let (method, produced, signature) =
-            lower_function(function, facades, None, &Fields::default())
-                .map_err(|error| format!("{}: {error}", function.symbol.name))?;
-        let line = function
-            .symbol
-            .declaration
-            .map_or(0, |declaration| declaration.line);
-        let key = (
-            line,
-            function
-                .symbol
-                .declaration
-                .map_or(0, |declaration| declaration.order),
-        );
-        overloads.extend(overload_methods(function, facades, None, facade, &method)?);
-        let mut group = vec![method];
-        let mut function_lambdas = produced;
-        // The lambdas of the default values follow the facade's functions, as the body's do.
-        let mut defaults = default_method_with(function, facades, None, group.first())?;
-        if !defaults.is_empty() {
-            group.push(defaults.remove(0));
-            function_lambdas.extend(defaults);
-        }
-        lambda_groups.push((key, function_lambdas));
-        members.push((key, group));
-        signatures.push(signature);
     }
     members.sort_by_key(|(key, _)| *key);
     methods.extend(members.into_iter().flat_map(|(_, group)| group));

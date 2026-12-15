@@ -8,6 +8,7 @@ use std::rc::Rc;
 use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
 use kt_asm::tree::{CodeNode, Insn, LocalVariableNode, TryCatchNode};
+use kt_front::check::lookup::mutable_type_check;
 use kt_front::fir::{Argument, Capture, Expr, Lambda, LocalId, Statement};
 use kt_front::names::ClassId;
 use kt_front::symbols::{FunctionSymbol, Origin, Owner, ValueParam};
@@ -8210,7 +8211,18 @@ fn expression_inner<'a>(
             // A safe cast to a primitive type is a cast to its wrapper, which is the result (derived from
             // kotlinc output: `s as? Int` is `instanceof java/lang/Integer`, `checkcast java/lang/Integer`
             // or `aconst_null`, as fixture safecastprim15u18 shows).
-            let descriptor = crate::lambda::boxed(&descriptor(target)?);
+            let boxed_target = crate::lambda::boxed(&descriptor(target)?);
+            let class = class_internal_name(target)?;
+            // A mutable collection is tested with `TypeIntrinsics.isMutableX` and cast to its erased `java/util` type
+            // (derived from kotlinc output, probe `target/probe-15u42a6b3baabaaaa/p1`: `x as? MutableList<Int>` on a
+            // parameter is `isMutableList; ifeq; aload; checkcast java/util/List; goto; aconst_null`; the Kotlin source
+            // was not consulted). The cast is left out when the operand already has the erased type (a `List` value).
+            let kotlin_class = match target {
+                Type::Class { id, .. } => Some(id.internal_name()),
+                _ => None,
+            };
+            let mutable = kotlin_class.as_deref().and_then(mutable_cast_method);
+            let mutable_check = kotlin_class.as_deref().and_then(mutable_type_check);
             // A computed operand is evaluated once, into a temporary that both pushes read.
             let temporary = match operand.as_ref() {
                 Expr::GetLocal { .. } => None,
@@ -8224,15 +8236,31 @@ fn expression_inner<'a>(
             let null = code.new_label();
             let end = code.new_label();
             push_safe_operand(code, facades, operand, &temporary)?;
-            code.insn(Insn::Type(op::INSTANCEOF, class_internal_name(target)?));
+            match mutable_check {
+                Some(check) => code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "kotlin/jvm/internal/TypeIntrinsics".to_owned(),
+                    check.to_owned(),
+                    format!("({OBJECT_DESCRIPTOR})Z"),
+                    false,
+                )),
+                None => code.insn(Insn::Type(op::INSTANCEOF, class.clone())),
+            }
             code.insn(Insn::Jump(op::IFEQ, null));
             push_safe_operand(code, facades, operand, &temporary)?;
-            code.insn(Insn::Type(op::CHECKCAST, class_internal_name(target)?));
+            let erased = mutable.map(|(_, erased)| format!("L{erased};"));
+            let operand_is_erased = erased
+                .as_ref()
+                .is_some_and(|erased| descriptor(&operand.ty()).is_ok_and(|d| d == *erased));
+            if !operand_is_erased {
+                let cast = mutable.map_or(class, |(_, erased)| erased.to_owned());
+                code.insn(Insn::Type(op::CHECKCAST, cast));
+            }
             code.insn(Insn::Jump(op::GOTO, end));
             code.mark(null);
             code.op(op::ACONST_NULL);
             code.mark(end);
-            Ok(descriptor)
+            Ok(erased.unwrap_or(boxed_target))
         }
         // `x as Int` after `x is Int` (the operand is a smart cast of an `Any` value): kotlinc casts the unsmart-cast
         // value to the wrapper and unboxes it, without the smart cast's unboxing first. A local is not checked (its
@@ -8264,13 +8292,43 @@ fn expression_inner<'a>(
         Expr::TypeOp {
             operator: kt_front::fir::TypeOperator::As,
             operand,
-            target: Type::Class { id, nullable: false, .. },
+            target: target @ Type::Class { id, nullable, .. },
             ..
         } if mutable_cast_method(&id.internal_name()).is_some() => {
             let Some((method, erased)) = mutable_cast_method(&id.internal_name()) else {
                 unreachable!("guarded above")
             };
             expression(code, facades, operand)?;
+            // A non-null cast of a nullable or platform-typed value checks it first, as the generic cast does
+            // (derived from kotlinc output, sweep `c09`: `aload; ldc "null cannot be cast to non-null type
+            // kotlin.collections.MutableList<kotlin.Int>"; checkNotNull; aload; asMutableList`; the Kotlin source was
+            // not consulted). A local read in place is loaded again after the check, any other value is duplicated.
+            let operand_nullable = !matches!(operand.as_ref(), Expr::GetLocal { .. } | Expr::This { .. })
+                || matches!(operand.ty(), Type::Flexible(..))
+                || is_nullable(&operand.ty());
+            if !*nullable && operand_nullable {
+                let reload = match (operand.as_ref(), code.insns().last()) {
+                    (Expr::GetLocal { .. }, Some(Insn::Var(op::ALOAD, slot))) => Some(*slot),
+                    _ => None,
+                };
+                if reload.is_none() {
+                    code.op(op::DUP);
+                }
+                code.insn(Insn::Ldc(Constant::String(format!(
+                    "null cannot be cast to non-null type {}",
+                    kotlin_name(target, code, facades)?
+                ))));
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "kotlin/jvm/internal/Intrinsics".to_owned(),
+                    "checkNotNull".to_owned(),
+                    "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                    false,
+                ));
+                if let Some(slot) = reload {
+                    code.insn(Insn::Var(op::ALOAD, slot));
+                }
+            }
             code.insn(Insn::Method(
                 op::INVOKESTATIC,
                 "kotlin/jvm/internal/TypeIntrinsics".to_owned(),
@@ -27848,6 +27906,22 @@ fn instance_test<'a>(
         None => {}
     }
     let class = class_internal_name(target)?;
+    // A mutable collection is tested with `TypeIntrinsics.isMutableX`, not `instanceof` (derived from kotlinc output,
+    // probe `target/probe-15u42a6b3baabaaaa/p2`: `x is MutableList<*>` on a read-only `listOf` is `true`).
+    let mutable_check = match target {
+        Type::Class { id, .. } => mutable_type_check(&id.internal_name()),
+        _ => None,
+    };
+    let check = |code: &mut Code<'a>| match mutable_check {
+        Some(method) => code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/TypeIntrinsics".to_owned(),
+            method.to_owned(),
+            format!("({OBJECT_DESCRIPTOR})Z"),
+            false,
+        )),
+        None => code.insn(Insn::Type(op::INSTANCEOF, class.clone())),
+    };
     if is_nullable(target) {
         let non_null = code.new_label();
         let end = code.new_label();
@@ -27857,10 +27931,10 @@ fn instance_test<'a>(
         code.push_int(1);
         code.insn(Insn::Jump(op::GOTO, end));
         code.mark(non_null);
-        code.insn(Insn::Type(op::INSTANCEOF, class));
+        check(code);
         code.mark(end);
     } else {
-        code.insn(Insn::Type(op::INSTANCEOF, class));
+        check(code);
     }
     Ok(())
 }
@@ -36964,6 +37038,14 @@ fn safe_access_link<'a>(
     }
     code.statement_call = false;
     code.inline_only_argument = false;
+    // The let's body ends in an inline call with no lambda (`it.uppercase()`); a nested `let { }` tail has none
+    // (`lambdas15g9n`, `Compression.apply`).
+    let left_let_inline_tail = fallback.is_some()
+        && matches!(&plain, Expr::Call { args, .. } if args.iter().any(|a| {
+            matches!(a, Argument::Value(Expr::Lambda(lambda))
+                if matches!(crate::inline::inline_tail(&lambda.body), Some(Expr::Call { function, args: inner, .. })
+                    if function.flags.inline && !inner.iter().any(|b| matches!(b, Argument::Value(Expr::Lambda(_))))))
+        }));
     let mut result = result?;
     if code.stacked.take().is_some() {
         return Err("a safe access does not use its receiver".to_owned());
@@ -37350,6 +37432,16 @@ fn safe_access_link<'a>(
             result = wanted.to_owned();
             cast_joined = true;
         } else {
+            // A let whose body ends in an inline call (`it.uppercase()`, `it.trim()`) leaves a second `nop` before the
+            // join: the inner expansion's end `nop` and the let's own. A plain let (no elvis) has one, as `plainUpper`.
+            // Derived from kotlinc output: probes `u` (`retUpper`, `argUpper`, `exprUpper`, `exprTrim`), and the
+            // row 15u43aaaaa findings (`localTrim`, `retTrim`).
+            if left_let_inline_tail {
+                code.op(op::NOP);
+                // The join's `dup` starts a line entry of the access's line of its own (`retTrim`, line 10 at `dup`).
+                let join_line = code.map_line(access_line);
+                code.raw_line(join_line);
+            }
             code.op(op::DUP);
             code.insn(Insn::Jump(op::IFNONNULL, end));
         }
