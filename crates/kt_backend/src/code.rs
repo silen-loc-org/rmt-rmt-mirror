@@ -27294,6 +27294,19 @@ fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Res
             code.quiet_tail = false;
             code.boxed_branch = false;
             let pushed = pushed?;
+            // The discarded result of a function value's `invoke` in a branch is popped as its erased `Object`, as a
+            // statement's is (`if (c) bump()` with `bump = { hits++ }`: kotlinc writes `pop` only; derived from kotlinc
+            // output, probe `p2` of row 15u41jdaaa).
+            let pushed = if matches!(other, Expr::Call { function, .. } if !function.flags.inline)
+                && is_function_invoke(other)
+                && !pushed.starts_with(['L', '['])
+                && code.drop_unbox()
+            {
+                code.drop_discarded_result_cast();
+                "Ljava/lang/Object;".to_owned()
+            } else {
+                pushed
+            };
             let pushed = if std::mem::take(&mut code.no_value_expansion) {
                 "V".to_owned()
             } else {
@@ -29686,6 +29699,28 @@ fn unbox_erased_part<'a>(
         || self::descriptor(&expr.ty()).as_deref() != Ok(wanted)
     {
         return Ok(pushed);
+    }
+    // The `value` of a `Map.Entry` of a Java map is a platform value (`V!`), read by its getter: it is checked under
+    // `<get-value>(...)` before the `Number` read (derived from kotlinc output, fixture `mapentry15u39e10a2b2aaaa`:
+    // `dup; ldc "<get-value>(...)"; checkNotNullExpressionValue; checkcast Number; intValue; iadd`). The same as the
+    // `<get-key>` check of `Map.Entry` keys (`platform_entry_locals`).
+    if let Expr::GetProperty {
+        property: kt_front::fir::PropertyTarget::Property(symbol),
+        ..
+    } = expr
+        && symbol.name == "value"
+        && matches!(symbol.ty, Type::Param { .. })
+        && matches!(receiver_entry(expr), Some(id) if code.platform_entry_locals.contains(&id))
+    {
+        code.op(op::DUP);
+        code.insn(Insn::Ldc(Constant::String("<get-value>(...)".to_owned())));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullExpressionValue".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
     }
     crate::lambda::unbox_result(code, wanted)
 }

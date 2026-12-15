@@ -2841,10 +2841,10 @@ fn build_lambda_class<'a>(
     // output (probes `k1`-`k7`, `c3`-`c5`); the upstream rule was not fetched.
     // A Kotlin SAM's method with a primitive result that is not a type parameter keeps the primitive
     // (`test-txdesME(String)Z`, derived from kotlinc output, probe `tag`), as its interface declares it.
-    let sam_primitive = lambda.sam.as_ref().is_some_and(|(_, sam)| {
-        sam.origin != kt_front::symbols::Origin::Java
-            && !crate::lambda::returns_type_parameter(&sam.return_type)
-    });
+    let sam_primitive = lambda
+        .sam
+        .as_ref()
+        .is_some_and(|(_, sam)| !crate::lambda::returns_type_parameter(&sam.return_type));
     let return_descriptor = match &ret {
         Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => "V".to_owned(),
         _ if sam_primitive && lambda_return(&ret)?.len() == 1 => lambda_return(&ret)?,
@@ -3043,7 +3043,23 @@ fn build_lambda_class<'a>(
     }
     // A lambda over value classes has the mangled `invoke` of the underlying values (`invoke-0_IN3yc`),
     // which its bridge unboxes the arguments for and boxes the result of.
-    let mangled = crate::mangle::suffix(parameters.iter(), &ret);
+    // A Java SAM's parameter is a platform type (`Flexible`); its lower bound is the value class (derived from kotlinc
+    // output, probe `target/probe-15u35g2bcaba`: `compare-3l-vTnI`).
+    let plain_parameters: Vec<Type> = parameters
+        .iter()
+        .map(|ty| match ty {
+            // A platform type is nullable for the mangling (`LTag?;`, probe `target/probe-15u35g2bcaba`).
+            Type::Flexible(lower, _) => {
+                let mut plain = lower.as_ref().clone();
+                if let Type::Class { nullable, .. } = &mut plain {
+                    *nullable = true;
+                }
+                plain
+            }
+            other => other.clone(),
+        })
+        .collect();
+    let mangled = crate::mangle::suffix(plain_parameters.iter(), &ret);
     let value = mangled.is_some();
     if let Some(suffix) = &mangled {
         // A SAM conversion's method is the SAM's name, mangled (`make-2lwTowY`, row 15u40c5a). A SAM whose own
@@ -3057,7 +3073,7 @@ fn build_lambda_class<'a>(
         };
         invoke.signature = None;
         let same_method = lambda.sam.is_some() && sam_mangled && erased == method_descriptor;
-        let unboxed: Vec<Option<String>> = parameters
+        let unboxed: Vec<Option<String>> = plain_parameters
             .iter()
             .map(|ty| match ty {
                 Type::Class {

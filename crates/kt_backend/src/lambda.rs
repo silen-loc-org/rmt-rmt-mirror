@@ -938,6 +938,8 @@ fn lambda_with<'a>(
                 // indy of the lambda's body (derived from kotlinc output, probe `d16` / fixture `samvc15u35g2bca`).
                 code::is_any_value_class(input)
                     && (lambda.sam_in_projection || !code::is_primitive_value_class(input))
+                    // A reference value class is a class of its own (`value_sam_input`), not the wrapper below.
+                    && code::is_primitive_value_class(input)
                     && sam.origin == kt_front::symbols::Origin::Java
             })
         })
@@ -1127,11 +1129,10 @@ fn lambda_with<'a>(
     // (`test-txdesME(String)Z`) and a bridge that unboxes the argument (`checkcast Tag; unbox-impl`). Derived from
     // kotlinc output, probes `target/probe-15u40e1b1/tag` and `tagpred`; upstream: `getTypeAdaptationConstraint`
     // (CONFLICT for an inline class over a non-null reference), so `LambdaMetafactory` cannot adapt it.
-    let value_sam_input = lambda
-        .sam
-        .as_ref()
-        .is_some_and(|(_, sam)| sam.origin != kt_front::symbols::Origin::Java)
-        && params.iter().any(value_conflict);
+    let value_sam_input = params.iter().any(|ty| match ty {
+        kt_front::types::Type::Flexible(lower, _) => value_conflict(lower),
+        other => value_conflict(other),
+    });
     // A Kotlin SAM whose result is `kotlin.Result` (`fun interface H { fun handle(x: Int): Result<String> }`) is a class
     // too: kotlinc writes `$main$h$1` with `INSTANCE` and the mangled method (`handle-IoAF18A`), not an `invokedynamic`
     // (derived from kotlinc output, probe `target/probe-15u35g2ba/p3.kt`; sweep `d40`, `s15u39e10a2b1`).
