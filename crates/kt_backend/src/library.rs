@@ -208,6 +208,8 @@ pub struct InlinedClass<'a> {
     /// The class and method of the caller that the copy is enclosed by, with the method's descriptor.
     pub owner: String,
     pub method: String,
+    /// The method the copy's name is built from, when it differs from `method` (a copy inside an inlined lambda's body).
+    pub name_method: String,
     /// The JVM enclosing method of the copy when it differs from `method` (a copy made by a property
     /// initializer is enclosed by the constructor).
     pub enclosing: Option<String>,
@@ -434,6 +436,17 @@ fn copy_captured_lambdas<'a>(
                         .initializer_copy
                         .as_ref()
                         .map_or_else(|| code.function_name.clone(), |(prefix, _)| prefix.clone()),
+                    // A copy inside an inlined lambda's body is named after that lambda (`MainKt$main$lambda$1$$inlined$sortedBy$1`),
+                    // and still enclosed by the method (`EnclosingMethod: MainKt.main`). Derived from kotlinc output, probe `inlam15u35g2bc`.
+                    name_method: code.initializer_copy.as_ref().map_or_else(
+                        || {
+                            code.lambda_scope.last().map_or_else(
+                                || code.function_name.clone(),
+                                |(base, _)| base.clone(),
+                            )
+                        },
+                        |(prefix, _)| prefix.clone(),
+                    ),
                     enclosing: code
                         .initializer_copy
                         .as_ref()

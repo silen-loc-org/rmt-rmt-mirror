@@ -2108,7 +2108,7 @@ impl<'a> Module<'a> {
     /// Records a copy of a library's anonymous class for an inline body, named `Owner$f$$inlined$fn$N`
     /// as kotlinc names it, and returns the name.
     pub fn add_inlined(&self, class: crate::library::InlinedClass<'a>) -> String {
-        let name = self.inlined_name(&class.owner, &class.method, &class.callee);
+        let name = self.inlined_name(&class.owner, &class.name_method, &class.callee);
         let mut class = class;
         class.name = name.clone();
         self.inlined.borrow_mut().push(class);

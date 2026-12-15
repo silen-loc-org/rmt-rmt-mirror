@@ -721,6 +721,11 @@ pub struct Code<'a> {
     pub(crate) safe_statement: bool,
     /// Whether the safe access lowered next is a safe inline call that is a statement, with no elvis.
     pub(crate) safe_drop: bool,
+    /// Whether the safe read lowered next is an underlying read of a value class over a chain link (`e?.id?.seq`), whose
+    /// receiver link leaves its value raw (`raw_link_out`). Taken by `safe_access_link`.
+    pub(crate) raw_chain_consumer: bool,
+    /// Whether the chain link lowered next leaves its value raw, as the underlying read after it takes the primitive.
+    pub(crate) raw_link_out: bool,
     /// Whether the call being lowered is the value of a statement, whose value is discarded.
     pub(crate) call_discarded: bool,
     /// Whether the inline call lowered next is the argument of `println` (`println(b?.let { })`), set from `println_call`.
@@ -832,6 +837,9 @@ pub struct Code<'a> {
     pub(crate) quiet_when: bool,
     /// Set by `when_branch` for a block branch of a `quiet_when`, read by `branch`.
     pub(crate) branch_quiet: bool,
+    /// Set by `when_expression` for the `else` branch, or the last check that falls into the end: a bare safe inline
+    /// call there keeps its null-path `nop`, as no `goto` follows it (derived from kotlinc output, probe `p1`, row 15u41jabb).
+    pub(crate) branch_last: bool,
     /// Set by `branch` for the last statement of a quiet block branch, when that statement is a safe call; taken by
     /// `safe_access_link`, which then writes no null-path `nop` (derived from kotlinc output, probes `e19`, `p2`, `p4`).
     pub(crate) quiet_tail: bool,
@@ -9366,7 +9374,12 @@ fn expression_inner<'a>(
             ty,
             line,
             ..
-        } => safe_property_with(code, facades, property, receiver, ty, *line, None),
+        } => {
+            code.raw_chain_consumer = raw_underlying_read(property, receiver);
+            let result = safe_property_with(code, facades, property, receiver, ty, *line, None);
+            code.raw_chain_consumer = false;
+            result
+        }
         // A nullable value class over a reference (`Sku?` is its `String`) whose elvis is another reference type
         // (`v ?: "n"` of `Any`) is boxed on the non-null path before the join (row 15u40f2).
         Expr::Elvis { left, right, ty, .. } if elvis_boxes_left(left, right, ty) => {
@@ -24354,6 +24367,7 @@ pub(crate) fn when_branch<'a>(
             }
         );
     }
+    let last_branch = std::mem::take(&mut code.branch_last);
     match result {
         Some(descriptor) => {
             // A smart cast of a value to a subtype, whose branch value is the `when`'s declared supertype (`is O.S -> first`
@@ -24482,7 +24496,11 @@ pub(crate) fn when_branch<'a>(
         }
         None => {
             code.if_branch = matches!(body, Expr::Block { .. });
-            code.branch_quiet = code.quiet_when && matches!(body, Expr::Block { .. });
+            // A bare safe inline call followed by a `goto` is quiet too: its null path has no `nop` (probe `p1`, row 15u41jabb).
+            code.branch_quiet = code.quiet_when
+                && (matches!(body, Expr::Block { .. })
+                    || (!last_branch
+                        && matches!(body, Expr::Call { safe: true, function, .. } if function.flags.inline)));
             let lowered = branch(code, facades, body);
             code.if_branch = false;
             code.branch_quiet = false;
@@ -24579,8 +24597,10 @@ fn conditional_when<'a>(
         if let Some(start) = reads_local_first(&branch.body) {
             code.line(start);
         }
-        when_branch(code, facades, &branch.body, result)?;
         let falls_into_end = else_index.is_none() && Some(index) == last_check && !exhaustive;
+        code.branch_last = falls_into_end;
+        when_branch(code, facades, &branch.body, result)?;
+        code.branch_last = false;
         if !ends_with_return(&branch.body)
             && !ends_with_nothing_exception(&branch.body)
             && !falls_into_end
@@ -24595,7 +24615,9 @@ fn conditional_when<'a>(
             if !matches!(branches[index].body, Expr::Block { .. }) {
                 code.line(branches[index].line);
             }
+            code.branch_last = true;
             when_branch(code, facades, &branches[index].body, result)?;
+            code.branch_last = false;
         }
         None if exhaustive => {
             const NO_WHEN_BRANCH: &str = "kotlin/NoWhenBranchMatchedException";
@@ -25386,9 +25408,9 @@ fn int_when<'a>(
             code.load("I", slot);
         }
         mark_subject(code, true);
-        if !matches!(branches[index].body, Expr::Block { .. }) {
-            code.line(branches[index].line);
-        }
+        // The branch's line is marked at its compare, for a block branch too: kotlinc's entry is at the constant
+        // (`line 13: 1` at `iconst_1` of `when (k) { 1 -> { t = 7 } }`, probe `p3`, row 15u41jabb).
+        code.line(branches[index].line);
         if value == 0 {
             code.insn(Insn::Jump(op::IFNE, else_label));
         } else {
@@ -25405,14 +25427,18 @@ fn int_when<'a>(
                 if !matches!(branches[else_at].body, Expr::Block { .. }) {
                     when_entry_line(code, result, &branches[else_at], else_at > 0);
                 }
+                code.branch_last = true;
                 when_branch(code, facades, &branches[else_at].body, result)?;
+                code.branch_last = false;
                 code.mark(end);
             }
             None => code.mark(else_label),
         }
     } else if let Some(index) = else_index {
         code.line(branches[index].line);
+        code.branch_last = true;
         when_branch(code, facades, &branches[index].body, result)?;
+        code.branch_last = false;
     }
     Ok(())
 }
@@ -25767,8 +25793,10 @@ fn instance_when<'a>(
             code.insn(Insn::Jump(op::GOTO, next));
             code.mark(body);
         }
-        when_branch(code, facades, &branch.body, result)?;
         let falls_into_end = else_index.is_none() && Some(index) == last_check && !exhaustive;
+        code.branch_last = falls_into_end;
+        when_branch(code, facades, &branch.body, result)?;
+        code.branch_last = false;
         if !ends_with_return(&branch.body)
             && !ends_with_nothing_exception(&branch.body)
             && !falls_into_end
@@ -25790,7 +25818,9 @@ fn instance_when<'a>(
             if result.is_none() && is_unit_object(&branches[index].body) {
                 code.op(op::NOP);
             } else {
+                code.branch_last = true;
                 when_branch(code, facades, &branches[index].body, result)?;
+                code.branch_last = false;
             }
         }
         None if exhaustive => {
@@ -27125,6 +27155,11 @@ fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Res
             }
             code.statement_call = boxed;
             code.boxed_branch = boxed;
+            // A safe inline call that is a bare branch (`is X -> o?.let { }`) is discarded where it is, as a statement
+            // is (`safe_call_with`): its null path pops the receiver and writes no `Unit` (probe `p1`, row 15u41jabb).
+            code.safe_statement =
+                matches!(other, Expr::Call { safe: true, function, .. } if function.flags.inline);
+            code.quiet_tail = std::mem::take(&mut code.branch_quiet);
             // The value of a branch that is a statement is discarded, as an inline call's value is (row 15r44c).
             code.call_discarded = true;
             // A postfix increment that is the whole branch (`while (i < n) i++`) is a statement: its value is
@@ -27137,6 +27172,8 @@ fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Res
             code.statement_increment = false;
             code.call_discarded = false;
             code.statement_call = false;
+            code.safe_statement = false;
+            code.quiet_tail = false;
             code.boxed_branch = false;
             let pushed = pushed?;
             let pushed = if std::mem::take(&mut code.no_value_expansion) {
@@ -36740,6 +36777,39 @@ fn reads_again(body: &Expr<'_>, receiver: &Expr<'_>) -> bool {
     }
 }
 
+/// Whether a safe-call receiver is a link of a chain (a safe call or safe read, through smart casts).
+fn is_chain_link(receiver: &Expr<'_>) -> bool {
+    let mut link = receiver;
+    while let Expr::TypeOp {
+        operator: kt_front::fir::TypeOperator::SmartCast,
+        operand,
+        ..
+    } = link
+    {
+        link = operand;
+    }
+    matches!(
+        link,
+        Expr::Call { safe: true, .. } | Expr::GetProperty { safe: true, .. }
+    )
+}
+
+/// Whether a safe read is the underlying property of a value class over a primitive, of a chain link (`e?.id?.seq`):
+/// the link before it leaves its value raw. Derived from kotlinc output (`s15u39e10a2b1n`).
+fn raw_underlying_read(property: &kt_front::fir::PropertyTarget<'_>, receiver: &Expr<'_>) -> bool {
+    let kt_front::fir::PropertyTarget::Property(symbol) = property else {
+        return false;
+    };
+    let Owner::Class(class) = &symbol.owner else {
+        return false;
+    };
+    symbol.constructor_parameter.is_some()
+        && is_chain_link(receiver)
+        && is_module_value_class(&receiver.ty())
+        && value_class_underlying(class)
+            .is_some_and(|underlying| !underlying.starts_with('L') && !underlying.starts_with('['))
+}
+
 fn safe_access_link<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -36756,6 +36826,10 @@ fn safe_access_link<'a>(
     // the next link, as kotlinc folds the chain.
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt
     let quiet_tail = std::mem::take(&mut code.quiet_tail);
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt
+    // (derived from kotlinc output, probe `e?.id?.seq`: the inner link's value is never boxed, the underlying read takes it raw).
+    let raw_consumer = std::mem::take(&mut code.raw_chain_consumer);
+    let raw_out = std::mem::take(&mut code.raw_link_out);
     let chain_null = code.chain_null.take();
     let chain_builder = std::mem::take(&mut code.chain_builder);
     let chain_elvis = std::mem::take(&mut code.chain_elvis);
@@ -36995,7 +37069,9 @@ fn safe_access_link<'a>(
         }
         other => other,
     };
+    code.raw_link_out = raw_consumer && is_chain_link(receiver);
     let receiver_descriptor = expression(code, facades, receiver_call);
+    code.raw_link_out = false;
     code.chain_builder = false;
     code.initializer_expansion = false;
     code.link_temp_request = false;
@@ -37205,7 +37281,11 @@ fn safe_access_link<'a>(
         }
         // The value of a link of a chain is a non-null reference when its declared type is a non-null value class over
         // one: only the receiver's own test is kept (derived from kotlinc output, row 15u39e10i9b2a).
-        if !(chained && receiver_descriptor.starts_with('L') && declared_non_null_value_link(link))
+        // A raw receiver (the underlying value of a link read by an underlying read) is non-null as its box is.
+        let raw_receiver = raw_consumer && is_chain_link(receiver);
+        if !(chained
+            && (receiver_descriptor.starts_with('L') || raw_receiver)
+            && declared_non_null_value_link(link))
         {
             code.op(op::DUP);
             code.insn(Insn::Jump(op::IFNULL, null));
@@ -37407,7 +37487,12 @@ fn safe_access_link<'a>(
         // on, not a box: kotlinc keeps the `getEmail` result in a `String?` temporary (probe `p15`, row 15u39e10i9b3).
         // A value class over a primitive is boxed by its `box-impl` (`e?.id` of `EventId` over `Long`), not by the
         // wrapper (derived from kotlinc output, probe `p40`).
-        let result = if nullable_reference_value_class(&plain.ty(), &result) {
+        // A link whose consumer is an underlying read of its value class keeps the primitive raw (`e?.id?.seq`: no `box-impl`,
+        // `unbox-impl`, derived from kotlinc output, `s15u39e10a2b1n`).
+        let raw_value = raw_out
+            && !result.starts_with('L')
+            && matches!(plain.ty(), Type::Class { id, .. } if value_class_underlying(&id).as_deref() == Some(result.as_str()));
+        let result = if raw_value || nullable_reference_value_class(&plain.ty(), &result) {
             result
         } else {
             box_for(code, &result, &plain.ty())
