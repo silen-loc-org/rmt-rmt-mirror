@@ -705,6 +705,9 @@ pub struct Code<'a> {
     pub(crate) as_statement: bool,
     /// Whether the safe access lowered next is the left side of an elvis statement.
     pub(crate) safe_discard: bool,
+    /// The supertype an elvis of a safe call is coerced to, when it is returned as that supertype: each branch is cast
+    /// on its own path (row 15u41e5). Taken by the safe access it is set for; unused, the caller casts the value.
+    pub(crate) safe_elvis_cast: Option<String>,
     /// Whether the call lowered next is a safe inline call (`x?.let { }`) that is a statement.
     pub(crate) safe_statement: bool,
     /// Whether the safe access lowered next is a safe inline call that is a statement, with no elvis.
@@ -6576,6 +6579,14 @@ fn expression_inner<'a>(
             let field = code.backing_field.clone().expect("checked by the guard");
             backing_field_load(code, &field)
         }
+        // A value class over a primitive that a lambda parameter holds is read as its box in a string template part
+        // (`StringBuilder.append(Object)`, not unboxed; derived from kotlinc output, probe `s15u40e4`: `"v=$it"`).
+        Expr::GetLocal { .. }
+            if code.template_part == std::ptr::from_ref(expr) as usize
+                && lambda_box_local(code, expr).is_some() =>
+        {
+            Ok(push_lambda_box(code, expr))
+        }
         Expr::GetLocal { id, .. } => load_local(code, *id),
         Expr::Call {
             function,
@@ -8153,6 +8164,123 @@ fn expression_inner<'a>(
             code.mark(different);
             code.push_int(0);
             code.mark(end);
+            Ok("Z".to_owned())
+        }
+        // `==` of two lambda parameters of a value class over a primitive: `Intrinsics.areEqual` of the two boxes
+        // (derived from kotlinc output, probe `s15u40e4`: `main$lambda$1(Qty, Qty)`: `aload_0; aload_1; areEqual`).
+        Expr::Equality {
+            operator: kt_front::fir::EqualityOperator::Equals,
+            left,
+            right,
+            ..
+        } if lambda_box_local(code, left).is_some() && lambda_box_local(code, right).is_some() => {
+            push_lambda_box(code, left);
+            push_lambda_box(code, right);
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "areEqual".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/Object;)Z".to_owned(),
+                false,
+            ));
+            Ok("Z".to_owned())
+        }
+        // `box == Qty(3)` with the box a lambda parameter: the right side's underlying value goes to a temporary
+        // first, then the box is null-checked (`dup; ifnonnull; pop; iconst_0`) and unboxed for `equals-impl0`
+        // (derived from kotlinc output, probe `s15u40e4`: `main$lambda$0(Qty)`: `iconst_3; constructor-impl; istore_1;
+        // aload_0; dup; ifnonnull; pop; iconst_0; goto; unbox-impl; iload_1; equals-impl0`).
+        Expr::Equality {
+            operator: kt_front::fir::EqualityOperator::Equals,
+            left,
+            right,
+            ..
+        } if lambda_box_local(code, left).is_some()
+            && lambda_box_local(code, right).is_none()
+            && module_primitive_equality(left, right).is_some() =>
+        {
+            let (class, underlying) = module_primitive_equality(left, right).unwrap_or_default();
+            // A local on the right is read after the null check (no temporary: `iload_1` after `ifnonnull`, derived
+            // from kotlinc output, probe `s15u40e4`); any other right side is computed first into a temporary.
+            let stable_right = matches!(right.as_ref(), Expr::GetLocal { .. });
+            let temporary = if stable_right {
+                None
+            } else {
+                let pushed = expression(code, facades, right)?;
+                if pushed != underlying {
+                    return Err(format!(
+                        "line {}: a `==` of a lambda's value class box and a {pushed} is not lowered yet (row 15u40e4)",
+                        right.line()
+                    ));
+                }
+                let temporary = code.temporary(&underlying);
+                code.store(&underlying, temporary);
+                Some(temporary)
+            };
+            push_lambda_box(code, left);
+            let present = code.new_label();
+            let end = code.new_label();
+            code.op(op::DUP);
+            code.insn(Insn::Jump(op::IFNONNULL, present));
+            code.op(op::POP);
+            code.push_int(0);
+            code.insn(Insn::Jump(op::GOTO, end));
+            code.mark(present);
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                class.clone(),
+                "unbox-impl".to_owned(),
+                format!("(){underlying}"),
+                false,
+            ));
+            match temporary {
+                Some(slot) => code.load(&underlying, slot),
+                None => {
+                    let pushed = expression(code, facades, right)?;
+                    if pushed != underlying {
+                        return Err(format!(
+                            "line {}: a `==` of a lambda's value class box and a {pushed} is not lowered yet (row 15u40e4)",
+                            right.line()
+                        ));
+                    }
+                }
+            }
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                class,
+                "equals-impl0".to_owned(),
+                format!("({underlying}{underlying})Z"),
+                false,
+            ));
+            code.mark(end);
+            Ok("Z".to_owned())
+        }
+        // `Qty(3) == box` with the box a lambda parameter: `equals-impl(I, Object)` of the underlying value and the box
+        // (derived from kotlinc output, probe `s15u40e4`: `iconst_3; constructor-impl; aload_0; equals-impl`).
+        Expr::Equality {
+            operator: kt_front::fir::EqualityOperator::Equals,
+            left,
+            right,
+            ..
+        } if lambda_box_local(code, right).is_some()
+            && lambda_box_local(code, left).is_none()
+            && module_primitive_equality(left, right).is_some() =>
+        {
+            let (class, underlying) = module_primitive_equality(left, right).unwrap_or_default();
+            let pushed = expression(code, facades, left)?;
+            if pushed != underlying {
+                return Err(format!(
+                    "line {}: a `==` of a {pushed} and a lambda's value class box is not lowered yet (row 15u40e4)",
+                    left.line()
+                ));
+            }
+            push_lambda_box(code, right);
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                class,
+                "equals-impl".to_owned(),
+                format!("({underlying}Ljava/lang/Object;)Z"),
+                false,
+            ));
             Ok("Z".to_owned())
         }
         // `a == b` of two values of a value class of the module over a primitive is `equals-impl0` on their
@@ -10119,6 +10247,20 @@ fn expression_inner<'a>(
                             code.boxed_store = false;
                             lowered?
                         }
+                        // A platform local returned for a non-null primitive is kept as its wrapper (`Integer`), checked
+                        // and unboxed below, not unboxed at its load (derived from kotlinc output, probe `platret15u42a4`).
+                        _ if wanted_return.as_deref().is_some_and(|wanted| matches!(wanted, "I" | "J"))
+                            && code.returns_non_null
+                            && !code.is_lambda
+                            && code.frames.is_empty()
+                            && matches!(value.as_ref(), Expr::GetLocal { id, .. } if !code.var_locals.contains(id))
+                            && matches!(value.ty(), Type::Flexible(..)) =>
+                        {
+                            code.keep_platform_wrapper = true;
+                            let lowered = expression(code, facades, value);
+                            code.keep_platform_wrapper = false;
+                            lowered?
+                        }
                         _ => expression(code, facades, value)?,
                     };
                     // A non-null `kotlin.Result` returned from a function that does not return `Result` is boxed by its
@@ -10144,7 +10286,17 @@ fn expression_inner<'a>(
                         && descriptor == crate::lambda::boxed(wanted)
                         && matches!(value.ty(), Type::Flexible(..))
                     {
-                        descriptor = unbox_platform_operand(code, descriptor, value, wanted, true)?;
+                        // A platform local returned for a primitive result is checked with `checkNotNull` before its
+                        // load, then unboxed with no check of its own (`val node = q.poll(); return node`, `Int!`:
+                        // `aload_1; checkNotNull(Object); aload_1; intValue; ireturn`; derived from kotlinc output,
+                        // probe `platret15u42a4`).
+                        // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/TypeOperatorLowering.kt:IMPLICIT_NOTNULL
+                        // A `var` local is not checked (`var v = ai(n); v = 7; return v` has no check, probe fixture platop15r35aq8x).
+                        let local = matches!(value.as_ref(), Expr::GetLocal { id, .. } if !code.var_locals.contains(id));
+                        if local && code.returns_non_null && !code.is_lambda && code.frames.is_empty() {
+                            check_platform_slot(code);
+                        }
+                        descriptor = unbox_platform_operand(code, descriptor, value, wanted, !local)?;
                     }
                     if try_return {
                         code.free_temporaries(saved);
@@ -10672,7 +10824,7 @@ fn template<'a>(
         if value_class_part_to_string(code, single, &descriptor) {
             return Ok("Ljava/lang/String;".to_owned());
         }
-        if !is_boxed_nullable_primitive(&single.ty()) {
+        if !is_boxed_nullable_primitive(&single.ty()) && lambda_box_local(code, single).is_none() {
             refuse_module_value_class(single)?;
         }
         // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmStringConcatenationLowering.kt:normalizeArgument
@@ -10761,7 +10913,8 @@ fn template<'a>(
                     changed_line = true;
                 }
                 // A nullable value class over a primitive is appended as its box, with no cast (row 15u39e12d2).
-                let boxed_part = is_boxed_nullable_primitive(&other.ty());
+                let lambda_box = lambda_box_local(code, other).is_some();
+                let boxed_part = is_boxed_nullable_primitive(&other.ty()) || lambda_box;
                 if boxed_part {
                     code.template_part = std::ptr::from_ref(other) as usize;
                 }
@@ -10783,7 +10936,7 @@ fn template<'a>(
                 let value_class_string = value_class_part_to_string(code, other, &descriptor);
                 if value_class_string {
                     descriptor = OBJECT_DESCRIPTOR.to_owned();
-                } else if !is_boxed_nullable_primitive(&other.ty()) {
+                } else if !is_boxed_nullable_primitive(&other.ty()) && !lambda_box {
                     // A nullable value class over a primitive is already its box: appended as an `Object`, its
                     // `toString()` runs (derived from kotlinc output, probe t62b: `get; append(Object)`).
                     refuse_module_value_class(other)?;
@@ -24501,6 +24654,24 @@ pub fn expression_returning<'a>(
     {
         return elvis_value(code, facades, left, right, wanted, &own, None);
     }
+    // An elvis of a safe call returned as a supertype of its own class: the safe access casts each branch on its own path,
+    // as kotlinc does (row 15u41e5). Only the plain access takes the flag; any other lowering leaves the cast to the caller.
+    if let Expr::Elvis {
+        left, right, ty, ..
+    } = expr
+        && wanted.starts_with('L')
+        && wanted != OBJECT_DESCRIPTOR
+        && let Expr::Call { safe: true, .. } = left.as_ref()
+        && let Ok(own) = descriptor(ty)
+        && own.starts_with('L')
+        && own != wanted
+        && !elvis_boxes_left(left, right, ty)
+    {
+        code.safe_elvis_cast = Some(wanted.to_owned());
+        let lowered = expression(code, facades, expr);
+        code.safe_elvis_cast = None;
+        return lowered;
+    }
     // An elvis of a nullable primitive box (`it.score ?: -1` of `Int?`) returned as a reference supertype (a `Comparable`
     // selector result) keeps each branch a reference: the box is cast on its path, the right value is boxed and cast
     // after its computation (derived from kotlinc output, fixture cmpsel15u43c: `dup; ifnull; checkcast Comparable;
@@ -26037,6 +26208,24 @@ fn jump<'a>(
                 (Cmp::Greater, false) | (Cmp::LessOrEqual, true) => op::IFLE,
             };
             code.insn(Insn::Jump(opcode, label));
+            Ok(())
+        }
+        // `==` with a lambda parameter's box as an operand is its value (see `expression`), then `ifne`/`ifeq`
+        // (derived from kotlinc output, probe `s15u40e4`: `equals-impl0` on the boxes' values, `ifeq`).
+        Expr::Equality {
+            operator: Eq::Equals,
+            left,
+            right,
+            ..
+        } if (lambda_box_local(code, left).is_some()
+            || lambda_box_local(code, right).is_some())
+            && module_primitive_equality(left, right).is_some() =>
+        {
+            expression(code, facades, condition)?;
+            code.insn(Insn::Jump(
+                if when_true { op::IFNE } else { op::IFEQ },
+                label,
+            ));
             Ok(())
         }
         // `a == b` of two values of a value class of the module over a primitive: `equals-impl0`, then `ifne`/`ifeq`
@@ -34663,6 +34852,7 @@ fn safe_access_link<'a>(
     let builder_access = std::mem::take(&mut code.safe_builder_access);
     // The left side of an elvis statement is discarded, and its right side runs on the null path.
     let discarding = std::mem::take(&mut code.safe_discard) && fallback.is_some();
+    let elvis_cast = std::mem::take(&mut code.safe_elvis_cast);
     let dropping = std::mem::take(&mut code.safe_drop) && fallback.is_none();
     let receiver_start = expr_start_line(receiver);
     // A safe access on a line of its own (`r.header("h")\n?.let { }`): the line entries between the
@@ -35524,6 +35714,7 @@ fn safe_access_link<'a>(
     // Nor is a local known not to be null (`out?.let { t } ?: ""` with a checked `t: String`).
     let mut never_null =
         code.top_is_new_object() || is_unit(&plain.ty()) || code.top_is_non_null_local();
+    let mut cast_joined = false;
     // A wrapper result with a primitive right side (`s?.toDoubleOrNull() ?: 1.0`) is unboxed where it is
     // not null, and the elvis is primitive: `dup; ifnull null; doubleValue; goto end` (derived from
     // kotlinc output, `Header.findQValue`).
@@ -35573,8 +35764,28 @@ fn safe_access_link<'a>(
         code.insn(Insn::Jump(op::GOTO, end));
         result = wanted;
     } else if (result.starts_with('L') || result.starts_with('[')) && !never_null {
-        code.op(op::DUP);
-        code.insn(Insn::Jump(op::IFNONNULL, end));
+        // An elvis returned as a supertype of its own class (`CharSequence` for a `String`) casts the value on its
+        // not-null path, and the right side after its computation, so the join has no cast: `dup; ifnull null;
+        // checkcast; goto end; null: pop; <right>; checkcast` (derived from kotlinc output, fixture elvissafe15u41e5,
+        // `describeAll$lambda$0`: `aload_0; dup; ifnull; invokevirtual toString; dup; ifnull; checkcast CharSequence;
+        // goto; pop; ldc "null"; checkcast CharSequence`).
+        if let Some(wanted) = elvis_cast.as_deref()
+            && wanted.starts_with('L')
+            && wanted != result
+        {
+            code.op(op::DUP);
+            code.insn(Insn::Jump(op::IFNULL, null));
+            code.insn(Insn::Type(
+                op::CHECKCAST,
+                wanted[1..wanted.len() - 1].to_owned(),
+            ));
+            code.insn(Insn::Jump(op::GOTO, end));
+            result = wanted.to_owned();
+            cast_joined = true;
+        } else {
+            code.op(op::DUP);
+            code.insn(Insn::Jump(op::IFNONNULL, end));
+        }
     } else {
         code.insn(Insn::Jump(op::GOTO, end));
     }
@@ -35629,6 +35840,14 @@ fn safe_access_link<'a>(
     // A primitive that is the wrapper of the left side's type is boxed to it.
     if !right.starts_with('L') && crate::lambda::boxed(&right) == result {
         right = crate::lambda::box_value(code, &right);
+    }
+    // The right side is cast to the supertype on its own path (see the not-null path above).
+    if cast_joined && right != result && right.starts_with('L') && !is_nothing(&fallback.ty()) {
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            result[1..result.len() - 1].to_owned(),
+        ));
+        right = result.clone();
     }
     if right != result
         && !(right.starts_with('L') && result.starts_with('L'))
@@ -36393,6 +36612,28 @@ fn store_element<'a>(
         element,
     ));
     Ok(())
+}
+
+/// The slot and descriptor of a value class over a primitive that a lambda parameter holds, read as its box (not
+/// unboxed at each use; `lambda.rs`, `value_class_locals`). `None` for any other expression.
+fn lambda_box_local(code: &Code<'_>, expr: &Expr<'_>) -> Option<(u16, String)> {
+    let Expr::GetLocal { id, .. } = expr else {
+        return None;
+    };
+    if !code.value_class_locals.contains_key(id)
+        || code.shared_locals.contains(id)
+        || code.lateinit_locals.contains(id)
+    {
+        return None;
+    }
+    code.slots.get(id).cloned()
+}
+
+/// Pushes the box of a lambda's value class parameter (see `lambda_box_local`) and returns its descriptor.
+fn push_lambda_box(code: &mut Code<'_>, expr: &Expr<'_>) -> String {
+    let (slot, descriptor) = lambda_box_local(code, expr).unwrap_or_default();
+    code.load(&descriptor, slot);
+    descriptor
 }
 
 pub fn load_local<'a>(code: &mut Code<'a>, id: LocalId) -> Result<String, String> {

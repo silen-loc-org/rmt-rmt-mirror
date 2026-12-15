@@ -760,6 +760,27 @@ fn data_flow(
             });
         }
     }
+    // In the nullability analysis a parameter that `Intrinsics.checkNotNullParameter` checked first (`aload_0;
+    // ldc name; invokestatic`, the method's start) is not null, so a `checkcast` of it and an `instanceof` of its
+    // class fold (derived from kotlinc output: `countNulls(items: Collection<*>)` inlines `items.count { }`, whose
+    // `this is Collection` is `iconst_1`, probe `d11`).
+    if nullability {
+        for window in insns.windows(3) {
+            if let [
+                Insn::Var(op::ALOAD, slot),
+                Insn::Ldc(_),
+                Insn::Method(op::INVOKESTATIC, owner, name, _, _),
+            ] = window
+                && owner == "kotlin/jvm/internal/Intrinsics"
+                && name == "checkNotNullParameter"
+                && let Ok(slot) = usize::try_from(*slot)
+                && let Some(Value::Ty(descriptor)) = initial.get(slot).cloned()
+                && descriptor.starts_with('L')
+            {
+                initial[slot] = Value::NotNull(descriptor);
+            }
+        }
+    }
     let mut frames: Vec<Option<Frame>> = vec![None; n];
     if n == 0 {
         return Some(Vec::new());
