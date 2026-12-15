@@ -252,13 +252,43 @@ fn is_anonymous(internal: &str) -> bool {
 /// is a platform type, so a value class that a comparator's selector takes from it is checked before its property is read
 /// (derived from kotlinc output, fixture `valsel15u43c1`: `counts.keys.sortedBy { it.raw }` writes `box-impl;
 /// checkNotNull` in the copy's `compare`, where `keys` of a `Set<UserId>` local writes nothing).
+/// A call whose result keeps the element type of its receiver (`List<T>` of `Iterable<T>.sortedBy`) keeps the platform
+/// element: `counts.keys.sortedBy { it.raw }.map { it.raw }` checks the `it` of `map` as the `keys` element does
+/// (derived from kotlinc output, sweep `s15u39e10a2b`: `box-impl; checkNotNull` before `Long.valueOf` in `main`).
 fn platform_keys_receiver(receiver: Option<&Expr<'_>>) -> bool {
-    matches!(
-        receiver,
-        Some(Expr::GetProperty { property: kt_front::fir::PropertyTarget::Property(symbol), dispatch: Some(map), .. })
-            if symbol.name == "keys"
+    match receiver {
+        Some(Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            dispatch: Some(map),
+            ..
+        }) => {
+            symbol.name == "keys"
                 && matches!(map.ty(), Type::Class { id, .. } if id.package.starts_with("java.util"))
-    )
+        }
+        Some(Expr::Call {
+            function,
+            dispatch,
+            extension,
+            ..
+        }) if matches!(
+            function.name.as_str(),
+            "sortedBy"
+                | "sortedByDescending"
+                | "sortedWith"
+                | "sorted"
+                | "sortedDescending"
+                | "filter"
+                | "take"
+                | "drop"
+                | "reversed"
+                | "distinct"
+                | "toList"
+        ) =>
+        {
+            platform_keys_receiver(extension.as_deref().or(dispatch.as_deref()))
+        }
+        _ => false,
+    }
 }
 
 /// The first library slot number of the captured locals read by a copy's constructor call, which no
@@ -4389,6 +4419,7 @@ const LIFTED_FUNCTIONS: &[&str] = &[
     "associate",
     "associateBy",
     "filter",
+    "any",
     "find",
     "firstOrNull",
     "forEach",
@@ -4634,6 +4665,8 @@ fn expand_call<'a>(
     let call_discarded = std::mem::take(&mut code.call_discarded);
     let println_argument = std::mem::take(&mut code.println_argument_call);
     let stacked_inline = std::mem::take(&mut code.stacked_inline_receiver);
+    // The comparator of a `sortedWith` on a platform element (`code.platform_comparator_argument`).
+    let platform_argument = std::mem::take(&mut code.platform_comparator_argument);
     let closed_before = code.closed_count();
     let boxed_branch = std::mem::take(&mut code.boxed_branch);
     // An expansion of a library function is nested in the expansion of the caller's inline function too.
@@ -6949,7 +6982,7 @@ fn expand_call<'a>(
         &lambda_slots,
         type_args,
         &capture_aliases,
-        platform_keys_receiver(receiver),
+        platform_keys_receiver(receiver) || platform_argument,
     )?;
     // An `@InlineOnly` body keeps no locals, so the marker of a lambda inlined into it (`require`'s
     // `$i$a$-require-..`, overwritten by its message before any load) is a dead store that kotlinc's
@@ -7674,7 +7707,7 @@ fn expand_call<'a>(
             // `counts.keys.map { it.raw }`: the `it` of `map` over a `Map.keys` receiver is a platform element, so a value
             // class `it` is checked before its property is read (`box-impl; checkNotNull`), as in the selector copies.
             // Derived from kotlinc output, probe `target/probe-15u39e10a2b2a` (fixture `vcmap15u39e10a2b2a`).
-            code.platform_selector = function.name == "map" && platform_keys_receiver(receiver);
+            code.platform_selector = platform_keys_receiver(receiver) || platform_argument;
             let consumed_lambda = inline_lambda(
                 code,
                 facades,

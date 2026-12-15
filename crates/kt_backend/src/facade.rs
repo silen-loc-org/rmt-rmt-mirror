@@ -4562,7 +4562,7 @@ pub(crate) fn nullable_primitive(ty: &kt_front::types::Type) -> bool {
 
 /// Whether a value is read from the class of a reified type parameter (`E::class.java.name`, `E::class.java.getName()`):
 /// its receiver chain ends at a class literal of a type parameter.
-fn platform_on_reified_class(expr: &Expr<'_>) -> bool {
+pub(crate) fn platform_on_reified_class(expr: &Expr<'_>) -> bool {
     match expr {
         Expr::ClassLiteral {
             class: kt_front::types::Type::Param { .. },

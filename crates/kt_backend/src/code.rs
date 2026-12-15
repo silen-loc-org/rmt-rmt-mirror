@@ -731,6 +731,9 @@ pub struct Code<'a> {
     pub(crate) outer_receivers: Vec<(Option<u16>, Option<u32>)>,
     /// The slots of platform-typed locals already checked not null (`check_platform_local`).
     pub(crate) checked_platform_slots: HashSet<i32>,
+    /// The receiver type of the member call whose arguments are being pushed, with the address of its
+    /// function (`push_argument` reads a type parameter's argument from it).
+    pub(crate) argument_receiver: Option<(usize, Type)>,
     /// The parameters of a lambda converted to a Java SAM method, which are platform types though the
     /// front end gives them a non-null type (`check_platform_local`).
     pub(crate) platform_parameters: HashSet<LocalId>,
@@ -740,6 +743,10 @@ pub struct Code<'a> {
     pub(crate) platform_value_locals: HashSet<LocalId>,
     /// Set by an inlined copy's `compare` for the selector it inlines next; consumed by `inline_lambda_body`.
     pub(crate) platform_selector: bool,
+    /// Set while the arguments of a `sortedWith` on a platform element are lowered: the comparator (`compareBy { .. }`)
+    /// is expanded with the element as a platform type, so its selector is checked as the `keys` one is
+    /// (`library::expand_call`, derived from kotlinc output, row 15u43c1a). Taken by that expansion.
+    pub(crate) platform_comparator_argument: bool,
     /// The loop variables of a primitive element of a Java collection (`for (v in arrayList)` over `ArrayList<Int>`),
     /// stored unboxed in a primitive slot; `println` reads them in place (`println`).
     pub(crate) unboxed_loop_locals: HashSet<LocalId>,
@@ -10832,6 +10839,20 @@ fn expression_inner<'a>(
                         if kept && let Some(line) = return_line {
                             code.raw_line(line);
                         }
+                        // A platform value of a reified class returned from a reified function is cast to its
+                        // return class after the check (`inline fun <reified E : Event> record(): String =
+                        // E::class.java.simpleName`: `dup; ldc; checkNotNullExpressionValue; checkcast String`).
+                        // Derived from kotlinc output, sweep `s15u37i10`; same rule as `facade.rs` for expression bodies.
+                        if code.reified_marker
+                            && descriptor != OBJECT_DESCRIPTOR
+                            && descriptor.starts_with('L')
+                            && crate::facade::platform_on_reified_class(value)
+                        {
+                            code.insn(Insn::Type(
+                                op::CHECKCAST,
+                                descriptor[1..descriptor.len() - 1].to_owned(),
+                            ));
+                        }
                     }
                     // A platform local returned for a non-null type is checked with `checkNotNull`
                     // before its load, as a platform local given to a non-null parameter is
@@ -18167,7 +18188,7 @@ pub fn push_argument<'a>(
     if let Some(parameter) = function.params.get(index)
         && let Some(text) = platform_text(value)
         && (pushed.starts_with('L') || pushed.starts_with('['))
-        && !is_nullable(&parameter.ty)
+        && !is_nullable(&receiver_argument_type(code, function, &parameter.ty))
     {
         // A platform value of a Java field or call passed to a non-null parameter is checked, as kotlinc does.
         code.op(op::DUP);
@@ -18179,7 +18200,16 @@ pub fn push_argument<'a>(
             "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
             false,
         ));
-        reified_platform_cast(code, &pushed);
+        // A value passed for a type parameter that the receiver's argument fixes is erased to `Object` there,
+        // so it needs no cast (derived from kotlinc output, sweep `s15u37i10`: `names.add(E::class.java.simpleName)`).
+        let erased_argument = matches!(parameter.ty, Type::Param { .. })
+            && !matches!(
+                receiver_argument_type(code, function, &parameter.ty),
+                Type::Param { .. }
+            );
+        if !erased_argument {
+            reified_platform_cast(code, &pushed);
+        }
     }
     if let Some(parameter) = function.params.get(index) {
         // A primitive passed for a type parameter is boxed, as the erased parameter takes an object;
@@ -18548,6 +18578,41 @@ pub(crate) fn check_platform_local(code: &mut Code<'_>, value: &Expr<'_>, receiv
         return;
     }
     check_platform_slot(code);
+}
+
+/// The type a parameter has at a member call on a receiver of one type argument: a parameter of the
+/// type parameter `E` declared by the receiver's own class (`MutableList<String>.add(element: E)`) is the
+/// receiver's argument (`String`, not null), as kotlinc checks a platform value passed for it.
+/// Derived from kotlinc output (probe `v`, row 15u37i10a: `names.add(c.getName())` with `names: MutableList<String>`
+/// is `dup; ldc "getName(...)"; checkNotNullExpressionValue; invokeinterface List.add`).
+fn receiver_argument_type(code: &Code<'_>, function: &FunctionSymbol<'_>, ty: &Type) -> Type {
+    let Type::Param { .. } = ty else {
+        return ty.clone();
+    };
+    let Some((
+        function_address,
+        Type::Class {
+            id: receiver_id,
+            args,
+            ..
+        },
+    )) = &code.argument_receiver
+    else {
+        return ty.clone();
+    };
+    let Owner::Class(declaring) = &function.owner else {
+        return ty.clone();
+    };
+    match args.as_slice() {
+        [kt_front::types::TypeArg::Type(_, argument)]
+            if *function_address == std::ptr::from_ref(function) as usize
+                && declaring == receiver_id
+                && !is_nullable(argument) =>
+        {
+            argument.clone()
+        }
+        _ => ty.clone(),
+    }
 }
 
 /// Checks the local just loaded (`aload`) with `Intrinsics.checkNotNull`, once per slot.
@@ -21431,7 +21496,12 @@ fn call_member<'a>(
     // The receiver stays on the stack under the arguments, so a `break` or `continue` in them pops it.
     code.jump_stack.push(pushed.clone());
     let reset_before = (code.line_reset_at, code.source_reset_at);
+    // The receiver's type arguments are the substitution of a member's type parameter (`MutableList<String>.add`).
+    let saved_receiver = code
+        .argument_receiver
+        .replace((std::ptr::from_ref(function) as usize, receiver.ty()));
     let mask = arguments_with_lines(code, facades, function, args, call_line, true, true);
+    code.argument_receiver = saved_receiver;
     code.jump_stack.pop();
     let mask = mask?;
     mark_after_inline_receiver(code, receiver, args, call_line);
@@ -22193,7 +22263,11 @@ fn call_static_extension<'a>(
     }
     code.args_after_inline =
         matches!(receiver, Expr::Call { function, .. } if function.flags.inline);
-    let mask = arguments_with_lines(code, facades, function, args, call_line, true, true)?;
+    code.platform_comparator_argument =
+        function.name == "sortedWith" && platform_element_source(receiver);
+    let mask = arguments_with_lines(code, facades, function, args, call_line, true, true);
+    code.platform_comparator_argument = false;
+    let mask = mask?;
     mark_after_inline_receiver(code, receiver, args, call_line);
     let descriptor = function_descriptor(function)?;
     let return_part = descriptor[descriptor
@@ -28431,6 +28505,18 @@ fn platform_receiver<'a>(
     let pushed = expression(code, facades, receiver);
     code.boxed_store = false;
     let pushed = pushed?;
+    // A Java generic read of `E` (`items[i]` of `ArrayList<Int>`, `get` erased to `Object`) is cast to `Number` and read
+    // with `intValue`, as kotlinc does, not cast to the wrapper first. Derived from kotlinc output, sweep
+    // `s15u42a6b3baab` (`plusOne`: `get; checkcast Number; intValue; iconst_1; iadd`) and `s15u42a6b3baaba` (`Box.get`).
+    if java_wrapper
+        && pushed == crate::lambda::boxed(wanted)
+        && matches!(receiver, Expr::Call { function, .. }
+            if matches!(&function.return_type, Type::Flexible(lower, _) if matches!(lower.as_ref(), Type::Param { .. })))
+        && matches!(code.insns.last(), Some(Insn::Type(op::CHECKCAST, class)) if class == "java/lang/Integer")
+    {
+        code.insns.pop();
+        return crate::lambda::unbox_result(code, wanted);
+    }
     if java_wrapper && pushed == crate::lambda::boxed(wanted) {
         return unbox_platform_operand(code, pushed, receiver, wanted, false);
     }
@@ -35580,6 +35666,18 @@ pub fn generic_type_signature(
     scope: &[(TypeParamId, String)],
 ) -> Result<String, String> {
     generic_text(ty, None, scope, MappingMode::Plain)
+}
+
+/// A type argument of a supertype that has type arguments, as a `Signature` attribute writes it: its own
+/// type arguments carry declaration-site wildcards (`GENERIC_ARGUMENT`), the argument itself none.
+/// Derived from kotlinc output (probe `a`, sweep `y14`): `FunctionReferenceImpl` of `(Int) -> (Int) -> Int`
+/// is `Function1<Integer, Function1<-Integer, +Integer>>`.
+pub fn supertype_argument_generic(
+    ty: &Type,
+    scope: &[(TypeParamId, String)],
+    module: &Module<'_>,
+) -> Result<String, String> {
+    generic_text(ty, Some(module), scope, MappingMode::Generic)
 }
 
 /// A supertype in a `Signature` attribute: its generic form in `TypeMappingMode.SUPER_TYPE`, with

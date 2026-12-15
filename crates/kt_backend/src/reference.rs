@@ -278,10 +278,11 @@ pub fn is_library_reference(function: &FunctionSymbol<'_>) -> bool {
     {
         return false;
     }
-    let receiver_ok = function
-        .receiver
-        .as_ref()
-        .is_none_or(|receiver| code::descriptor(receiver).is_ok_and(|d| is_reference(&d)));
+    // A source extension on a primitive receiver (`Int::times3`) is a class too: its `invoke` takes the receiver
+    // unboxed, as the first parameter. Derived from kotlinc output (probe `c`, sweep `y14`).
+    let receiver_ok = function.receiver.as_ref().is_none_or(|receiver| {
+        code::descriptor(receiver).is_ok_and(|d| is_reference(&d) || source_extension)
+    });
     // A Java static method takes primitive parameters too (`Integer::sum`, `(int, int)`), which its class's
     // `invoke` takes as they are and boxes its result. Derived from kotlinc output, `samref15s4i16g`.
     receiver_ok
@@ -2054,7 +2055,7 @@ fn reference_class<'a>(
         }
         None if is_result_generic => {
             invoke_needs_signature = true;
-            code::supertype_generic(class.result_type, class.type_names, Some(facades))?
+            code::supertype_argument_generic(class.result_type, class.type_names, facades)?
         }
         None if raw_result => reference_type(raw_type)?,
         None if invoked_return == "V" => "Lkotlin/Unit;".to_owned(),
