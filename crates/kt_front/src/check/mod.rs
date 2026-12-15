@@ -2628,8 +2628,24 @@ impl<'s, 'a> Checker<'s, 'a> {
                     } else {
                         symbol.visibility
                     };
+                    // A public, protected or internal function's inferred type is approximated to its lower
+                    // bound, whether or not it overrides (`fun g(i: I) = i.get(0)` is `Int`, not `Int!`).
+                    // Kotlin: compiler/fir/providers/src/org/jetbrains/kotlin/fir/types/TypeUtils.kt:visibilityForApproximation
+                    // Derived from kotlinc 2.4.21 output (probe `target/probe-15u42a6b6a/p.kt`, `pGet`, `pSet`).
+                    let flat = crate::session::Session::flatten_flexible(checked.ty());
+                    let flat = if matches!(
+                        visibility,
+                        crate::symbols::Visibility::Public
+                            | crate::symbols::Visibility::Protected
+                            | crate::symbols::Visibility::Internal
+                    ) && is_generic_platform_call(&checked)
+                    {
+                        approximate_flexible(flat)
+                    } else {
+                        flat
+                    };
                     self.approximate_anonymous(
-                        crate::session::Session::flatten_flexible(checked.ty()),
+                        flat,
                         visibility,
                         &checked,
                         symbol.flags.is_override,
@@ -3370,6 +3386,24 @@ fn ends_in_java_to_string(value: &Expr<'_>) -> bool {
         ),
         _ => false,
     }
+}
+
+/// A call whose declared result is a type parameter (`List.get`, `E`), whose platform type is the substituted
+/// argument's: kotlinc approximates an inferred type from it to the lower bound (`fun g(i: I) = i.get(0)` is
+/// `Int`). A boxed Java result declared as such (`Integer.valueOf`) keeps its platform type (kotlinc writes
+/// `Integer` there). Derived from kotlinc 2.4.21 output (probes `target/probe-15u42a6b6a`, `pGet`, `pLocal`,
+/// and `platop15r35aq7`, `a()`).
+pub(crate) fn is_generic_platform_call(expr: &Expr<'_>) -> bool {
+    matches!(
+        expr,
+        Expr::Call { function, .. }
+            if matches!(function.origin, crate::symbols::Origin::Java)
+                && matches!(&function.owner, crate::symbols::Owner::Class(id)
+                    if id.package == "java.util" && id.relative == "ArrayList")
+                && (matches!(&function.return_type, Type::Param { .. })
+                    || matches!(&function.return_type, Type::Flexible(lower, _)
+                        if matches!(lower.as_ref(), Type::Param { .. })))
+    )
 }
 
 /// A type without platform types: each flexible type is its lower bound.

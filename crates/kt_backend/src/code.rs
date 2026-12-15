@@ -16925,6 +16925,17 @@ fn get_property<'a>(
             && facades.has_nullary_method(&java_name, &symbol.name)
         {
             (java_name, symbol.name.clone())
+        } else if symbol.name == "length"
+            && symbol.receiver.is_none()
+            && matches!(symbol.origin, Origin::Source { .. })
+            && matches!(symbol.ty, Type::Class { ref id, .. } if id.internal_name() == "kotlin/Int")
+            && implements_char_sequence(facades, &named.internal_name())
+        {
+            // A source class's `length` is its `CharSequence.length`, which kotlinc calls as the Java
+            // `length()` (the special bridge of the override). Its getter is `getLength()`, called only
+            // through the bridge. Derived from kotlinc output (probe `15u42a6b3` cs).
+            // Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/BuiltinSpecialProperties.kt
+            (java_name, "length".to_owned())
         } else if class.internal_name() == "kotlin/Enum"
             || (class.internal_name().starts_with("kotlin/collections/") && symbol.name == "size")
         {
@@ -16991,6 +17002,23 @@ fn get_property<'a>(
         ));
     }
     Ok(descriptor)
+}
+
+/// Whether a source class of the module implements `kotlin.CharSequence` through its supertypes (`class`
+/// is its JVM name).
+pub(crate) fn implements_char_sequence(facades: &Module<'_>, class: &str) -> bool {
+    let mut pending = vec![class.to_owned()];
+    while let Some(current) = pending.pop() {
+        if current == "kotlin/CharSequence" {
+            return true;
+        }
+        for supertype in facades.direct_supertypes(&current).unwrap_or(&[]) {
+            if let Type::Class { id, .. } = supertype {
+                pending.push(id.internal_name());
+            }
+        }
+    }
+    false
 }
 
 /// The JVM method of a built-in collection property that is not named by its getter.
@@ -20736,6 +20764,16 @@ fn call_member<'a>(
     // calls it). From another class it is called through the owner's static accessor, which takes
     // the receiver as its first argument.
     let mut name = method_name(function);
+    // A source class's `get(Int): Char` is its `CharSequence.charAt(int)`, called as `charAt` (the special bridge
+    // of the override, `char_sequence_bridges`). Derived from kotlinc output (probe `15u42a6b3` cs).
+    // Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/BuiltinMethodsWithSpecialGenericSignature.kt
+    if name == "get"
+        && matches!(function.origin, Origin::Source { .. })
+        && function_descriptor(function).ok().as_deref() == Some("(I)C")
+        && implements_char_sequence(facades, &owner)
+    {
+        name = "charAt".to_owned();
+    }
     // `next()` of a primitive iterator (`it.next()` on a `DoubleIterator`, the result of `iterator()` of a
     // `DoubleArray`) is `nextDouble()D`, the method the class declares for its element type (derived from
     // kotlinc output, row 15u38a, probe `a2`: `invokevirtual kotlin/collections/DoubleIterator.nextDouble:()D`).

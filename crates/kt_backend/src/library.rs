@@ -6284,11 +6284,30 @@ fn expand_call<'a>(
             // The same holds for a source inline body (`xs.fold(listOf()) { }`: the `nop` after the stored
             // `listOf()` carries the call's line, derived from kotlinc output).
             // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:markLineNumberAfterInlineIfNeeded
-            let moved_line = if index > 0
+            // The receiver of an `@InlineOnly` body that is an inline call ending on the call's line (the line
+            // written again after the inner lambda, `xs.filter { }.sumOf { }`) moves past its store too: the
+            // body's first instruction carries the line (derived from kotlinc output, probe `q1` of row 15u43f2a1).
+            // Only a receiver that the parameter's cast reaches (`checkcast Iterable` of `sumOf`): a `let` receiver
+            // of a generic type has no cast after the `nop`, and its mark stays before the store.
+            let receiver_moved = index == 0
+                && library.inline_only
+                && receiver_is_inline_call
+                && !code.in_reference
+                && code.line_is_at_end()
+                && code.last_line() == Some(code.map_line(call_line))
+                && matches!(
+                    code.insns()
+                        .iter()
+                        .rev()
+                        .find(|insn| !matches!(insn, Insn::Label(_))),
+                    Some(Insn::Type(op::CHECKCAST, _))
+                );
+            let moved_line = if (index > 0
                 && !code.in_reference
                 && matches!(value, Expr::Call { function, .. }
                     if function.flags.inline && is_inline_only(facades, function))
-                && code.line_is_at_end()
+                && code.line_is_at_end())
+                || receiver_moved
             {
                 let line = code.last_line();
                 if let Some(line) = line {

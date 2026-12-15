@@ -1474,6 +1474,15 @@ pub fn class<'a>(
         &class_scope,
         facades,
     )?);
+    let inherits_char_sequence = superclass
+        .as_deref()
+        .is_some_and(|s| crate::code::implements_char_sequence(facades, s));
+    methods.extend(char_sequence_abstract_members(
+        checked,
+        &name,
+        inherits_char_sequence,
+        facades,
+    )?);
     delegated_bridges.extend(java_collection_bridges(
         &name,
         superclass.as_deref().unwrap_or("java/lang/Object"),
@@ -1706,6 +1715,7 @@ pub fn class<'a>(
         methods.extend(forwarder_bridges);
     }
     property_override_bridges(checked, &name, &mut methods)?;
+    char_sequence_bridges(checked, &name, inherits_char_sequence, &mut methods)?;
     // The erased bridges of the stubs come after the property getters' bridges (`getKey()Object`
     // of `Map.Entry`, then `setValue(Object)`), as BridgeLowering visits the declarations in order.
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:lower
@@ -11267,6 +11277,151 @@ pub(crate) fn override_bridges(
         methods.push(bridge);
     }
     Ok(())
+}
+
+/// The final special bridges of a declared override of `CharSequence.length` and `CharSequence.get`: the
+/// Java members `length()I` (calls `getLength()I`) and `charAt(I)C` (calls `get(I)C`). Their arguments
+/// are primitive, so no check is made (`special_bridges` with no default). Properties first, then
+/// functions, each in declaration order.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:createBridges
+// (`addSpecialBridge`); the Java names of the built-in members from
+// core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/BuiltinSpecialProperties.kt (`length` is
+// `length()`) and core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/BuiltinMethodsWithSpecialGenericSignature.kt
+// (`charAt` for `get`). Flags, order and parameter names derived from kotlinc output (probe `15u42a6b3` cs).
+fn char_sequence_bridges(
+    checked: &CheckedClass<'_>,
+    class: &str,
+    inherits_char_sequence: bool,
+    methods: &mut Vec<MethodNode>,
+) -> Result<(), String> {
+    // A subclass of a source class that implements `CharSequence` inherits the bridges (probe `15u42a6b3` a, `B : A()`).
+    if inherits_char_sequence {
+        return Ok(());
+    }
+    let is_char_sequence = |owner: &Owner| matches!(owner, Owner::Class(id) if id.internal_name() == "kotlin/CharSequence");
+    for (own, overridden) in &checked.property_overrides {
+        if overridden.name != "length" || !is_char_sequence(&overridden.owner) {
+            continue;
+        }
+        let target = format!("(){}", code::descriptor(&own.ty)?);
+        if target != "()I"
+            || methods
+                .iter()
+                .any(|m| m.name == "length" && m.descriptor == target)
+        {
+            continue;
+        }
+        let getter = code::getter_name(&own.name);
+        let bridges = special_bridges(
+            class,
+            checked.start_line,
+            ("length", &getter),
+            &target,
+            &target,
+            &[],
+            None,
+        )?;
+        methods.extend(bridges);
+    }
+    for (own, overridden) in &checked.overrides {
+        if overridden.name != "get" || !is_char_sequence(&overridden.owner) {
+            continue;
+        }
+        let target = code::function_descriptor(own)?;
+        if target != "(I)C"
+            || methods
+                .iter()
+                .any(|m| m.name == "charAt" && m.descriptor == target)
+        {
+            continue;
+        }
+        let names: Vec<String> = own.params.iter().map(|p| p.name.clone()).collect();
+        let bridges = special_bridges(
+            class,
+            checked.start_line,
+            ("charAt", &code::method_name(own)),
+            &target,
+            &target,
+            &names,
+            None,
+        )?;
+        methods.extend(bridges);
+    }
+    Ok(())
+}
+
+/// The members of `CharSequence` that an abstract class implementing it does not declare: the abstract
+/// `get(I)C` and `getLength()I`, each followed by its special bridge (`charAt`, `length`). Nothing for a
+/// subclass of a source class that already implements `CharSequence` (it inherits the bridges).
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:createBridges
+// (fake overrides of the abstract built-in members, then `addSpecialBridge`). The member set (`get`, `length`;
+// not `subSequence`, which has no special bridge) and the order derived from kotlinc output (probe `15u42a6b3` a).
+fn char_sequence_abstract_members(
+    checked: &CheckedClass<'_>,
+    class: &str,
+    inherits_char_sequence: bool,
+    facades: &Module<'_>,
+) -> Result<Vec<MethodNode>, String> {
+    let symbol = &checked.symbol;
+    if symbol.modality != Modality::Abstract
+        || symbol.kind != kt_front::symbols::ClassKind::Class
+        || inherits_char_sequence
+        || !crate::code::implements_char_sequence(facades, class)
+    {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let line = checked.start_line;
+    if !symbol
+        .functions
+        .iter()
+        .any(|f| f.name == "get" && f.params.len() == 1)
+    {
+        out.push(abstract_method("get", "(I)C"));
+        out.extend(special_bridges(
+            class,
+            line,
+            ("charAt", "get"),
+            "(I)C",
+            "(I)C",
+            &["index".to_owned()],
+            None,
+        )?);
+    }
+    if !symbol
+        .properties
+        .iter()
+        .any(|p| p.name == "length" && p.receiver.is_none())
+    {
+        out.push(abstract_method("getLength", "()I"));
+        out.extend(special_bridges(
+            class,
+            line,
+            ("length", "getLength"),
+            "()I",
+            "()I",
+            &[],
+            None,
+        )?);
+    }
+    Ok(out)
+}
+
+/// An abstract public method without code, as an abstract class's stub of a built-in member.
+fn abstract_method(name: &str, descriptor: &str) -> MethodNode {
+    MethodNode {
+        access: op::ACC_PUBLIC | op::ACC_ABSTRACT,
+        name: name.to_owned(),
+        descriptor: descriptor.to_owned(),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
+        invisible_parameter_annotations: Vec::new(),
+        code: None,
+    }
 }
 
 /// Bridges for `override val` property getters whose erased return type is narrower than the

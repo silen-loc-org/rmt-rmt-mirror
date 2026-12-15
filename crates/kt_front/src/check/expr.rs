@@ -1993,6 +1993,25 @@ impl<'s, 'a> Checker<'s, 'a> {
                     expected.or(Some(&left_type.clone().with_nullable(false))),
                 )?;
                 let right_type = right.ty();
+                // An elvis on a `val` whose value is known (`val acc: Int? = 10; acc ?: 0`): kotlinc folds the whole
+                // elvis, to the left side as non-null for a literal, to the right side for `null`; the local is stored
+                // unboxed (derived from kotlinc output, probes `a`, `c`, `f`, `e`, sweep `s15u40o1b`).
+                if let Expr::GetLocal { id, .. } = &left {
+                    match self.known_local_null(*id) {
+                        Some(false) => {
+                            let target = left_type.with_nullable(false);
+                            return Ok(Expr::TypeOp {
+                                operator: TypeOperator::SmartCast,
+                                operand: Box::new(left),
+                                target: target.clone(),
+                                ty: target,
+                                line,
+                            });
+                        }
+                        Some(true) => return Ok(right),
+                        None => {}
+                    }
+                }
                 // A safe call on a `val` whose value is known (`val s: String? = null; s?.length ?: -1`): kotlinc
                 // evaluates the right side only, for a `null` value, and calls without the null test, for a literal.
                 // The test goes because the value is known at the bytecode level: an `ifnull` on a known value is
@@ -2982,6 +3001,16 @@ impl<'s, 'a> Checker<'s, 'a> {
                     && function.params.is_empty()
                     && !function.flags.is_static
                     && let Type::Flexible(lower, _) = &ty
+                {
+                    ty = lower.as_ref().clone();
+                }
+                // An undeclared local of a platform value has its lower bound as its type: `val x = i.get(0)`
+                // is an `Int` read with its check (kotlinc: `istore_1`, `dup; ldc "get(...)";
+                // checkNotNullExpressionValue`). Derived from kotlinc 2.4.21 output (probe `pLocal` of
+                // `target/probe-15u42a6b6a/p.kt`). A declared `Int?` keeps the platform value (`pNullable`).
+                if property.ty.is_none()
+                    && let Type::Flexible(lower, _) = &ty
+                    && value.as_ref().is_some_and(super::is_generic_platform_call)
                 {
                     ty = lower.as_ref().clone();
                 }
