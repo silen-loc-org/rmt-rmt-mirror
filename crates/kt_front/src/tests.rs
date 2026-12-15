@@ -282,6 +282,50 @@ fn classpath_with(jars: &[PathBuf]) -> Option<Classpath> {
     Some(Classpath::open(Some(&stdlib), jars, Some(&jdk)).expect("classpath opens"))
 }
 
+#[test]
+fn property_reference_must_fit_the_expected_return_type() {
+    let Some(classpath) = classpath() else {
+        eprintln!("skipped: no standard library or JDK found");
+        return;
+    };
+    // kotlinc 2.4.21 on `twice("q", { it + it }, String::length)` with `finish: (T) -> String`:
+    // `main.kt:5:45: error: inapplicable candidate(s): val length: Int`.
+    let rejected = files(&[
+        "fun <T> twice(start: T, step: (T) -> T, finish: (T) -> String): String {\n\
+         return finish(step(step(start)))\n}\n\
+         fun main() {\n    println(twice(\"q\", { it + it }, String::length))\n}\n",
+    ]);
+    let module = SourceModule::new(&rejected);
+    let session = crate::Session::new(&module, &classpath);
+    let result = crate::check::check_module(&session).expect("checks");
+    let messages: Vec<&str> = result
+        .errors
+        .iter()
+        .flatten()
+        .map(|e| e.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        ["inapplicable candidate(s): val length: kotlin.Int"]
+    );
+    // The same reference fits `(T) -> Int`, and a type variable return type is left to inference.
+    let accepted = files(&[
+        "fun <T> twice(start: T, step: (T) -> T, finish: (T) -> Int): Int {\n\
+         return finish(step(step(start)))\n}\n\
+         fun <T, R> pipeline(start: T, finish: (T) -> R): R = finish(start)\n\
+         fun main() {\n    println(twice(\"q\", { it + it }, String::length))\n\
+         println(pipeline(\"abc\", String::length))\n}\n",
+    ]);
+    let module = SourceModule::new(&accepted);
+    let session = crate::Session::new(&module, &classpath);
+    let result = crate::check::check_module(&session).expect("checks");
+    assert!(
+        result.errors.iter().all(|e| e.is_empty()),
+        "{:#?}",
+        result.errors
+    );
+}
+
 /// Checks a module's sources and returns the errors found.
 fn check_sources(paths: &[PathBuf], classpath: &Classpath) -> Vec<String> {
     let sources: Vec<SourceFile> = paths

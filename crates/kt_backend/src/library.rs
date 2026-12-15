@@ -5755,7 +5755,13 @@ fn expand_call<'a>(
     let stacked_inline_let = stacked_inline
         && !primitive_let_receiver
         && matches!(passed.first(), Some(Passed::Value(Expr::GetLocal { id, .. })) if *id == code::STACKED);
-    if (((receiver_is_inline_call || stacked_inline_let) && returns_type_param)
+    // A `let` on a primitive `also` keeps the `also`'s receiver slot as the gap below its own receiver (probe
+    // `letalso15u46bca`: `also`'s `$this` is slot 1, `let`'s `it` slot 2, its marker 3).
+    let primitive_also_let_receiver = primitive_let_receiver
+        && function.name == "let"
+        && matches!(receiver, Some(Expr::Call { function: also, .. }) if also.name == "also" && also.flags.inline);
+    if (((receiver_is_inline_call || stacked_inline_let || primitive_also_let_receiver)
+        && returns_type_param)
         || (chain_from_inline && !primitive_let_receiver)
         || temporary_let_receiver
         || in_place_let_receiver)

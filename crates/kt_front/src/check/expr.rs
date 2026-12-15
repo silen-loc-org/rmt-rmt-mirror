@@ -4801,6 +4801,26 @@ impl<'s, 'a> Checker<'s, 'a> {
                 // is a `String`).
                 let property_type =
                     substitute(&self.property_type(&member.symbol)?, &member.substitution);
+                // A property reference returns the property's type, so it does not fit an expected function
+                // type whose return type it is not a subtype of. Checked for concrete class types only: a
+                // type variable is fixed later by inference. Derived from kotlinc output (probe `15u35g2bbb`):
+                // `twice("q", { it + it }, String::length)` with `finish: (T) -> String` gives
+                // `inapplicable candidate(s): val length: Int`; the rule is not fetched at the pinned commit.
+                if let Some((_, _, expected_return)) = &expected_parts
+                    && is_class_without_params(&property_type)
+                    && is_class_without_params(expected_return)
+                    && !matches!(expected_return, Type::Class { id, .. } if *id == kotlin("Unit"))
+                    && !self.session.is_subtype(&property_type, expected_return)?
+                {
+                    self.error(
+                        line,
+                        format!(
+                            "inapplicable candidate(s): val {name}: {}",
+                            self.describe(&property_type)
+                        ),
+                    );
+                    return Ok(Checker::error_expr(line));
+                }
                 let ty = Type::class(
                     ClassId::new(
                         "kotlin.reflect",
@@ -5216,6 +5236,17 @@ fn bind_type_parameters(
             }
         }
         _ => {}
+    }
+}
+
+/// Whether a type is a class type whose arguments are all class types too (no type variable anywhere in it).
+fn is_class_without_params(ty: &Type) -> bool {
+    match ty {
+        Type::Class { args, .. } => args.iter().all(|arg| match arg {
+            TypeArg::Star => true,
+            TypeArg::Type(_, inner) => is_class_without_params(inner),
+        }),
+        _ => false,
     }
 }
 

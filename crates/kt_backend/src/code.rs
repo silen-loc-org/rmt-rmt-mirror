@@ -17291,7 +17291,10 @@ fn get_property<'a>(
         && symbol.modality != kt_front::symbols::Modality::Open
         && facades.companion_of(&owner).is_none()
         // A lambda's receiver of the class's type is read through the lambda, not the method's `this`.
-        && matches!(receiver, Expr::This { target: kt_front::fir::ThisTarget::Class(_), .. })
+        // A `this` smart cast to a subclass (`when (this) { is Arrive -> "$at" }` of the superclass's `at`) is read
+        // from the field too, with no cast: the property is a member of the declared class. Derived from kotlinc
+        // output (fixture whensealed15u41jaa: `aload_0; getfield at` in the `is Arrive` branch).
+        && matches!(unwrap_smart_cast(receiver), Expr::This { target: kt_front::fir::ThisTarget::Class(_), .. })
         && code.this_class.as_deref() == Some(owner.as_str())
         // A lambda of an anonymous object that took the enclosing class's `this` is a method of the
         // object: it calls the getter.
@@ -26667,16 +26670,25 @@ fn if_statement<'a>(
     // An `if` without `else` whose condition is `local == constant` `||` chains on one `Int` or `Char` local, with two
     // or more constants, is a `when` with one branch: kotlinc switches on the local (`Kotlin: SwitchGenerator.generate`,
     // derived from kotlinc output, probe s15u41jda: `if (ch == 'z' || ch == 'q') continue` is a `lookupswitch`).
-    if otherwise.is_none() {
-        let branches = [kt_front::fir::WhenBranch {
+    // With an `else`, the `else` is the `when`'s default branch (no conditions), as kotlinc's `when` lowering makes it.
+    // An `else if` is left out: kotlinc merges the whole chain into one switch, which is not lowered here.
+    if !matches!(otherwise, Some(Expr::If { .. })) {
+        let mut branches = vec![kt_front::fir::WhenBranch {
             conditions: vec![condition.clone()],
             body: then.clone(),
             line,
         }];
+        if let Some(otherwise) = otherwise {
+            branches.push(kt_front::fir::WhenBranch {
+                conditions: Vec::new(),
+                body: otherwise.clone(),
+                line: otherwise.line(),
+            });
+        }
         if let Some((variable, slot)) = switch_variable(code, &branches) {
             let split = lateinit_split(code);
             int_when(code, facades, variable, slot, &branches, None, None)?;
-            lateinit_join(code, split, false);
+            lateinit_join(code, split, otherwise.is_some_and(|o| is_nothing(&o.ty())));
             return Ok(());
         }
     }
