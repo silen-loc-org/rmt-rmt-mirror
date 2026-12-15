@@ -15,7 +15,7 @@ use kt_front::symbols::{FunctionSymbol, Modality, Origin, Owner, Visibility};
 use kt_metadata::{
     ABSTRACT_MODALITY, DEFAULT_FLAGS, FUNCTION_FLAG_INLINE, FunctionSignature, INFIX_FUNCTION,
     METADATA_VERSION, MetaAnnotation, MetaValue, OPEN_MODALITY, OPERATOR_FUNCTION,
-    RETURN_VALUE_STATUS, TypeAliasSignature, ValueParameter, encode_file_facade,
+    TypeAliasSignature, ValueParameter, encode_file_facade,
 };
 use std::rc::Rc;
 
@@ -4173,11 +4173,7 @@ pub fn lower_function<'a>(
             } else {
                 0
             }
-            | if fields.library_override {
-                RETURN_VALUE_STATUS
-            } else {
-                0
-            },
+            | fields.library_return_status,
     };
     Ok((method, lambdas, signature))
 }

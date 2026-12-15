@@ -778,6 +778,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             visibility: crate::symbols::Visibility::Private,
             modality: crate::symbols::Modality::Final,
             flags: crate::symbols::FunctionFlags {
+                return_value_status: 0,
                 is_static: true,
                 ..crate::symbols::FunctionFlags::default()
             },

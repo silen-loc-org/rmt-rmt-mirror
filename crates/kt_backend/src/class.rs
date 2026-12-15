@@ -16,8 +16,8 @@ use kt_metadata::{
     ABSTRACT_MODALITY, COMPANION_KIND, ConstructorSignature, DEFAULT_FLAGS, DELEGATION_MEMBER,
     ENUM_HAS_ENTRIES, ENUM_KIND, FUN_INTERFACE, FunctionSignature, INTERFACE_JVM_FLAGS,
     INTERFACE_KIND, OBJECT_KIND, OPEN_MODALITY, OPERATOR_FUNCTION, PRIVATE_VISIBILITY,
-    PROTECTED_VISIBILITY, PropertySignature, RETURN_VALUE_STATUS, SEALED_MODALITY,
-    SYNTHESIZED_MEMBER, TypeArgRef, ValueParameter, encode_class,
+    PROTECTED_VISIBILITY, PropertySignature, RETURN_VALUE_STATUS, RETURN_VALUE_STATUS_IGNORABLE,
+    SEALED_MODALITY, SYNTHESIZED_MEMBER, TypeArgRef, ValueParameter, encode_class,
 };
 
 use crate::code::{self, Code, Fields, TypeScope};
@@ -1308,7 +1308,7 @@ pub fn class<'a>(
         let fields = Fields {
             boxed_return: overrides_invoke || overrides_generic_primitive(checked, function),
             inherited_operator: inherits_operator(checked, function),
-            library_override: overrides_kotlin_library(checked, function),
+            library_return_status: library_return_status(checked, function),
             protected_override: inherits_protected_visibility(checked, function),
             ..class_fields.clone()
         };
@@ -4997,7 +4997,7 @@ fn interface_class<'a>(
         let function_fields = Fields {
             boxed_return: overrides_invoke || overrides_generic_primitive(checked, function),
             inherited_operator: inherits_operator(checked, function),
-            library_override: overrides_kotlin_library(checked, function),
+            library_return_status: library_return_status(checked, function),
             ..class_fields.clone()
         };
         let (method, produced, signature) =
@@ -10143,7 +10143,7 @@ fn anonymous_class<'a>(
         let function_fields = Fields {
             boxed_return: overrides_invoke || overrides_generic_primitive(checked, function),
             inherited_operator: inherits_operator(checked, function),
-            library_override: overrides_kotlin_library(checked, function),
+            library_return_status: library_return_status(checked, function),
             protected_override: inherits_protected_visibility(checked, function),
             ..fields.clone()
         };
@@ -11219,19 +11219,34 @@ pub(crate) fn overrides_generic_primitive(
         })
 }
 
-/// Whether an `override` member overrides a function of a Kotlin library class or interface, which kotlinc
-/// marks with `ReturnValueStatus` (bit 16) in the metadata flags. Derived from kotlinc output (probes of
-/// `Iterator.hasNext`/`next`, `Comparable.compareTo`, `Function.invoke`, `Throwable.toString`,
-/// `MutableIterator.remove`: bit set; `Runnable.run`, `Thread.run`, `Comparator.compare`: Java, bit not set).
-/// A source member, as overridden, does not carry it (`Src.f`, `SrcI.f`).
-fn overrides_kotlin_library(checked: &CheckedClass<'_>, function: &CheckedFunction<'_>) -> bool {
-    function.symbol.flags.is_override
-        && checked.overrides.iter().any(|(own, overridden)| {
-            std::rc::Rc::ptr_eq(own, &function.symbol)
-                && matches!(
-                    overridden.origin,
-                    kt_front::symbols::Origin::Kotlin | kt_front::symbols::Origin::Builtin
-                )
+/// The `ReturnValueStatus` flags (bits 16-17) of an `override` member of a Kotlin library class or interface.
+/// It inherits the status of the first library function it overrides (kotlinc
+/// `FirMustUseReturnValueStatusComponent.computeMustUseReturnValueForCallable`: an inherited ExplicitlyIgnorable
+/// stays, otherwise MustUse). The status is read from the library metadata (`FunctionFlags.return_value_status`).
+/// A library member with no status there (builtin `Function1.invoke`) gets MustUse, as before the status was read.
+/// Derived from kotlinc output (probe `retst15u42a6b3baa`): `MutableEntry.setValue` is ExplicitlyIgnorable (bit 17),
+/// `Iterator.next`, `Comparable.compareTo`, `MutableIterator.remove` are MustUse (bit 16). Java members carry none
+/// (`Runnable.run`). A source member, as overridden, carries none (`Src.f`, `SrcI.f`).
+fn library_return_status(checked: &CheckedClass<'_>, function: &CheckedFunction<'_>) -> i32 {
+    if !function.symbol.flags.is_override {
+        return 0;
+    }
+    checked
+        .overrides
+        .iter()
+        .filter(|(own, _)| std::rc::Rc::ptr_eq(own, &function.symbol))
+        .map(|(_, overridden)| overridden)
+        .find(|overridden| {
+            matches!(
+                overridden.origin,
+                kt_front::symbols::Origin::Kotlin | kt_front::symbols::Origin::Builtin
+            )
+        })
+        .map_or(0, |overridden| match overridden.flags.return_value_status {
+            2 => RETURN_VALUE_STATUS_IGNORABLE,
+            // Unspecified in the metadata of a builtin (`Function1.invoke`, read without flags): kotlinc
+            // still writes MustUse for these, as it did before the status was read.
+            _ => RETURN_VALUE_STATUS,
         })
 }
 

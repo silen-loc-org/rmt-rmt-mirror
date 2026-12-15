@@ -285,6 +285,10 @@ pub fn modality(flags: i32) -> MModality {
 
 /// Function flags (`Flags.MEMBER_KIND` and after).
 pub mod function_flags {
+    /// `Flags.RETURN_VALUE_STATUS_FUNCTION`: a 2-bit `ReturnValueStatus` at bit 16 (1 must use, 2 explicitly ignorable).
+    pub fn return_value_status(flags: i32) -> i32 {
+        (flags >> 16) & 3
+    }
     pub fn member_kind(flags: i32) -> i32 {
         (flags >> 6) & 3
     }

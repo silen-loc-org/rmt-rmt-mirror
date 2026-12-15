@@ -777,6 +777,7 @@ impl<'a> Session<'a> {
             visibility: visibility_of(m::visibility(flags)),
             modality: modality_of(m::modality(flags)),
             flags: FunctionFlags {
+                return_value_status: m::function_flags::return_value_status(flags) as u8,
                 inline: m::function_flags::is_inline(flags) || reified,
                 operator: m::function_flags::is_operator(flags),
                 infix: m::function_flags::is_infix(flags),
@@ -1028,6 +1029,7 @@ impl<'a> Session<'a> {
                 visibility: Visibility::Public,
                 modality: Modality::Abstract,
                 flags: FunctionFlags {
+                    return_value_status: 0,
                     operator: true,
                     ..FunctionFlags::default()
                 },
@@ -1186,6 +1188,7 @@ impl<'a> Session<'a> {
             visibility: Visibility::Public,
             modality: Modality::Final,
             flags: FunctionFlags {
+                return_value_status: 0,
                 operator,
                 ..FunctionFlags::default()
             },
@@ -1242,6 +1245,7 @@ impl<'a> Session<'a> {
             visibility: Visibility::Public,
             modality: Modality::Final,
             flags: FunctionFlags {
+                return_value_status: 0,
                 is_static: true,
                 ..FunctionFlags::default()
             },
@@ -1673,6 +1677,7 @@ impl<'a> Session<'a> {
                     Modality::Open
                 },
                 flags: FunctionFlags {
+                    return_value_status: 0,
                     is_static: method.access & ACC_STATIC != 0,
                     ..FunctionFlags::default()
                 },
@@ -2012,6 +2017,7 @@ impl<'a> Session<'a> {
                 visibility: visibility_of_modifiers(&primary.modifiers, Visibility::Public),
                 modality: Modality::Final,
                 flags: FunctionFlags {
+                    return_value_status: 0,
                     jvm_overloads: has_annotation(&primary.modifiers, "JvmOverloads"),
                     synchronized: false,
                     ..FunctionFlags::default()
@@ -2276,6 +2282,7 @@ impl<'a> Session<'a> {
                 Modality::Final
             },
             flags: FunctionFlags {
+                return_value_status: 0,
                 inline: modifiers.has("inline"),
                 operator: modifiers.has("operator"),
                 infix: modifiers.has("infix"),

@@ -437,6 +437,8 @@ pub const SYNTHESIZED_MEMBER: i32 = 3 << 6;
 /// A bit that kotlinc sets on the generated members of a data class and on the functions of the
 /// standard library, whose meaning the metadata does not need here.
 pub const RETURN_VALUE_STATUS: i32 = 1 << 16;
+/// `ReturnValueStatus.EXPLICITLY_IGNORABLE` (2) in the `RETURN_VALUE_STATUS` field at bit 16.
+pub const RETURN_VALUE_STATUS_IGNORABLE: i32 = 2 << 16;
 /// The flag of a value parameter that declares a default value.
 pub const DECLARES_DEFAULT_VALUE: i32 = 2;
 /// The `IS_NOINLINE` flag of a value parameter.

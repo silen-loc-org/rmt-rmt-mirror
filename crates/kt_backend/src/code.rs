@@ -230,9 +230,9 @@ pub struct Fields {
     pub boxed_return: bool,
     /// Whether this function overrides an `operator` function (inheriting `IS_OPERATOR` in metadata).
     pub inherited_operator: bool,
-    /// Whether this function overrides a member of a Kotlin library class or interface (not Java, not source):
-    /// its metadata flags carry `ReturnValueStatus` (bit 16), see `class.rs:overrides_kotlin_library`.
-    pub library_override: bool,
+    /// The `ReturnValueStatus` flags (bits 16-17) of an override of a Kotlin library member: the status it
+    /// inherits, see `class.rs:library_return_status`.
+    pub library_return_status: i32,
     /// Whether this function belongs to an anonymous object (whose methods share one `$lambda$N`
     /// counter across the anonymous class).
     pub anonymous_class: bool,
@@ -713,6 +713,9 @@ pub struct Code<'a> {
     /// The supertype an elvis of a safe call is coerced to, when it is returned as that supertype: each branch is cast
     /// on its own path (row 15u41e5). Taken by the safe access it is set for; unused, the caller casts the value.
     pub(crate) safe_elvis_cast: Option<String>,
+    /// Whether the next safe access is the safe call of an elvis that is the whole initializer of a local
+    /// (`val len = b?.let { } ?: 0`); taken by that access, which keeps the gaps of an in-place `let` for it.
+    pub(crate) local_elvis: bool,
     /// Whether the call lowered next is a safe inline call (`x?.let { }`) that is a statement.
     pub(crate) safe_statement: bool,
     /// Whether the safe access lowered next is a safe inline call that is a statement, with no elvis.
@@ -9999,7 +10002,7 @@ fn expression_inner<'a>(
                     )
                     .is_ok_and(|method| method.inline_only)
             {
-                let flags = kt_front::symbols::FunctionFlags {
+                let flags = kt_front::symbols::FunctionFlags { return_value_status: 0,
                     inline: true,
                     body_class: Some(part.clone()),
                     ..Default::default()
@@ -18296,9 +18299,24 @@ pub fn arguments_with_lines<'a>(
             let reset_pending = code.line_reset_at == Some(code.line_count())
                 && code.line_is_at_end()
                 && args.iter().any(|a| matches!(a, Argument::Value(Expr::Call { function, .. }) if function.flags.inline));
-            code.line(call_line);
-            if reset_pending {
-                code.line_reset_at = None;
+            // Only empty varargs as arguments: they write no mark, so the invoke is the first mark after the
+            // reset of kotlinc's last line, and it is written even though the line is the last entry's
+            // (`println(1); println(sum())` has `line 6: 12` at the `invokestatic`; `val x = sum()` after
+            // `println(1)` too). With other arguments the first mark is theirs (row 15u45b1, probes a to d).
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumber
+            let empty_vararg_reset = code.line_reset_at == Some(code.line_count())
+                && !args.is_empty()
+                && args
+                    .iter()
+                    .all(|a| matches!(a, Argument::Vararg(elements, _) if elements.is_empty()));
+            if empty_vararg_reset {
+                let mapped = code.map_line(call_line);
+                code.line_mark(mapped);
+            } else {
+                code.line(call_line);
+                if reset_pending {
+                    code.line_reset_at = None;
+                }
             }
         }
     }
@@ -29112,7 +29130,15 @@ fn statement_after<'a>(
         Statement::Expr(expr) => {
             // A statement after a discarded inline call's value marks its line again, even on the same line.
             let after_discard = code.discarded_expansion_at.take() == Some(code.line_count());
-            if !is_empty_vararg_call(expr) && !is_unbound_class_return(expr) {
+            // A `println` of an empty vararg call after an expansion reset the last line writes no statement
+            // mark: the call's invoke is the first mark (`println(1); println(sum())`, row 15u45b1).
+            let reset_empty_vararg_print = code.line_reset_at == Some(code.line_count())
+                && matches!(expr, Expr::Call { function, dispatch: None, args, .. }
+                    if is_println(function) && matches!(args.as_slice(), [Argument::Value(arg)] if is_empty_vararg_call(arg)));
+            if !is_empty_vararg_call(expr)
+                && !is_unbound_class_return(expr)
+                && !reset_empty_vararg_print
+            {
                 // A call after an iterator loop is marked again even on the loop's line (a `return` is not:
                 // derived from kotlinc output, probes ln and forslot15s4l `fun a`).
                 if code.loop_exit_at == Some(code.line_count())
@@ -29341,7 +29367,14 @@ fn statement_after<'a>(
             }
             // A `T::class` value takes its line after the value is computed, at the store (see
             // `is_unbound_class_return`), not at the statement's start.
-            if !is_unbound_class(value) && !is_empty_type_parameter_array(value) {
+            // After an expansion reset, a declaration of an empty vararg call writes no statement mark: the call's
+            // invoke is the first mark (`println(1); val x = sum()`, row 15u45b1).
+            let reset_empty_vararg =
+                code.line_reset_at == Some(code.line_count()) && is_empty_vararg_call(value);
+            if !is_unbound_class(value)
+                && !is_empty_type_parameter_array(value)
+                && !reset_empty_vararg
+            {
                 if after_unit {
                     code.statement_line(value.line());
                 } else if code.statement_after_inline {
@@ -29523,6 +29556,7 @@ fn statement_after<'a>(
                         matches!(value, Expr::Call { function, .. } if function.flags.inline);
                     code.stored_unit_call = code.stored_expansion && is_unit(&value.ty());
                     code.initializer_expansion = code.stored_expansion;
+                    code.local_elvis = matches!(value, Expr::Elvis { left, .. } if matches!(left.as_ref(), Expr::Call { safe: true, .. }));
                     code.store_value = true;
                     code.boxed_store = boxed_platform_elvis(value)
                         || matches!(value, Expr::Call { function, .. }
@@ -29604,6 +29638,7 @@ fn statement_after<'a>(
                     code.keep_platform_wrapper = false;
                     code.check_platform_load = false;
                     code.stored_expansion = false;
+                    code.local_elvis = false;
                     code.stored_unit_call = false;
                     code.store_value = false;
                     code.boxed_store = false;
@@ -30476,6 +30511,7 @@ fn set_local<'a>(
     // An inline call stored in a local is an expression of a statement, which kotlinc marks with its
     // line again after the expansion's return (`library::expand`).
     code.stored_expansion = matches!(value, Expr::Call { function, .. } if function.flags.inline);
+    code.local_elvis = matches!(value, Expr::Elvis { left, .. } if matches!(left.as_ref(), Expr::Call { safe: true, .. }));
     code.store_value = true;
     // The value is the whole initializer of this local, not a link of a chain (`library::expand` takes it).
     code.local_initializer = code.stored_expansion;
@@ -30484,6 +30520,7 @@ fn set_local<'a>(
     code.store_value = false;
     code.stored_expansion = false;
     code.local_initializer = false;
+    code.local_elvis = false;
     code.chain_inline_receiver = false;
     let mut pushed = pushed?;
     // A platform local (`var v = ai(n)`) holds its wrapper: a primitive assigned to it is boxed with
@@ -35992,6 +36029,7 @@ fn safe_access_link<'a>(
     // The left side of an elvis statement is discarded, and its right side runs on the null path.
     let discarding = std::mem::take(&mut code.safe_discard) && fallback.is_some();
     let elvis_cast = std::mem::take(&mut code.safe_elvis_cast);
+    let elvis_init = std::mem::take(&mut code.local_elvis);
     let dropping = std::mem::take(&mut code.safe_drop) && fallback.is_none();
     let receiver_start = expr_start_line(receiver);
     // A safe access on a line of its own (`r.header("h")\n?.let { }`): the line entries between the
@@ -36542,6 +36580,33 @@ fn safe_access_link<'a>(
     // `expand_call`), so only a receiver whose return type is not its receiver's `T` (`maxByOrNull`) counts.
     // A link of a chain (`s?.let { }?.let { }`) keeps no gap for its receiver's inline call (derived from kotlinc
     // output, fixture `tri15g6hs`).
+    // An in-place `let`-like access (`b?.let { }`, `p.name?.let { }`, `val len = b?.let { } ?: 0`): kotlinc stores the
+    // receiver in a temporary before the lambda's parameter, and temporary elimination folds that store into `dup`s,
+    // leaving two gap slots below the inlined body (the temporary's and the receiver's). `drop_unused_gaps` drops each
+    // one that no instruction or table entry of the method uses. A parameter receiver keeps none (`tor15s7c`). A local
+    // initializer keeps the one gap that `library::expand` reserves (probes `letgap15u44a1a`).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/temporaryVals/TemporaryVariablesEliminationTransformer.kt
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/common/Util.kt:removeUnusedLocalVariables
+    // (derived from kotlinc output: probes `lead15u43aa`, `p3`, `p4`, `A`-`D`, sweep `a07`, fixture `mapnull15u43a`).
+    let in_place_let = chain_null.is_none()
+        && !discarding
+        && !multiline
+        && !chained
+        && fallback.is_some()
+        && elvis_init
+        && temporary_slot.is_none()
+        && !matches!(inner_receiver, Expr::GetLocal { id, .. }
+            if code.slots.get(id).is_some_and(|(slot, _)| *slot < code.parameter_end))
+        && matches!(&plain, Expr::Call { function, .. }
+            if function.flags.inline
+                && crate::library::is_inline_only(facades, function)
+                && matches!((&function.return_type, &function.receiver),
+                    (Type::Param { id: returned, .. }, receiver)
+                        if !matches!(receiver, Some(Type::Param { id, .. }) if id == returned)));
+    if in_place_let && !code.local_initializer && !code.println_argument_call {
+        code.reserve_gap();
+        code.reserve_gap();
+    }
     code.stacked_inline_receiver = !chained
         && matches!(inner_receiver, Expr::Call { function, .. }
         if function.flags.inline

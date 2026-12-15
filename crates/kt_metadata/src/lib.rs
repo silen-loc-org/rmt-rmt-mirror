@@ -19,9 +19,9 @@ pub use package::{
     AliasRef, DATA_CLASS, DECLARES_DEFAULT_VALUE, DEFAULT_FLAGS, DELEGATION_MEMBER,
     FunctionSignature, INFIX_FUNCTION, LocalDelegatedSignature, METADATA_VERSION, MetaAnnotation,
     MetaValue, OPEN_MODALITY, OPERATOR_FUNCTION, PROJECTION_IN, PROJECTION_OUT, PROJECTION_STAR,
-    PackagePropertySignature, RETURN_VALUE_STATUS, SYNTHESIZED_MEMBER, TypeAliasSignature,
-    TypeArgRef, TypeParamRef, TypeParameterSignature, TypeSignature, VALUE_CLASS, ValueParameter,
-    encode_file_facade,
+    PackagePropertySignature, RETURN_VALUE_STATUS, RETURN_VALUE_STATUS_IGNORABLE,
+    SYNTHESIZED_MEMBER, TypeAliasSignature, TypeArgRef, TypeParamRef, TypeParameterSignature,
+    TypeSignature, VALUE_CLASS, ValueParameter, encode_file_facade,
 };
 
 pub use suspend_lambda::encode_suspend_lambda;

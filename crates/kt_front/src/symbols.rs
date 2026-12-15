@@ -116,6 +116,9 @@ pub struct FunctionFlags {
     /// `@Synchronized`: the JVM method is `synchronized`.
     pub synchronized: bool,
     pub is_override: bool,
+    /// The `ReturnValueStatus` of a library function, from its metadata bits 16-17: 0 unspecified, 1 must use,
+    /// 2 explicitly ignorable. An override of it inherits it (kotlinc, `FirMustUseReturnValueStatusComponent`).
+    pub return_value_status: u8,
     /// `@Throws(...)`: exception classes declared on the JVM method's `Exceptions` attribute.
     pub throws: Vec<ClassId>,
     /// When an overriding method inherits defaults from a supertype with a more general return

@@ -300,8 +300,13 @@ pub fn value_class<'a>(
         // The override of `Any.toString` is a library override, whose metadata has the return value status.
         let fields = code::Fields {
             value_underlying: Some(descriptor.to_owned()),
-            library_override: function.symbol.name == "toString"
-                && function.symbol.params.is_empty(),
+            library_return_status: if function.symbol.name == "toString"
+                && function.symbol.params.is_empty()
+            {
+                RETURN_VALUE_STATUS
+            } else {
+                0
+            },
             ..code::Fields::default()
         };
         let (method, produced, signature) =
