@@ -5158,6 +5158,35 @@ impl<'s, 'a> Checker<'s, 'a> {
         {
             return_type = lower.as_ref().clone();
         }
+        // A function reference returns the function's return type, so it does not fit an expected function
+        // type whose return type it is not a subtype of (`twice("q", { it + it }, ::len)` with `finish:
+        // (T) -> String` and `fun len(s: String): Int`). Checked for concrete class types of a non-generic,
+        // non-extension function only; the rule is derived from kotlinc output (probe `15u35g2bbba`:
+        // `inapplicable candidate(s): fun len(s: String): Int`), not fetched at the pinned commit. An extension
+        // has kotlinc's list of candidates as its message, so it is left out.
+        if let Some((_, _, expected_return)) = &expected_parts
+            && function.receiver.is_none()
+            && function.type_params.is_empty()
+            && is_class_without_params(&return_type)
+            && is_class_without_params(expected_return)
+            && !matches!(expected_return, Type::Class { id, .. } if *id == kotlin("Unit"))
+            && !self.session.is_subtype(&return_type, expected_return)?
+        {
+            let mut signature = Vec::new();
+            for parameter in &function.params {
+                let ty = substitute(&parameter.ty, &substitution);
+                signature.push(format!("{}: {}", parameter.name, self.describe(&ty)));
+            }
+            self.error(
+                line,
+                format!(
+                    "inapplicable candidate(s): fun {name}({}): {}",
+                    signature.join(", "),
+                    self.describe(&return_type)
+                ),
+            );
+            return Ok(Checker::error_expr(line));
+        }
         let mut params: Vec<Type> = Vec::new();
         if takes_receiver {
             // The receiver is the type the reference names (`String::isEmpty` takes a `String`, though

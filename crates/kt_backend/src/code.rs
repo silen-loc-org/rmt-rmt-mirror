@@ -827,6 +827,14 @@ pub struct Code<'a> {
     pub(crate) branch_block: bool,
     /// Set by `if_statement` for a block branch: the block's locals end before the `pop` of its last value.
     pub(crate) if_branch: bool,
+    /// Set by `when_expression` for a `when` statement that has an `else` or whose subject is a sealed or enum class
+    /// (the `when` is complete without a check on the last branch): its branches' block tails take no null-path `nop`.
+    pub(crate) quiet_when: bool,
+    /// Set by `when_branch` for a block branch of a `quiet_when`, read by `branch`.
+    pub(crate) branch_quiet: bool,
+    /// Set by `branch` for the last statement of a quiet block branch, when that statement is a safe call; taken by
+    /// `safe_access_link`, which then writes no null-path `nop` (derived from kotlinc output, probes `e19`, `p2`, `p4`).
+    pub(crate) quiet_tail: bool,
     /// Set by `library::expand` for the value of one of its parameters, which `expression` takes.
     pub(crate) direct_inline_value: bool,
     /// The `vararg` array of the value being evaluated keeps its slot (the first argument of an
@@ -10415,6 +10423,16 @@ fn expression_inner<'a>(
                 Some(descriptor(ty)?)
             };
             let saved_when_type = code.when_result_type.replace(!is_non_null_result(ty));
+            // A `when` statement is complete without a check on its last branch when it has an `else`, or its subject
+            // is a sealed or enum class (`quiet_when`; derived from kotlinc output, probes `e19`, `p2`, `p4`).
+            let has_else = branches.iter().any(|branch| branch.conditions.is_empty());
+            let sealed_subject = matches!(subject.as_ref(), Some((_, value))
+                if matches!(value.ty(), Type::Class { id, .. }
+                    if facades.is_sealed(&id.internal_name()) || facades.is_enum(&id.internal_name())));
+            let saved_quiet = std::mem::replace(
+                &mut code.quiet_when,
+                result.is_none() && (has_else || sealed_subject),
+            );
             let lowered = when_expression(
                 code,
                 facades,
@@ -10424,6 +10442,7 @@ fn expression_inner<'a>(
                 *exhaustive,
                 *line,
             );
+            code.quiet_when = saved_quiet;
             code.when_result_type = saved_when_type;
             code.value_popped_bodies.truncate(popped_start);
             lowered
@@ -24441,8 +24460,10 @@ pub(crate) fn when_branch<'a>(
         }
         None => {
             code.if_branch = matches!(body, Expr::Block { .. });
+            code.branch_quiet = code.quiet_when && matches!(body, Expr::Block { .. });
             let lowered = branch(code, facades, body);
             code.if_branch = false;
+            code.branch_quiet = false;
             lowered
         }
     }
@@ -26671,18 +26692,36 @@ fn if_statement<'a>(
     // or more constants, is a `when` with one branch: kotlinc switches on the local (`Kotlin: SwitchGenerator.generate`,
     // derived from kotlinc output, probe s15u41jda: `if (ch == 'z' || ch == 'q') continue` is a `lookupswitch`).
     // With an `else`, the `else` is the `when`'s default branch (no conditions), as kotlinc's `when` lowering makes it.
-    // An `else if` is left out: kotlinc merges the whole chain into one switch, which is not lowered here.
-    if !matches!(otherwise, Some(Expr::If { .. })) {
+    // An `else if` chain is one `when` too: kotlinc merges the whole chain into one switch, each `else if` a branch
+    // (derived from kotlinc output, probe s15u41jdab `param` with an else-if). A chain that is not all `local == constant`
+    // on one local is not switched on and keeps the compare chain below.
+    {
         let mut branches = vec![kt_front::fir::WhenBranch {
             conditions: vec![condition.clone()],
             body: then.clone(),
             line,
         }];
-        if let Some(otherwise) = otherwise {
+        let mut rest = otherwise;
+        while let Some(Expr::If {
+            condition,
+            then,
+            otherwise,
+            line,
+            ..
+        }) = rest
+        {
+            branches.push(kt_front::fir::WhenBranch {
+                conditions: vec![(**condition).clone()],
+                body: (**then).clone(),
+                line: *line,
+            });
+            rest = otherwise.as_deref();
+        }
+        if let Some(rest) = rest {
             branches.push(kt_front::fir::WhenBranch {
                 conditions: Vec::new(),
-                body: otherwise.clone(),
-                line: otherwise.line(),
+                body: rest.clone(),
+                line: rest.line(),
             });
         }
         if let Some((variable, slot)) = switch_variable(code, &branches) {
@@ -26991,6 +27030,7 @@ fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Res
                     Some(Statement::Expr(value))
                         if matches!(descriptor(&value.ty()).as_deref(), Ok(d) if d.len() == 1 && d != "V")
                 );
+            let quiet = std::mem::take(&mut code.branch_quiet);
             let scope = code.open_scope();
             // The last statement of a branch is its value: a wide inline result is boxed there.
             match statements.split_last() {
@@ -26999,6 +27039,15 @@ fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Res
                     code.boxed_branch = true;
                     let lowered = statement(code, facades, last);
                     code.boxed_branch = false;
+                    lowered?;
+                }
+                // The last statement of a quiet branch is a safe call (`?.let { }`): its null path has no `nop`
+                // (`quiet_tail`). Derived from kotlinc output (probes `e19`, `p2`, `p4`).
+                Some((last @ Statement::Expr(Expr::Call { safe: true, .. }), rest)) if quiet => {
+                    block_statements(code, facades, rest)?;
+                    code.quiet_tail = true;
+                    let lowered = statement(code, facades, last);
+                    code.quiet_tail = false;
                     lowered?;
                 }
                 _ => block_statements(code, facades, statements)?,
@@ -36667,6 +36716,7 @@ fn safe_access_link<'a>(
     // A link of a chain (`a?.b?.c`) jumps to the null exit of the whole chain, and leaves its value for
     // the next link, as kotlinc folds the chain.
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt
+    let quiet_tail = std::mem::take(&mut code.quiet_tail);
     let chain_null = code.chain_null.take();
     let chain_builder = std::mem::take(&mut code.chain_builder);
     let chain_elvis = std::mem::take(&mut code.chain_elvis);
@@ -37475,7 +37525,7 @@ fn safe_access_link<'a>(
                 let next_line_differs = code
                     .next_statement_line
                     .is_none_or(|next| code.map_line(next) != access_mapped);
-                if !returns && next_line_differs {
+                if !returns && next_line_differs && !quiet_tail {
                     code.op(op::NOP);
                 }
             }
