@@ -17027,9 +17027,34 @@ fn get_property<'a>(
 /// Whether a source class of the module implements `kotlin.CharSequence` through its supertypes (`class`
 /// is its JVM name).
 pub(crate) fn implements_char_sequence(facades: &Module<'_>, class: &str) -> bool {
+    implements_builtin(facades, class, "kotlin/CharSequence")
+}
+
+/// Whether a source class of the module extends `kotlin.Number` through its supertypes (`class` is its JVM name).
+pub(crate) fn implements_number(facades: &Module<'_>, class: &str) -> bool {
+    implements_builtin(facades, class, "kotlin/Number")
+}
+
+/// The Java `Number` conversion that a `Number` member of Kotlin name `name` is on the JVM: `toInt()I` is
+/// `intValue()I` (the others alike), and its descriptor. Derived from kotlinc output (probe `15u42a6b3a` p).
+// Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/SpecialGenericSignatures.kt:SIGNATURE_TO_JVM_REPRESENTATION_NAME
+pub(crate) fn number_value_method(name: &str) -> Option<(&'static str, &'static str)> {
+    Some(match name {
+        "toInt" => ("intValue", "()I"),
+        "toLong" => ("longValue", "()J"),
+        "toFloat" => ("floatValue", "()F"),
+        "toDouble" => ("doubleValue", "()D"),
+        "toByte" => ("byteValue", "()B"),
+        "toShort" => ("shortValue", "()S"),
+        _ => return None,
+    })
+}
+
+/// Whether a source class of the module has `builtin` (a JVM name) among its supertypes, transitively.
+fn implements_builtin(facades: &Module<'_>, class: &str, builtin: &str) -> bool {
     let mut pending = vec![class.to_owned()];
     while let Some(current) = pending.pop() {
-        if current == "kotlin/CharSequence" {
+        if current == builtin {
             return true;
         }
         for supertype in facades.direct_supertypes(&current).unwrap_or(&[]) {
@@ -20815,6 +20840,15 @@ fn call_member<'a>(
     {
         name = "charAt".to_owned();
     }
+    // A source class's `toInt()` (and the other conversions) is its `Number.intValue()`, the bridge of the override
+    // (`number_bridges`), called as `intValue` on the class. Derived from kotlinc output (probe `15u42a6b3a` p).
+    if matches!(function.origin, Origin::Source { .. })
+        && let Some((value, descriptor)) = number_value_method(&name)
+        && function_descriptor(function).ok().as_deref() == Some(descriptor)
+        && implements_number(facades, &owner)
+    {
+        name = value.to_owned();
+    }
     // `next()` of a primitive iterator (`it.next()` on a `DoubleIterator`, the result of `iterator()` of a
     // `DoubleArray`) is `nextDouble()D`, the method the class declares for its element type (derived from
     // kotlinc output, row 15u38a, probe `a2`: `invokevirtual kotlin/collections/DoubleIterator.nextDouble:()D`).
@@ -23561,6 +23595,15 @@ fn reads_local_first(value: &Expr<'_>) -> Option<u32> {
             line,
             ..
         } if *line != 0 => Some(*line),
+        // An extension property (`rows.indices`) starts with the read of its receiver, as a call does.
+        // Derived from kotlinc output: `a && \n rows.indices.all { }` marks the continuation line at `aload_0`
+        // of `this.rows` (fixture matrixeq15u42c1).
+        Expr::GetProperty {
+            dispatch: None,
+            extension: Some(receiver),
+            safe: false,
+            ..
+        } => reads_local_first(receiver),
         Expr::Call {
             dispatch: Some(receiver),
             extension: None,

@@ -292,9 +292,10 @@ pub fn class<'a>(
             "class {name}: only public classes whose superclass is a source class with a checked constructor call are lowered yet"
         ));
     }
+    // The JVM superclass of a built-in (`kotlin.Number` is `java/lang/Number`, derived from kotlinc output, probe `15u42a6b3a` p).
     let super_name = superclass
-        .clone()
-        .unwrap_or_else(|| "java/lang/Object".to_owned());
+        .as_deref()
+        .map_or_else(|| "java/lang/Object".to_owned(), code::jvm_name);
     // An internal class is public in the class file, and internal in its metadata (visibility 0).
     // A local class of a function has the visibility `LOCAL` in its metadata (derived from kotlinc
     // output, probe `lc1`: class flags `10`; upstream core/metadata/src/metadata.proto:Visibility, LOCAL = 5).
@@ -1482,6 +1483,11 @@ pub fn class<'a>(
     let inherits_char_sequence = superclass
         .as_deref()
         .is_some_and(|s| crate::code::implements_char_sequence(facades, s));
+    // A source superclass that is itself a `Number` passes its bridges on (`kotlin/Number` is the direct case).
+    let direct_number = superclass.as_deref() == Some("kotlin/Number");
+    let inherits_number = superclass
+        .as_deref()
+        .is_some_and(|s| s != "kotlin/Number" && crate::code::implements_number(facades, s));
     methods.extend(char_sequence_abstract_members(
         checked,
         &name,
@@ -1721,6 +1727,8 @@ pub fn class<'a>(
     }
     property_override_bridges(checked, &name, &mut methods)?;
     char_sequence_bridges(checked, &name, inherits_char_sequence, &mut methods)?;
+    number_bridges(checked, &name, inherits_number, &mut methods)?;
+    number_abstract_members(checked, &name, direct_number, &mut methods)?;
     // The erased bridges of the stubs come after the property getters' bridges (`getKey()Object`
     // of `Map.Entry`, then `setValue(Object)`), as BridgeLowering visits the declarations in order.
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:lower
@@ -10663,7 +10671,8 @@ fn super_constructor_call<'a>(
             code.reference_unnamed = false;
             code.function_name = function;
             let mask = mask?;
-            let owner = owner_class.internal_name();
+            // The JVM class of a built-in superclass (`kotlin.Number` is `java/lang/Number`, probe `15u42a6b3a` p).
+            let owner = code::jvm_name(&owner_class.internal_name());
             let super_descriptor = code::function_descriptor(constructor)?;
             let close = super_descriptor
                 .rfind(')')
@@ -11308,6 +11317,101 @@ pub(crate) fn override_bridges(
             .map(|id| code::jvm_name(&id.internal_name()))
             .collect();
         methods.push(bridge);
+    }
+    Ok(())
+}
+
+/// The final special bridges of a declared override of `Number.toInt()` and the other conversions: the Java
+/// members `intValue()I` (calls `toInt()I`), `longValue()J`, `floatValue()F`, `doubleValue()D`, `byteValue()B`
+/// and `shortValue()S`. The override keeps the Kotlin name; the bridge is named as the Java `Number` member.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:createBridges
+// (`addSpecialBridge`); the Java names from core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/SpecialGenericSignatures.kt
+// (`NAME_AND_SIGNATURE_TO_JVM_REPRESENTATION_NAME_MAP`). Flags, order and the bridge's target derived from kotlinc output
+// (probe `15u42a6b3a` p: `intValue` is `invokevirtual toInt:()I`, a final bridge after the class's own methods).
+fn number_bridges(
+    checked: &CheckedClass<'_>,
+    class: &str,
+    inherits_number: bool,
+    methods: &mut Vec<MethodNode>,
+) -> Result<(), String> {
+    // A subclass of a source class that is a `Number` inherits the bridges (probe `15u42a6b3a` p, `B : A()`, `E : D()`).
+    if inherits_number {
+        return Ok(());
+    }
+    for (own, overridden) in &checked.overrides {
+        let Owner::Class(id) = &overridden.owner else {
+            continue;
+        };
+        if id.internal_name() != "kotlin/Number" {
+            continue;
+        }
+        let Some((bridge, descriptor)) = code::number_value_method(&overridden.name) else {
+            continue;
+        };
+        let target = code::function_descriptor(own)?;
+        if target != descriptor
+            || methods
+                .iter()
+                .any(|m| m.name == bridge && m.descriptor == target)
+        {
+            continue;
+        }
+        let name = code::method_name(own);
+        methods.extend(special_bridges(
+            class,
+            checked.start_line,
+            (bridge, &name),
+            &target,
+            &target,
+            &[],
+            None,
+        )?);
+    }
+    Ok(())
+}
+
+/// The members of `Number` that an abstract class extending it does not declare: the abstract `toDouble()D`,
+/// `toFloat()F`, `toLong()J`, `toInt()I`, `toShort()S` and `toByte()B`, each followed by its final bridge
+/// (`doubleValue`, ...). `toChar` is open in `Number`, so it gets no abstract member and no bridge.
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:createBridges
+// (fake overrides of the abstract built-in members, then `addSpecialBridge`). Member order, after the class's own bridges,
+// derived from kotlinc output (probe `15u42a6b3a` p, `abstract class A : Number()` and `abstract class D`).
+fn number_abstract_members(
+    checked: &CheckedClass<'_>,
+    class: &str,
+    direct_number: bool,
+    methods: &mut Vec<MethodNode>,
+) -> Result<(), String> {
+    let symbol = &checked.symbol;
+    if symbol.modality != Modality::Abstract
+        || symbol.kind != kt_front::symbols::ClassKind::Class
+        || !direct_number
+    {
+        return Ok(());
+    }
+    for name in [
+        "toDouble", "toFloat", "toLong", "toInt", "toShort", "toByte",
+    ] {
+        if symbol
+            .functions
+            .iter()
+            .any(|f| f.name == name && f.params.is_empty())
+        {
+            continue;
+        }
+        let Some((bridge, descriptor)) = code::number_value_method(name) else {
+            continue;
+        };
+        methods.push(abstract_method(name, descriptor));
+        methods.extend(special_bridges(
+            class,
+            checked.start_line,
+            (bridge, name),
+            descriptor,
+            descriptor,
+            &[],
+            None,
+        )?);
     }
     Ok(())
 }
