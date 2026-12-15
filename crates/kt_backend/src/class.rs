@@ -1594,7 +1594,12 @@ pub fn class<'a>(
     // does not duplicate it); delegated `invoke` bridges follow `override_bridges` (`compareTo`, then `invoke`).
     let bridges_start = methods.len();
     methods.extend(invoke_bridge);
-    override_bridges(checked, &name, &mut methods, false)?;
+    // Function and property overrides share one pass in declaration order (`override val key` before `fun setValue`).
+    let merged_start = methods.len();
+    let mut member_groups = Vec::new();
+    override_bridges_grouped(checked, &name, &mut methods, false, &mut member_groups)?;
+    property_override_bridges(checked, &name, &mut methods, &mut member_groups)?;
+    order_bridges_by_declaration(&mut methods, merged_start, &member_groups);
     methods.extend(delegated_bridges);
     let bridges_end = methods.len();
 
@@ -1739,7 +1744,6 @@ pub fn class<'a>(
         methods.extend(own);
         methods.extend(forwarder_bridges);
     }
-    property_override_bridges(checked, &name, &mut methods)?;
     char_sequence_bridges(checked, &name, inherits_char_sequence, &mut methods)?;
     number_bridges(checked, &name, inherits_number, &mut methods)?;
     number_abstract_members(checked, &name, direct_number, &mut methods)?;
@@ -11245,7 +11249,23 @@ pub(crate) fn override_bridges(
     methods: &mut Vec<MethodNode>,
     interface: bool,
 ) -> Result<(), String> {
+    override_bridges_grouped(checked, name, methods, interface, &mut Vec::new())
+}
+
+/// `override_bridges`, recording each override's declaration key and the index where its bridges start in
+/// `methods`, so a caller can merge them with the property bridges in declaration order.
+fn override_bridges_grouped(
+    checked: &CheckedClass<'_>,
+    name: &str,
+    methods: &mut Vec<MethodNode>,
+    interface: bool,
+    groups: &mut Vec<((u32, u32), usize)>,
+) -> Result<(), String> {
     for (own, overridden) in &checked.overrides {
+        groups.push((
+            declaration_key(own.declaration.map(|d| (d.line, d.order))),
+            methods.len(),
+        ));
         let mut target = code::function_descriptor(own)?;
         // An override of a generic member returns the wrapper of its primitive result (`overrides_generic_primitive`).
         // A value class result is its underlying value, not a wrapper: the bridge boxes it (`box-impl`).
@@ -11582,8 +11602,10 @@ fn property_override_bridges(
     checked: &CheckedClass<'_>,
     name: &str,
     methods: &mut Vec<MethodNode>,
+    groups: &mut Vec<((u32, u32), usize)>,
 ) -> Result<(), String> {
     for (own, overridden) in &checked.property_overrides {
+        groups.push((property_declaration_key(own), methods.len()));
         let target = format!(
             "(){}",
             generic_getter_descriptor(checked, own, code::descriptor(&own.ty)?)
@@ -11615,6 +11637,7 @@ fn property_override_bridges(
         if !own.is_var || !overridden.is_var || !matches!(overridden.ty, Type::Param { .. }) {
             continue;
         }
+        groups.push((property_declaration_key(own), methods.len()));
         let own_descriptor = code::descriptor(&own.ty)?;
         let target = format!("({own_descriptor})V");
         let erased = "(Ljava/lang/Object;)V".to_owned();
@@ -11638,6 +11661,49 @@ fn property_override_bridges(
         )?);
     }
     Ok(())
+}
+
+/// The position of a member's declaration in its file (`line`, then the `fun`/`val` token index). A member without a
+/// declaration sorts last.
+fn declaration_key(declaration: Option<(u32, u32)>) -> (u32, u32) {
+    declaration.unwrap_or((u32::MAX, u32::MAX))
+}
+
+/// `declaration_key` of a property. A primary constructor's `val` parameter comes before the class body's members on
+/// its line (`order` 0), as kotlinc declares it first (derived from kotlinc output, sweep `s15u42a6b3b`: `class F(override
+/// val key: String) : Map.Entry<..>` has `getKey()Object` before `getValue()Object`).
+fn property_declaration_key(property: &kt_front::symbols::PropertySymbol<'_>) -> (u32, u32) {
+    match (property.declaration, property.constructor_parameter) {
+        (Some(declaration), _) => (declaration.line, declaration.order),
+        (None, Some(parameter)) => (parameter.line, 0),
+        (None, None) => (u32::MAX, u32::MAX),
+    }
+}
+
+/// The bridges of a class's function and property overrides, in declaration order: `groups` holds each override's
+/// key and the index where its bridges start in `methods[start..]`. Bridges of one member stay together, and a
+/// member's getter bridge comes before its setter bridge (stable sort).
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:lower
+// (`bridgeTargets` from `irClass.functions` in declaration order; a property accessor is a function in its property's position).
+fn order_bridges_by_declaration(
+    methods: &mut Vec<MethodNode>,
+    start: usize,
+    groups: &[((u32, u32), usize)],
+) {
+    let total = methods.len();
+    let mut ranges: Vec<((u32, u32), usize, usize)> = groups
+        .iter()
+        .enumerate()
+        .map(|(i, &(key, begin))| {
+            let end = groups.get(i + 1).map_or(total, |next| next.1);
+            (key, begin, end)
+        })
+        .collect();
+    ranges.sort_by_key(|range| range.0);
+    let tail: Vec<MethodNode> = methods.drain(start..).collect();
+    for (_, begin, end) in ranges {
+        methods.extend(tail[begin - start..end - start].iter().cloned());
+    }
 }
 
 /// The bridge of an override whose erasure differs from the overridden member's: it takes the

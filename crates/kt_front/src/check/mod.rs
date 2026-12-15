@@ -3391,18 +3391,32 @@ fn ends_in_java_to_string(value: &Expr<'_>) -> bool {
     }
 }
 
-/// A call whose declared result is a type parameter (`List.get`, `E`), whose platform type is the substituted
-/// argument's: kotlinc approximates an inferred type from it to the lower bound (`fun g(i: I) = i.get(0)` is
-/// `Int`). A boxed Java result declared as such (`Integer.valueOf`) keeps its platform type (kotlinc writes
-/// `Integer` there). Derived from kotlinc 2.4.21 output (probes `target/probe-15u42a6b6a`, `pGet`, `pLocal`,
-/// and `platop15r35aq7`, `a()`).
+/// A call of a Java `java.util` member that overrides a mapped `List` member with a non-null type-parameter
+/// result (`ArrayList.get`, `ArrayList.set`): its declared result is a type parameter whose platform type is the
+/// substituted argument's, and kotlinc takes the Kotlin signature (non-null `E`), so an inferred type from it is
+/// approximated to the lower bound (`fun g(i: I) = i.get(0)` is `Int`). A member with no Kotlin counterpart keeps
+/// its platform type (`ArrayDeque.poll`, `ArrayDeque.peek`, `TreeMap.firstKey`), and so does a nullable one
+/// (`HashMap.get`, `V?`). A boxed Java result declared as such (`Integer.valueOf`) keeps its platform type too.
+// Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/builtins/jvm/JvmBuiltInsSignatures.kt
+// (`VISIBLE_METHOD_SIGNATURES`), compiler/fir/fir-jvm/src/org/jetbrains/kotlin/fir/java/scopes/JavaClassUseSiteMemberScope.kt
+// (a Java member that overrides a Kotlin member takes its signature). The table is the JVM members of the
+// mapped `List` with a non-null result; derived from kotlinc 2.4.21 output (probes `target/probe-15u42a6b6a1`:
+// `fD`, `fP`, `fPop`, `fTF`, `fHG`, `fAG`).
 pub(crate) fn is_generic_platform_call(expr: &Expr<'_>) -> bool {
+    // `name` + JVM descriptor of the Java members that override a mapped `List` member with a non-null `E`
+    // (`List.get`, `List.set`). The Kotlin-declared `Iterator.next` and `Map.getOrDefault` are not Java calls here.
+    const KOTLIN_MEMBERS: &[&str] = &[
+        "get(I)Ljava/lang/Object;",
+        "set(ILjava/lang/Object;)Ljava/lang/Object;",
+    ];
     matches!(
         expr,
         Expr::Call { function, .. }
             if matches!(function.origin, crate::symbols::Origin::Java)
-                && matches!(&function.owner, crate::symbols::Owner::Class(id)
-                    if id.package == "java.util" && id.relative == "ArrayList")
+                && matches!(&function.owner, crate::symbols::Owner::Class(id) if id.package == "java.util")
+                && function.jvm_descriptor.as_deref().is_some_and(|descriptor| {
+                    KOTLIN_MEMBERS.contains(&format!("{}{descriptor}", function.name).as_str())
+                })
                 && (matches!(&function.return_type, Type::Param { .. })
                     || matches!(&function.return_type, Type::Flexible(lower, _)
                         if matches!(lower.as_ref(), Type::Param { .. })))

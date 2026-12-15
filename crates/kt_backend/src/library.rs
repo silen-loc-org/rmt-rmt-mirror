@@ -4577,6 +4577,7 @@ fn expand_call<'a>(
     let outer_erased_box = std::mem::take(&mut code.lambda_erased_box);
     let call_discarded = std::mem::take(&mut code.call_discarded);
     let println_argument = std::mem::take(&mut code.println_argument_call);
+    let stacked_inline = std::mem::take(&mut code.stacked_inline_receiver);
     let closed_before = code.closed_count();
     let boxed_branch = std::mem::take(&mut code.boxed_branch);
     // An expansion of a library function is nested in the expansion of the caller's inline function too.
@@ -5647,7 +5648,12 @@ fn expand_call<'a>(
         && library.code.handlers.is_empty()
         && !primitive_let_receiver
         && matches!(passed.first(), Some(Passed::Value(Expr::GetLocal { .. })));
-    if ((receiver_is_inline_call && returns_type_param)
+    // A safe call's `let` on an inline call (`xs.maxByOrNull { }?.let { }`) reads the stacked receiver, which is the
+    // inline call's result: it keeps the gap like a plain `let` on the call (derived from kotlinc output, probes `A`, `E`).
+    let stacked_inline_let = stacked_inline
+        && !primitive_let_receiver
+        && matches!(passed.first(), Some(Passed::Value(Expr::GetLocal { id, .. })) if *id == code::STACKED);
+    if (((receiver_is_inline_call || stacked_inline_let) && returns_type_param)
         || (chain_from_inline && !primitive_let_receiver)
         || temporary_let_receiver
         || in_place_let_receiver)
@@ -10112,11 +10118,16 @@ fn inline_lambda_body<'a>(
                     }
                 }
                 if unused[index] {
-                    code.op(if matches!(descriptor.as_str(), "J" | "D") {
-                        op::POP2
-                    } else {
-                        op::POP
-                    });
+                    // The plain load of the argument goes with it (see below).
+                    // The boxing of the argument goes first, then its load; a value that is not a load is popped.
+                    code.drop_unused_box();
+                    if !code.drop_last_plain_load() {
+                        code.op(if matches!(descriptor.as_str(), "J" | "D") {
+                            op::POP2
+                        } else {
+                            op::POP
+                        });
+                    }
                 } else {
                     code.store(descriptor, parameter_slots[index]);
                 }
@@ -10180,8 +10191,12 @@ fn inline_lambda_body<'a>(
                 code.insn(Insn::Type(op::CHECKCAST, class));
             }
             // An unused parameter (`_`) is cast all the same, then popped.
+            // kotlinc emits no load of it either (`{ _ -> 5L }` with a local or temporary index, probes
+            // `target/probe-15u45aba/{e,h,kb}`): the plain load that pushed it goes.
             if unused[index] {
-                code.op(op::POP);
+                if !code.drop_last_plain_load() {
+                    code.op(op::POP);
+                }
                 continue;
             }
             code.store(descriptor, parameter_slots[index]);

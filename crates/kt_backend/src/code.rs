@@ -1037,6 +1037,9 @@ pub struct Code<'a> {
     /// Whether the safe access being lowered calls an inline function (`p?.pick(..)`), whose
     /// receiver is a local read in place: no temporary is kept for it (`safe_access_link`).
     pub(crate) safe_inline_access: bool,
+    /// Whether the access lowered next reads the stacked receiver of a safe call whose receiver is an inline call
+    /// (`xs.maxByOrNull { }?.let { }`): the `let`'s receiver is then the inline call's result, which keeps its gap.
+    pub(crate) stacked_inline_receiver: bool,
     /// Whether the safe access being lowered is `String.plus` (`p?.plus("a")`), which starts with a
     /// `StringBuilder` and not with a load of its receiver.
     pub(crate) safe_builder_access: bool,
@@ -2439,6 +2442,47 @@ impl<'a> Code<'a> {
             .rev()
             .take_while(|insn| matches!(insn, Insn::Label(_)))
             .any(|insn| matches!(insn, Insn::Label(found) if *found == last_label))
+    }
+
+    /// Removes the plain local load (`iload`, `aload`, `lload`, ...) that ends the code so far, if there is one,
+    /// and says whether it did. An unused `_` lambda parameter is not loaded at all by kotlinc.
+    pub fn drop_last_plain_load(&mut self) -> bool {
+        let Some(at) = self
+            .insns
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)))
+        else {
+            return false;
+        };
+        if matches!(
+            self.insns[at],
+            Insn::Var(op::ILOAD | op::LLOAD | op::FLOAD | op::DLOAD | op::ALOAD, _)
+        ) {
+            self.insns.remove(at);
+            return true;
+        }
+        false
+    }
+
+    /// Removes the boxing that ends the code so far, `Integer.valueOf` then the `checkcast Number; intValue`
+    /// that unboxes it again (a primitive argument the lambda ignores), and says whether it did.
+    pub fn drop_unused_box(&mut self) -> bool {
+        let n = self.insns.len();
+        if n < 3 {
+            return false;
+        }
+        let boxed = matches!(
+            (&self.insns[n - 3], &self.insns[n - 2], &self.insns[n - 1]),
+            (
+                Insn::Method(op::INVOKESTATIC, _, valueof, _, _),
+                Insn::Type(op::CHECKCAST, _),
+                Insn::Method(op::INVOKEVIRTUAL, _, unbox, _, _),
+            ) if valueof == "valueOf" && unbox.ends_with("Value")
+        );
+        if boxed {
+            self.insns.truncate(n - 3);
+        }
+        boxed
     }
 
     /// Removes the load of `slot` that ends the code so far, if there is one, and says whether it did.
@@ -35020,7 +35064,12 @@ fn generic_text(
         return Ok(format!("T{name};"));
     }
     match ty {
-        Type::Flexible(lower, _) => generic_text(lower, module, scope, mode),
+        // A platform type of a primitive (`Int!` of a Java generic result) is its wrapper on the JVM, so its
+        // generic form is the wrapper too (`fun fD(q: ArrayDeque<Int>) = q.poll()` has the `Signature`
+        // `...)Ljava/lang/Integer;`). Derived from kotlinc 2.4.21 output (probe `target/probe-15u42a6b6a1`).
+        Type::Flexible(lower, _) => Ok(crate::lambda::boxed(&generic_text(
+            lower, module, scope, mode,
+        )?)),
         Type::Class { id, args, .. } if id.internal_name() == "kotlin/Array" => {
             match args.first() {
                 Some(TypeArg::Type(Variance::In, _)) => Ok(format!("[{OBJECT_DESCRIPTOR}")),
@@ -36398,7 +36447,27 @@ fn safe_access_link<'a>(
                 && function.name == "takeIf"
                 && args.iter().any(|a| matches!(a, Argument::Value(Expr::Lambda(_)))));
     code.chain_statement_link = chain_null.is_some() && !chain_elvis;
+    let mut inner_receiver = receiver;
+    while let Expr::TypeOp {
+        operator: kt_front::fir::TypeOperator::SmartCast,
+        operand,
+        ..
+    } = inner_receiver
+    {
+        inner_receiver = operand;
+    }
+    // A `T`-returning receiver call on its own receiver (`takeIf`) takes no gap (as the receiver of `let` does in
+    // `expand_call`), so only a receiver whose return type is not its receiver's `T` (`maxByOrNull`) counts.
+    // A link of a chain (`s?.let { }?.let { }`) keeps no gap for its receiver's inline call (derived from kotlinc
+    // output, fixture `tri15g6hs`).
+    code.stacked_inline_receiver = !chained
+        && matches!(inner_receiver, Expr::Call { function, .. }
+        if function.flags.inline
+            && !matches!((&function.return_type, &function.receiver),
+                (Type::Param { id: returned, .. }, Some(Type::Param { id, .. })) if id == returned))
+        && matches!(&plain, Expr::Call { function, .. } if function.flags.inline);
     let result = expression(code, facades, &plain);
+    code.stacked_inline_receiver = false;
     code.chain_statement_link = false;
     code.keep_receiver_copy = false;
     STACKED_LOCAL_LINK.with(|flag| flag.set(outer_local_link));
