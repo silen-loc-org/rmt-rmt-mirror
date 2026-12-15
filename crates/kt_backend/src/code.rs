@@ -532,6 +532,11 @@ pub struct Code<'a> {
     pub(crate) source_reset_at: Option<usize>,
     /// The line written again after a merged primitive value of an inline call is unboxed.
     pub(crate) unbox_line: Option<u32>,
+    /// Set by `optional_nop_before_labels_at` for a merged value's lambda `nop`: the value's line is then
+    /// written before its cast, not after its unboxing.
+    pub(crate) nop_initializer_line: bool,
+    /// The line label of the `nop` that `optional_nop_before_labels_at` wrote (`scope_body_end`).
+    pub(crate) nop_marked_label: Option<usize>,
     /// The number of line entries when the last inline expansion ended: kotlinc forgets its last
     /// line there, so the next mark of any line writes an entry.
     pub(crate) line_reset_at: Option<usize>,
@@ -3645,6 +3650,53 @@ impl<'a> Code<'a> {
 
     pub fn optional_nop(&mut self) {
         self.insns.push(Insn::Op(OPTIONAL_NOP));
+    }
+
+    /// The `nop` of a lambda's `return` before a merged value's cast, marked with the call's `line`: kotlinc
+    /// keeps it because a line starts at it (`line 4: 46` of `R.a`, probe `getorelse15u41k1b`). It goes after
+    /// the labels that end the lambda's locals (they end before the `nop`) and before the other labels, so
+    /// the join's jump goes past it (`nop; goto end` of `processReturns`).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:processReturns
+    pub fn optional_nop_before_labels_at(&mut self, line: u32) {
+        let ends: Vec<usize> = self.closed.iter().map(|node| node.end).collect();
+        let mut at = self
+            .insns
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)))
+            .map_or(0, |at| at + 1);
+        let mut scan = at;
+        while let Some(Insn::Label(found)) = self.insns.get(scan) {
+            if ends.contains(found) {
+                at = scan + 1;
+            }
+            scan += 1;
+        }
+        let label = self.new_label();
+        self.insns.insert(at, Insn::Label(label));
+        self.insns.insert(at + 1, Insn::Op(OPTIONAL_NOP));
+        self.lines.push((label, line));
+        self.nop_initializer_line = true;
+        self.nop_marked_label = Some(label);
+        self.trailing_inline_only_nop = None;
+    }
+
+    /// The end of a lambda's scope that closes right after the `nop` of `optional_nop_before_labels_at`: the
+    /// locals end before that `nop`, as kotlinc's do. Else here.
+    pub fn scope_body_end(&mut self) -> usize {
+        if let Some(label) = self.nop_marked_label.take()
+            && let Some(pos) = self
+                .insns
+                .iter()
+                .position(|insn| matches!(insn, Insn::Label(l) if *l == label))
+        {
+            let mut tail = self.insns[pos + 1..]
+                .iter()
+                .filter(|insn| !matches!(insn, Insn::Label(_)));
+            if matches!(tail.next(), Some(Insn::Op(OPTIONAL_NOP))) && tail.next().is_none() {
+                return label;
+            }
+        }
+        self.here()
     }
 
     /// An optional `nop` that keeps the bookkeeping of `op(NOP)`: the last expansion's `nop` is no longer
@@ -16990,6 +17042,31 @@ fn get_property<'a>(
             // through the bridge. Derived from kotlinc output (probe `15u42a6b3` cs).
             // Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/BuiltinSpecialProperties.kt
             (java_name, "length".to_owned())
+        } else if symbol.name == "size"
+            && symbol.receiver.is_none()
+            && matches!(symbol.origin, Origin::Source { .. })
+            && matches!(symbol.ty, Type::Class { ref id, .. } if id.internal_name() == "kotlin/Int")
+            && implements_collection(facades, &named.internal_name())
+        {
+            // A source class's `size` is its `Collection.size`, which kotlinc calls as the Java `size()` (the
+            // bridge of the override calls `getSize()`). Same as `length` above. Derived from kotlinc output
+            // (fixture `coll15u42a6b2ba`: `invokevirtual D.size()I` for `class D : AbstractList<String>()`).
+            // Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/BuiltinSpecialProperties.kt
+            (java_name, "size".to_owned())
+        } else if symbol.receiver.is_none()
+            && matches!(symbol.name.as_str(), "keys" | "values" | "entries")
+            && implements_map(facades, &named.internal_name())
+        {
+            // The `keys`, `values` and `entries` of a source map (an override, or inherited from `AbstractMap`) are the
+            // `Map` methods `keySet()`, `values()` and `entrySet()`, as for the built-in ones below. Derived from kotlinc output
+            // (probe `15u42a6b2ba` m: `M.entrySet` for `override val entries` of `class M : AbstractMap`).
+            // Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/java/BuiltinSpecialProperties.kt
+            let special = match symbol.name.as_str() {
+                "keys" => "keySet",
+                "values" => "values",
+                _ => "entrySet",
+            };
+            (java_name, special.to_owned())
         } else if class.internal_name() == "kotlin/Enum"
             || (class.internal_name().starts_with("kotlin/collections/") && symbol.name == "size")
         {
@@ -17082,6 +17159,47 @@ fn get_property<'a>(
 /// is its JVM name).
 pub(crate) fn implements_char_sequence(facades: &Module<'_>, class: &str) -> bool {
     implements_builtin(facades, class, "kotlin/CharSequence")
+}
+
+/// Whether a source class of the module is a collection or a map through its supertypes: it extends a
+/// built-in collection class (`AbstractList`, `AbstractSet`, `AbstractMap`, ...) or implements one of
+/// the collection interfaces (`class` is its JVM name). The built-in classes are not in the module's
+/// hierarchy, so their names are checked.
+pub(crate) fn implements_collection(facades: &Module<'_>, class: &str) -> bool {
+    const COLLECTIONS: &[&str] = &[
+        "kotlin/collections/Collection",
+        "kotlin/collections/MutableCollection",
+        "kotlin/collections/List",
+        "kotlin/collections/MutableList",
+        "kotlin/collections/Set",
+        "kotlin/collections/MutableSet",
+        "kotlin/collections/Map",
+        "kotlin/collections/MutableMap",
+        "kotlin/collections/AbstractCollection",
+        "kotlin/collections/AbstractList",
+        "kotlin/collections/AbstractSet",
+        "kotlin/collections/AbstractMap",
+        "kotlin/collections/AbstractMutableList",
+        "kotlin/collections/AbstractMutableCollection",
+        "kotlin/collections/AbstractMutableSet",
+        "kotlin/collections/AbstractMutableMap",
+    ];
+    COLLECTIONS
+        .iter()
+        .any(|builtin| implements_builtin(facades, class, builtin))
+}
+
+/// Whether a source class of the module is a map through its supertypes (`class` is its JVM name), as
+/// `implements_collection` checks for collections.
+pub(crate) fn implements_map(facades: &Module<'_>, class: &str) -> bool {
+    const MAPS: &[&str] = &[
+        "kotlin/collections/Map",
+        "kotlin/collections/MutableMap",
+        "kotlin/collections/AbstractMap",
+        "kotlin/collections/AbstractMutableMap",
+    ];
+    MAPS.iter()
+        .any(|builtin| implements_builtin(facades, class, builtin))
 }
 
 /// Whether a source class of the module extends `kotlin.Number` through its supertypes (`class` is its JVM name).

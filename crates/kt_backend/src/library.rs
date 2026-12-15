@@ -7929,6 +7929,28 @@ fn expand_call<'a>(
                                 code.insn(Insn::Jump(op::GOTO, end));
                             }
                             value_nop = true;
+                        } else if library.inline_only
+                            && has_jumps
+                            && initializer_expansion
+                            && merges_values
+                            && result == OBJECT
+                            && expected
+                                .as_ref()
+                                .is_some_and(|e| e.len() == 1 || e.starts_with('L'))
+                            && !lambda_slots.is_empty()
+                            && calls_function
+                            && !unit_expansion
+                            && !dead_after_lambda
+                            && lambda_invoke_before_return(&insns[..index])
+                        {
+                            // A variable's initializer whose merged value is cast or unboxed (`val c = xs.getOrElse(3) { 7 }`,
+                            // `val s = ..getOrElse(4) { "z" }`) keeps the `nop` of the lambda's `return`, marked with the
+                            // call's line before the cast; the other branch's `goto` lands after it (derived from kotlinc
+                            // output, probe `tests/pending/getorelse15u41k1b`: `line 4: 46`, `nop`, `checkcast`). The argument
+                            // form (`println(xs.getOrElse(3) { 8 })`) has no `nop`.
+                            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:processReturns
+                            code.optional_nop_before_labels_at(call_line);
+                            value_nop = true;
                         } else if !library.inline_only
                             && *opcode == op::ARETURN
                             && !lambda_slots.is_empty()
@@ -8570,6 +8592,8 @@ fn expand_call<'a>(
         && expected.as_ref().is_some_and(|e| e.len() == 1 && e != "V")
         && !lambda_value;
     let mut line_before_cast = false;
+    // The line of a lambda's `nop` before the cast (`optional_nop_before_labels_at`) is the one before the cast.
+    let nop_line = std::mem::take(&mut code.nop_initializer_line);
     // An `@InlineOnly` body without a lambda whose merged value is cast: its line is written after
     // the cast only, and that entry is kotlinc's next mark (no reset is left behind).
     let cast_line_only = merges_values
@@ -8612,7 +8636,7 @@ fn expand_call<'a>(
         if merged_primitive && initializer_expansion && !library.inline_only && !unboxed_initializer
         {
             code.line_again(call_line);
-        } else if merged_primitive && !unboxed_initializer {
+        } else if merged_primitive && !unboxed_initializer && !nop_line {
             code.unbox_line = Some(call_line);
         }
     } else if (code.inside_condition
@@ -8733,7 +8757,7 @@ fn expand_call<'a>(
             // nor has an argument moved in place (its call marked the line before it).
         } else if call_line_marked && !code.inside_condition {
             // The body's line is before the receiver's load that it took (`code.call_line_marked`).
-        } else if line_before_cast || initializer_line {
+        } else if line_before_cast || initializer_line || nop_line {
             // Written before the cast (above).
         } else if discarded_generic {
             // A discarded value that the expansion drops writes no line after it: kotlinc's `getOrPut` statement
@@ -10414,7 +10438,7 @@ fn inline_lambda_body<'a>(
             }
             code.op(op::NOP);
             // The body's locals end before the second `nop`, as kotlinc's do.
-            let body_end = code.here();
+            let body_end = code.scope_body_end();
             code.close_lambda_scope(scope, body_end, parameter_start);
             if let Some(line) = call_line {
                 raw_line(code, line);
@@ -10522,7 +10546,7 @@ fn inline_lambda_body<'a>(
         leaves_value = !popped;
         // The body's locals end where the `Unit` value is pushed (`use { it.mark(1) }`), before it.
         if !discarded_unit {
-            let body_end = code.here();
+            let body_end = code.scope_body_end();
             code.close_lambda_scope(scope, body_end, parameter_start);
             if !top_level && !placeholder && code.library_depth > 0 {
                 for (slot, kind) in &spills {
@@ -10557,7 +10581,7 @@ fn inline_lambda_body<'a>(
             let assignment = lambda_ends_with_assignment(lambda)
                 && lambda_unit_end(lambda).is_none_or(|end| Some(end) == call_line);
             if assignment {
-                let body_end = code.here();
+                let body_end = code.scope_body_end();
                 code.close_lambda_scope(scope, body_end, parameter_start);
             }
             if let Some(line) = lambda_unit_end(lambda).or(call_line) {
@@ -10567,7 +10591,7 @@ fn inline_lambda_body<'a>(
             // The locals end before the second `nop`, which has the call's line again, and the return
             // (`goto`) too.
             if !assignment {
-                let body_end = code.here();
+                let body_end = code.scope_body_end();
                 code.close_lambda_scope(scope, body_end, parameter_start);
                 if let Some(line) = call_line {
                     raw_line(code, line);
@@ -10591,7 +10615,7 @@ fn inline_lambda_body<'a>(
         // has none, and the statement pops none (row 15r44c).
         code.no_value_expansion = true;
         // The body's locals end where its value would be (before the lambda's `nop`), as kotlinc's do.
-        let body_end = code.here();
+        let body_end = code.scope_body_end();
         code.close_lambda_scope(scope, body_end, parameter_start);
         0
     } else {
@@ -10793,7 +10817,7 @@ fn inline_lambda_body<'a>(
                 code.optional_nop();
             }
         }
-        let body_end = code.here();
+        let body_end = code.scope_body_end();
         code.close_lambda_scope(scope, body_end, parameter_start);
         if !top_level && !placeholder && code.library_depth > 0 {
             for (slot, kind) in &spills {

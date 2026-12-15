@@ -1990,9 +1990,33 @@ pub fn abstract_list_members<'a>(
         else {
             continue;
         };
+        // A superclass that has the member non-abstract (the stdlib `AbstractList` has `contains`, `indexOf`,
+        // `lastIndexOf`) provides it: no abstract member here.
+        // Derived from kotlinc output, probes `p1` (`X2 : AbstractList<String>`, `X5<T> : AbstractList<T>`).
+        let mut inherited = false;
+        let mut superclass = direct_superclass(session, class)?;
+        while let Some(current) = superclass {
+            inherited |= current.functions.iter().any(|f| {
+                f.name == name
+                    && f.params.len() == 1
+                    && f.modality != crate::symbols::Modality::Abstract
+            });
+            superclass = direct_superclass(session, &current)?;
+        }
+        if inherited {
+            continue;
+        }
+        // A type parameter or `Any` element erases to `Object`, the erasure of the member itself: kotlinc
+        // emits no abstract member and no special bridge (`X1 : List<Any>`, `Direct<T> : List<T>`).
+        // Derived from kotlinc output, probes `p1` and `absl15u42a6b2a`.
+        let element = substitute(&function.params[0].ty, &substitution);
+        if matches!(&element, Type::Param { .. })
+            || matches!(&element, Type::Class { id, .. } if id.internal_name() == "kotlin/Any")
+        {
+            continue;
+        }
         // A mutable element type without a `TypeIntrinsics` check (`MutableIterable`, `MutableMap.MutableEntry`)
         // is not handled yet.
-        let element = substitute(&function.params[0].ty, &substitution);
         if let Type::Class { id, .. } = &element {
             let name = id.internal_name();
             let mutable = name.starts_with("kotlin/collections/Mutable")
