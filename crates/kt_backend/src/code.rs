@@ -17073,6 +17073,28 @@ fn get_property<'a>(
     dispatch: Option<&Expr<'a>>,
     line: u32,
 ) -> Result<String, String> {
+    // A smart-cast receiver of a property its original type declares is read on that type, with no cast
+    // (`log.append(e.at)` of a `SimEvent` smart-cast to `Tick`, `at` declared on `SimEvent`: kotlinc calls
+    // `SimEvent.getAt` on `e`). A property declared in the subclass keeps the cast. Derived from kotlinc
+    // output (probe p5 of row 15u41jab); same rule as the smart-cast receiver of a call above.
+    let unwrapped = match (property, dispatch) {
+        (
+            kt_front::fir::PropertyTarget::Property(symbol),
+            Some(Expr::TypeOp {
+                operator: kt_front::fir::TypeOperator::SmartCast,
+                operand,
+                ..
+            }),
+        ) if matches!((&symbol.owner, erased_class(&operand.ty())),
+            (Owner::Class(declaring), Some(original))
+                if jvm_name(&declaring.internal_name()) == jvm_name(&original.internal_name())
+                    && jvm_name(&original.internal_name()) != "java/lang/Object") =>
+        {
+            Some(operand.as_ref())
+        }
+        _ => None,
+    };
+    let dispatch = unwrapped.or(dispatch);
     if let (kt_front::fir::PropertyTarget::Property(symbol), Some(receiver)) = (property, dispatch)
         && symbol.name == "code"
         && matches!(&receiver.ty(), Type::Class { id, .. } if id.internal_name() == "kotlin/Char")
@@ -26727,6 +26749,23 @@ fn if_statement<'a>(
         if let Some((variable, slot)) = switch_variable(code, &branches) {
             let split = lateinit_split(code);
             int_when(code, facades, variable, slot, &branches, None, None)?;
+            lateinit_join(code, split, otherwise.is_some_and(|o| is_nothing(&o.ty())));
+            return Ok(());
+        }
+        // The same over a non-null `String` local (`if (s == "aa" || s == "bb") ... else if (s == "cc") ...`): kotlinc
+        // switches on the hash code and compares with `equals` (`Kotlin: SwitchGenerator.generate`, derived from
+        // kotlinc output, fixture `strchain15u41jdabaa`).
+        if let Some((variable, slot, cases)) = string_switch_variable(code, &branches) {
+            let split = lateinit_split(code);
+            string_when(
+                code,
+                facades,
+                variable,
+                (slot, false),
+                &branches,
+                &cases,
+                None,
+            )?;
             lateinit_join(code, split, otherwise.is_some_and(|o| is_nothing(&o.ty())));
             return Ok(());
         }

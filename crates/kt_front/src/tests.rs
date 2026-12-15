@@ -370,6 +370,51 @@ fn function_reference_must_fit_the_expected_return_type() {
     );
 }
 
+#[test]
+fn extension_reference_must_fit_the_expected_return_type() {
+    let Some(classpath) = classpath() else {
+        eprintln!("skipped: no standard library or JDK found");
+        return;
+    };
+    // kotlinc 2.4.21 on `twice("q", { it + it }, String::trim)` with `finish: (T) -> Int`: every overload of
+    // `trim` is listed as `none of the following candidates is applicable:` (order and text differ here).
+    let rejected = files(&[
+        "fun <T> twice(start: T, step: (T) -> T, finish: (T) -> Int): Int {\n\
+         return finish(step(step(start)))\n}\n\
+         fun main() {\n    println(twice(\"q\", { it + it }, String::trim))\n}\n",
+    ]);
+    let module = SourceModule::new(&rejected);
+    let session = crate::Session::new(&module, &classpath);
+    let result = crate::check::check_module(&session).expect("checks");
+    let messages: Vec<&str> = result
+        .errors
+        .iter()
+        .flatten()
+        .map(|e| e.message.as_str())
+        .collect();
+    assert_eq!(messages.len(), 1, "{messages:#?}");
+    assert!(
+        messages[0].starts_with("none of the following candidates is applicable:"),
+        "{messages:#?}"
+    );
+    assert!(messages[0].contains("kotlin.String.trim(): kotlin.String"));
+    // An extension whose return is the expected `Int` fits.
+    let accepted = files(&[
+        "fun <T> twice(start: T, step: (T) -> T, finish: (T) -> Int): Int {\n\
+         return finish(step(step(start)))\n}\n\
+         fun String.weight(): Int = length * 3\n\
+         fun main() {\n    println(twice(\"q\", { it + it }, String::weight))\n}\n",
+    ]);
+    let module = SourceModule::new(&accepted);
+    let session = crate::Session::new(&module, &classpath);
+    let result = crate::check::check_module(&session).expect("checks");
+    assert!(
+        result.errors.iter().all(|e| e.is_empty()),
+        "{:#?}",
+        result.errors
+    );
+}
+
 /// Checks a module's sources and returns the errors found.
 fn check_sources(paths: &[PathBuf], classpath: &Classpath) -> Vec<String> {
     let sources: Vec<SourceFile> = paths

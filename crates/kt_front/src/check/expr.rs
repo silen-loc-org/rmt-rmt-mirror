@@ -5163,7 +5163,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         // (T) -> String` and `fun len(s: String): Int`). Checked for concrete class types of a non-generic,
         // non-extension function only; the rule is derived from kotlinc output (probe `15u35g2bbba`:
         // `inapplicable candidate(s): fun len(s: String): Int`), not fetched at the pinned commit. An extension
-        // has kotlinc's list of candidates as its message, so it is left out.
+        // has kotlinc's list of candidates as its message: see the block before `let mut params`.
         if let Some((_, _, expected_return)) = &expected_parts
             && function.receiver.is_none()
             && function.type_params.is_empty()
@@ -5186,6 +5186,60 @@ impl<'s, 'a> Checker<'s, 'a> {
                 ),
             );
             return Ok(Checker::error_expr(line));
+        }
+        // An extension reference (`String::trim` for `finish: (T) -> Int`) whose return type is a concrete class
+        // that is not a subtype of the expected concrete return type: kotlinc reports every candidate of the name
+        // as `none of the following candidates is applicable:`, one `fun Receiver.name(params): Ret` line each. It
+        // is an error only when no candidate of the name fits (a candidate with a type-variable or non-class
+        // return is assumed to fit). Derived from kotlinc output (probe `15u35g2bbbaa`: `String::trim` lists
+        // `CharSequence.trim` and `String.trim` for each overload); kotlinc's candidate order is the stdlib
+        // declaration order, not reproduced here. The rule is not fetched at the pinned commit.
+        if let Some((_, _, expected_return)) = &expected_parts
+            && function.receiver.is_some()
+            && receiver_type.is_some()
+            && function.type_params.is_empty()
+            && is_class_without_params(&return_type)
+            && is_class_without_params(expected_return)
+            && !matches!(expected_return, Type::Class { id, .. } if *id == kotlin("Unit"))
+            && !self.session.is_subtype(&return_type, expected_return)?
+        {
+            let mut fits = false;
+            for (candidate, _) in &candidates {
+                let ret = self.function_return_type(candidate)?;
+                if !is_class_without_params(&ret)
+                    || self.session.is_subtype(&ret, expected_return)?
+                {
+                    fits = true;
+                    break;
+                }
+            }
+            if !fits {
+                let mut lines = vec!["none of the following candidates is applicable:".to_owned()];
+                for (candidate, _) in &candidates {
+                    let receiver = match &candidate.receiver {
+                        Some(receiver) => format!("{}.", self.describe(receiver)),
+                        None => String::new(),
+                    };
+                    let mut signature = Vec::new();
+                    for parameter in &candidate.params {
+                        let text = match &parameter.vararg_element {
+                            Some(element) => {
+                                format!("vararg {}: {}", parameter.name, self.describe(element))
+                            }
+                            None => format!("{}: {}", parameter.name, self.describe(&parameter.ty)),
+                        };
+                        signature.push(text);
+                    }
+                    let ret = self.function_return_type(candidate)?;
+                    lines.push(format!(
+                        "fun {receiver}{name}({}): {}",
+                        signature.join(", "),
+                        self.describe(&ret)
+                    ));
+                }
+                self.error(line, lines.join("\n  "));
+                return Ok(Checker::error_expr(line));
+            }
         }
         let mut params: Vec<Type> = Vec::new();
         if takes_receiver {
