@@ -811,6 +811,8 @@ pub struct Code<'a> {
     pub(crate) boxed_elvis_right: bool,
     /// Set by `if_value` for a branch that is a block: the block's locals end where its value is computed.
     pub(crate) branch_block: bool,
+    /// Set by `if_statement` for a block branch: the block's locals end before the `pop` of its last value.
+    pub(crate) if_branch: bool,
     /// Set by `library::expand` for the value of one of its parameters, which `expression` takes.
     pub(crate) direct_inline_value: bool,
     /// The `vararg` array of the value being evaluated keeps its slot (the first argument of an
@@ -1178,6 +1180,25 @@ impl<'a> Code<'a> {
     pub fn here(&mut self) -> usize {
         let label = self.new_label();
         self.mark(label);
+        label
+    }
+
+    /// A label at the current position, before a `pop` that ends the code: the value of a branch block's last
+    /// statement is discarded by that `pop`, and the block's locals end before it. Derived from kotlinc output
+    /// (probe `p4` of row 15u45c: `if (c) { var v = 0L; out.add(v) }`, the `LocalVariableTable` length of `v`
+    /// stops at the `pop` of `add`'s Boolean).
+    pub fn here_before_discard(&mut self) -> usize {
+        let label = self.new_label();
+        match self
+            .insns
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)))
+        {
+            Some(at) if matches!(self.insns[at], Insn::Op(op::POP | op::POP2)) => {
+                self.insns.insert(at, Insn::Label(label));
+            }
+            _ => self.mark(label),
+        }
         label
     }
 
@@ -4694,12 +4715,13 @@ fn optimize_temporary_vals(
             if !matches!(insns[load], Insn::Var(op::ALOAD, _)) {
                 continue;
             }
-            // The value is read once: the slot's next use after the load is a store (or none), so no other read
-            // of the value follows (`at` holds the slot's uses in order).
-            if at
-                .get(position + 2)
-                .is_some_and(|&after| !matches!(insns[after], Insn::Var(op::ASTORE, _)))
-            {
+            // The value is read once: the slot's next use after the load is a store of any kind (or none), so no other
+            // read of the value follows (`at` holds the slot's uses in order). An `istore` that reuses the slot
+            // (`val same = ..` after the statement) does not keep the temporary (derived from kotlinc output,
+            // fixture `safelet15u44a1aaca`, `c29` line 71).
+            if at.get(position + 2).is_some_and(|&after| {
+                !matches!(insns[after], Insn::Var(opcode, _) if (op::ISTORE..=op::ASTORE).contains(&opcode))
+            }) {
                 continue;
             }
             // A named local of the slot whose range reaches the load keeps the temporary (`val headerAge = ..`
@@ -23995,7 +24017,12 @@ pub(crate) fn when_branch<'a>(
             cast_generic_branch(code, facades, body, &pushed, descriptor);
             Ok(())
         }
-        None => branch(code, facades, body),
+        None => {
+            code.if_branch = matches!(body, Expr::Block { .. });
+            let lowered = branch(code, facades, body);
+            code.if_branch = false;
+            lowered
+        }
     }
 }
 
@@ -26129,7 +26156,9 @@ fn if_statement<'a>(
     jump(code, facades, condition, else_label, false)?;
     branch_line(code, then, None);
     let mut split = lateinit_split(code);
+    code.if_branch = otherwise.is_some() && matches!(then, Expr::Block { .. });
     branch(code, facades, then)?;
+    code.if_branch = false;
     lateinit_then_done(code, &mut split, then);
     match otherwise {
         Some(otherwise) => {
@@ -26139,7 +26168,9 @@ fn if_statement<'a>(
             }
             code.mark(else_label);
             branch_line(code, otherwise, Some(then_inline_call(then)));
+            code.if_branch = matches!(otherwise, Expr::Block { .. });
             branch(code, facades, otherwise)?;
+            code.if_branch = false;
             lateinit_join(code, split, is_nothing(&otherwise.ty()));
             code.mark(end);
         }
@@ -26411,6 +26442,15 @@ fn condition_value<'a>(
 fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Result<(), String> {
     match expr {
         Expr::Block { statements, .. } => {
+            // Only a primitive value (`out.add(v)`: `Z`, `c + 1`: `I`) discarded in an `if` with `else` ends the scope before its
+            // `pop`; an object value (`map.remove(k)`) or a branch without `else` ends after it (derived from kotlinc output,
+            // probes `p5`, `p6`: `t4`, `t13`, `t11` before the `pop`; `t7`, `t8`, `t9` after it).
+            let before_discard = std::mem::take(&mut code.if_branch)
+                && matches!(
+                    statements.last(),
+                    Some(Statement::Expr(value))
+                        if matches!(descriptor(&value.ty()).as_deref(), Ok(d) if d.len() == 1 && d != "V")
+                );
             let scope = code.open_scope();
             // The last statement of a branch is its value: a wide inline result is boxed there.
             match statements.split_last() {
@@ -26423,7 +26463,11 @@ fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Res
                 }
                 _ => block_statements(code, facades, statements)?,
             }
-            let end = code.here();
+            let end = if before_discard {
+                code.here_before_discard()
+            } else {
+                code.here()
+            };
             code.close_scope(scope, end);
             Ok(())
         }

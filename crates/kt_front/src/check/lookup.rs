@@ -340,6 +340,15 @@ pub fn overridden_properties<'a>(
     Ok(out)
 }
 
+/// The JDK 21 `SequencedCollection` members that a Java collection class declares itself
+/// (`LinkedList.getFirst()`). Kotlin's `JvmMappedScope` hides the `List` copies from Kotlin
+/// receivers, but a Java class's own declaration stays visible: kotlinc calls
+/// `LinkedList.getFirst()` as `Integer` with no check.
+// Kotlin: compiler/fir/fir-jvm/src/org/jetbrains/kotlin/fir/scopes/jvm/JvmMappedScope.kt:processFunctionsByName
+// (`isDeclaredInMappedJavaClass`); derived from kotlinc output for `LinkedList<Int>().getFirst()`
+// (`Integer` result, `checkcast Integer`).
+const SEQUENCED_MEMBERS: &[&str] = &["getFirst", "getLast"];
+
 pub fn member_functions<'a>(
     session: &Session<'a>,
     ty: &Type,
@@ -368,7 +377,11 @@ pub fn member_functions<'a>(
             .filter(|f| f.name == name && !f.flags.is_static)
             .filter(|_| !outside)
             .filter(|f| !mapped || mapped_visible(&class, f, mutable))
-            .filter(|f| !java_subclass || !hidden.contains(&erased_members(session, f)))
+            .filter(|f| {
+                !java_subclass
+                    || SEQUENCED_MEMBERS.contains(&name)
+                    || !hidden.contains(&erased_members(session, f))
+            })
         {
             let key = signature_key(session, function, &map);
             match signatures.get(&key) {
