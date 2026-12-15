@@ -199,8 +199,11 @@ pub struct InlinedClass<'a> {
     pub name: String,
     /// The library class that is copied.
     pub library: String,
-    pub lambda: Rc<Lambda<'a>>,
-    /// The index of the lambda among the constructor's parameters.
+    /// The lambda literal of the call, inlined into the copy's methods. `None` when the call passes a
+    /// function value (a parameter of the caller): the copy keeps the value in its field and calls it.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/AnonymousObjectTransformer.kt:extractParametersMappingAndPatchConstructor
+    pub lambda: Option<Rc<Lambda<'a>>>,
+    /// The index of the lambda (or of the function value) among the constructor's parameters.
     pub lambda_index: usize,
     /// The class and method of the caller that the copy is enclosed by, with the method's descriptor.
     pub owner: String,
@@ -262,6 +265,25 @@ fn platform_keys_receiver(receiver: Option<&Expr<'_>>) -> bool {
 /// slot of a library body reaches.
 const CAPTURE_ALIAS_BASE: u32 = 0x4000_0000;
 
+/// The function argument of a copy's constructor call: the lambda literal of the call (with its lambda), or else the
+/// function-typed parameter when the call passes a function value (`countBy(items, key)` with `key` a parameter), which
+/// the copy keeps in a field and calls. Derived from kotlinc output (`countBy$$inlined$groupingBy$1` has a `$keySelector`
+/// field of `Function1`, and its `keyOf` calls `$keySelector.invoke`).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/AnonymousObjectTransformer.kt:extractParametersMappingAndPatchConstructor
+fn copied_function<'a>(
+    args: &[u32],
+    lambda_slots: &HashMap<u32, Rc<Lambda<'a>>>,
+    descriptor: &str,
+) -> Option<(usize, Option<Rc<Lambda<'a>>>)> {
+    if let Some(index) = args.iter().position(|slot| lambda_slots.contains_key(slot)) {
+        return Some((index, lambda_slots.get(&args[index]).cloned()));
+    }
+    method_parameters(descriptor)
+        .iter()
+        .position(|parameter| parameter.starts_with("Lkotlin/jvm/functions/Function"))
+        .map(|index| (index, None))
+}
+
 /// Replaces `new C(lambda)` for a library anonymous class `C` by `new Copy()`, recording the copy with
 /// the lambda, as kotlinc does for an inline body. The argument is dropped with the lambda's load.
 #[allow(clippy::too_many_arguments)]
@@ -304,15 +326,16 @@ fn copy_captured_lambdas<'a>(
                 insns.get(end)
                 && owner == class
                 && name == "<init>"
-                && let Some(lambda_index) =
-                    args.iter().position(|slot| lambda_slots.contains_key(slot))
-                && let Some(lambda) = lambda_slots.get(&args[lambda_index]).cloned()
+                && let Some((lambda_index, lambda)) =
+                    copied_function(&args, lambda_slots, descriptor)
                 && method_parameters(descriptor).len() == args.len()
             {
+                // A function value (no lambda literal) stays a parameter of the copy, kept in a field.
+                let kept_lambda = lambda.is_none();
                 let mut kept: String = method_parameters(descriptor)
                     .iter()
                     .enumerate()
-                    .filter(|(position, _)| *position != lambda_index)
+                    .filter(|(position, _)| kept_lambda || *position != lambda_index)
                     .map(|(_, parameter)| parameter.as_str())
                     .collect();
                 // The locals the lambda captures are read from their slots here and passed after the
@@ -320,7 +343,10 @@ fn copy_captured_lambdas<'a>(
                 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/AnonymousObjectTransformer.kt:extractParametersMappingAndPatchConstructor
                 let mut captures: Vec<CapturedValue> = Vec::new();
                 let mut this_capture: Option<String> = None;
-                for capture in &lambda.captures {
+                let literal_captures: &[kt_front::fir::Capture] = lambda
+                    .as_ref()
+                    .map_or(&[], |lambda| lambda.captures.as_slice());
+                for capture in literal_captures {
                     if let kt_front::fir::Capture::This = capture {
                         this_capture =
                             Some(format!("L{};", code.this_class.clone().unwrap_or_default()));
@@ -399,7 +425,7 @@ fn copy_captured_lambdas<'a>(
                 out.push(Insn::Type(op::NEW, copy.clone()));
                 out.push(Insn::Op(op::DUP));
                 for (position, slot) in args.iter().enumerate() {
-                    if position != lambda_index {
+                    if kept_lambda || position != lambda_index {
                         out.push(Insn::Var(op::ALOAD, *slot as i32));
                     }
                 }
@@ -478,12 +504,20 @@ pub fn inlined_class<'a>(
     let caller_facade = class.owner.clone();
     // The lambda's body lines map to the virtual lines after the library's: from the body's first
     // line, over its lines (`5,2:74` for a body on lines 5 and 6, derived from kotlinc output).
-    let (body_first, body_last) = match &*class.lambda.body {
-        kt_front::fir::Expr::Block {
-            statements,
-            end_line,
-            ..
-        } => match statements.first() {
+    // A function value has no body in the caller: its copy keeps the library's source map and lines.
+    let (body_first, body_last) = match class
+        .lambda
+        .as_deref()
+        .map(|lambda| (&*lambda.body, lambda))
+    {
+        Some((
+            kt_front::fir::Expr::Block {
+                statements,
+                end_line,
+                ..
+            },
+            lambda,
+        )) => match statements.first() {
             Some(kt_front::fir::Statement::Expr(first)) if *end_line >= first.line() => {
                 // The range ends at the closing brace when the lambda returns `Unit` (its implicit `return` is on
                 // the brace line, whatever the last statement's type: `history.add(..)` in an `observable` is
@@ -492,7 +526,7 @@ pub fn inlined_class<'a>(
                 // non-`Unit` last statement and `}` on line 47 (sweep `e01`, probes `probe15u41k5` O1 to O12);
                 // `45:74` for `vetoable` with `}` on line 46 (O9), `50,2:74` for two statements and `}` on 52 (O10).
                 let returns_unit = matches!(
-                    &class.lambda.return_type,
+                    &lambda.return_type,
                     kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Unit"
                 );
                 let last = match statements.last() {
@@ -501,9 +535,10 @@ pub fn inlined_class<'a>(
                 };
                 (first.line(), last)
             }
-            _ => (class.lambda.line, class.lambda.line),
+            _ => (lambda.line, lambda.line),
         },
-        _ => (class.lambda.line, class.lambda.line),
+        Some((_, lambda)) => (lambda.line, lambda.line),
+        None => (0, 0),
     };
     let body_count = body_last - body_first + 1;
     let body_range = if body_count == 1 {
@@ -511,10 +546,15 @@ pub fn inlined_class<'a>(
     } else {
         format!("{body_first}#2,{body_count}")
     };
-    let debug = format!(
-        "{head}+ 2 {caller}\n{caller_facade}\n*L\n1#1,{range}:1\n{body_range}:{}\n*E\n",
-        range + 1
-    );
+    // The copy of a function value is the library's class as it is: its source map is the library's.
+    let debug = if class.lambda.is_some() {
+        format!(
+            "{head}+ 2 {caller}\n{caller_facade}\n*L\n1#1,{range}:1\n{body_range}:{}\n*E\n",
+            range + 1
+        )
+    } else {
+        source.clone()
+    };
 
     let constructor_library = library_class
         .methods
@@ -535,10 +575,12 @@ pub fn inlined_class<'a>(
         .clone();
     // The copy's fields have the descriptors of the captured values, without the library's generic
     // signatures.
+    // A function value stays in its field, a lambda literal's field is dropped (its body is inlined).
+    let kept_lambda = class.lambda.is_none();
     let mut fields: Vec<kt_asm::tree::FieldNode> = library_class
         .fields
         .iter()
-        .filter(|field| field.name != lambda_field)
+        .filter(|field| kept_lambda || field.name != lambda_field)
         .map(|field| kt_asm::tree::FieldNode {
             signature: None,
             ..field.clone()
@@ -547,7 +589,7 @@ pub fn inlined_class<'a>(
     let mut kept: Vec<(usize, String)> = parameters
         .iter()
         .enumerate()
-        .filter(|(position, _)| *position != class.lambda_index)
+        .filter(|(position, _)| kept_lambda || *position != class.lambda_index)
         .map(|(position, descriptor)| (position, descriptor.clone()))
         .collect();
     // The superclass's constructor call that the library's constructor makes with some of its parameters
@@ -751,7 +793,7 @@ pub fn inlined_class<'a>(
                 descriptor.clone(),
             ));
         }
-        code.line_map = Some((body_first, range + 1));
+        code.line_map = class.lambda.is_some().then_some((body_first, range + 1));
         let start = code.new_label();
         code.mark(start);
         code.this_local(&class.name, start);
@@ -795,7 +837,8 @@ pub fn inlined_class<'a>(
                     let mapped = copy_label(&mut code, &mut labels, *label);
                     code.mark(mapped);
                     if let Some(&line) = lines_at.get(label)
-                        && (!started || line != current_line)
+                        // A copy of a function value inlines no body, so each of the library's line entries is kept.
+                        && (!started || line != current_line || kept_lambda)
                     {
                         raw_line(&mut code, line);
                         current_line = line;
@@ -803,21 +846,60 @@ pub fn inlined_class<'a>(
                     }
                     index += 1
                 }
+                // A function value's field is read as it is, and its call is copied as the library makes it
+                // (`this.$keySelector` then `invoke`; the value is not inlined). Derived from kotlinc output:
+                // `countBy$$inlined$groupingBy$1.keyOf` and `sortByKey$$inlined$sortedBy$1.compare`.
+                // A store of the field's value into a temporary, which the library's table does not name
+                // (`compare`'s `astore_3`): the copy's temporary is unnamed too.
+                (
+                    Insn::Var(op::ALOAD, 0),
+                    Some(Insn::Field(op::GETFIELD, _, field, _)),
+                    Some(Insn::Var(op::ASTORE, slot)),
+                ) if *field == lambda_field && kept_lambda => {
+                    code.insn(Insn::Var(op::ALOAD, 0));
+                    code.insn(Insn::Field(
+                        op::GETFIELD,
+                        class.name.clone(),
+                        field.clone(),
+                        lambda_descriptor.clone(),
+                    ));
+                    let mapped = match slots.get(&(*slot as u32)) {
+                        Some(mapped) => *mapped,
+                        None => {
+                            let mapped = code.temporary(&lambda_descriptor);
+                            slots.insert(*slot as u32, mapped);
+                            mapped
+                        }
+                    };
+                    code.insn(Insn::Var(op::ASTORE, i32::from(mapped)));
+                    index += 3;
+                }
+                (Insn::Var(op::ALOAD, 0), Some(Insn::Field(op::GETFIELD, _, field, _)), _)
+                    if *field == lambda_field && kept_lambda =>
+                {
+                    code.insn(Insn::Var(op::ALOAD, 0));
+                    code.insn(Insn::Field(
+                        op::GETFIELD,
+                        class.name.clone(),
+                        field.clone(),
+                        lambda_descriptor.clone(),
+                    ));
+                    index += 2;
+                }
                 // The lambda's field, invoked in place: `this.$keySelector.invoke(element)`.
                 (Insn::Var(op::ALOAD, 0), Some(Insn::Field(op::GETFIELD, _, field, _)), _)
                     if *field == lambda_field && lambda_arguments(insns, index + 2).is_some() =>
                 {
+                    let lambda = class.lambda.as_ref().ok_or_else(|| {
+                        format!("{}: a function value is not lowered yet", class.library)
+                    })?;
                     let (loads, invoke) = lambda_arguments(insns, index + 2).ok_or_else(|| {
                         format!("{}: a lambda call is not lowered yet", class.library)
                     })?;
                     let arguments: Vec<u32> = loads.iter().map(|(_, slot)| *slot).collect();
                     // The unused reference parameters of the lambda are not loaded (derived from kotlinc output).
-                    let elided = unused_reference_parameters(
-                        &class.lambda,
-                        &class.names,
-                        method,
-                        &arguments,
-                    )?;
+                    let elided =
+                        unused_reference_parameters(lambda, &class.names, method, &arguments)?;
                     for (position, (opcode, argument)) in loads.iter().enumerate() {
                         if elided.get(position).copied().unwrap_or(false) {
                             continue;
@@ -834,7 +916,7 @@ pub fn inlined_class<'a>(
                     // A `Unit` lambda whose value the library pops (`afterChange`'s `invoke; pop`) leaves no
                     // value: the pop is the library's, and it is consumed with the call.
                     // Derived from kotlinc output: `observable`'s copy has no `Unit` nor `pop` after the body.
-                    let unit_popped = is_unit_result(&class.lambda)
+                    let unit_popped = is_unit_result(lambda)
                         && matches!(insns.get(invoke + 1), Some(Insn::Op(op::POP)));
                     let following = if unit_popped {
                         &insns[invoke + 1..invoke + 2]
@@ -845,7 +927,7 @@ pub fn inlined_class<'a>(
                     let consumed = inline_lambda(
                         &mut code,
                         facades,
-                        &class.lambda,
+                        lambda,
                         &class.callee,
                         &below,
                         following,
@@ -916,6 +998,9 @@ pub fn inlined_class<'a>(
                 (Insn::Var(op::ALOAD, slot), _, _) if lambda_locals.contains(&(*slot as u32)) => {
                     match lambda_arguments(insns, index + 1) {
                         Some((loads, invoke)) => {
+                            let lambda = class.lambda.as_ref().ok_or_else(|| {
+                                format!("{}: a function value is not lowered yet", class.library)
+                            })?;
                             for (opcode, argument) in &loads {
                                 code.insn(Insn::Var(
                                     *opcode,
@@ -931,7 +1016,7 @@ pub fn inlined_class<'a>(
                             let consumed = inline_lambda(
                                 &mut code,
                                 facades,
-                                &class.lambda,
+                                lambda,
                                 &class.callee,
                                 &below,
                                 following,

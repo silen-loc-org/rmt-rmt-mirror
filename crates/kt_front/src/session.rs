@@ -2563,6 +2563,27 @@ pub fn class_id_of_internal_name(name: &str) -> ClassId {
 }
 
 /// Replaces type parameters with the arguments they stand for.
+/// The variance of a type argument of an expanded typealias: the declared variance of the expansion's
+/// argument, or, when that is invariant and the argument is a typealias parameter, the use-site
+/// projection given to the alias (`Comparator<in T>` expands to `java.util.Comparator<in T>`).
+// Kotlin: core/compiler.common/src/org/jetbrains/kotlin/types/TypeAliasExpansion.kt:expandTypeAlias
+fn alias_projection(
+    variance: Variance,
+    inner: &Type,
+    map: &HashMap<TypeParamId, TypeArg>,
+) -> Variance {
+    if variance != Variance::Invariant {
+        return variance;
+    }
+    match inner {
+        Type::Param { id, .. } => match map.get(id) {
+            Some(TypeArg::Type(projection, _)) => *projection,
+            _ => variance,
+        },
+        _ => variance,
+    }
+}
+
 pub fn substitute(ty: &Type, map: &HashMap<TypeParamId, TypeArg>) -> Type {
     match ty {
         Type::Param { id, nullable, meta } => match map.get(id) {
@@ -2642,9 +2663,10 @@ pub fn substitute(ty: &Type, map: &HashMap<TypeParamId, TypeArg>) -> Type {
                     .iter()
                     .map(|arg| match arg {
                         TypeArg::Star => TypeArg::Star,
-                        TypeArg::Type(variance, inner) => {
-                            TypeArg::Type(*variance, substitute(inner, map))
-                        }
+                        TypeArg::Type(variance, inner) => TypeArg::Type(
+                            alias_projection(*variance, inner, map),
+                            substitute(inner, map),
+                        ),
                     })
                     .collect(),
                 nullable: *nullable,

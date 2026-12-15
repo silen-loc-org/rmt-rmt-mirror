@@ -81,20 +81,26 @@ fn copy_suffix<'a>(properties: &[Rc<PropertySymbol<'a>>]) -> Option<String> {
 }
 
 /// Whether a value of the type is a non-null reference, which kotlinc checks and annotates.
+// Derived from kotlinc 2.4.21 output, sweep `d22` (upstream source not fetched): `Labeled<T : Comparable<T>>.copy`
+// checks `value`, a type parameter whose bound is not null, as a non-null reference.
 fn non_null_reference(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::Class {
-            nullable: false,
-            ..
-        }
-    ) && code::descriptor(ty).is_ok_and(|descriptor| descriptor.starts_with('L'))
+    let non_null = match ty {
+        Type::Class { nullable, .. } => !*nullable,
+        Type::Param { .. } => !code::is_nullable(ty),
+        _ => false,
+    };
+    non_null && code::descriptor(ty).is_ok_and(|descriptor| descriptor.starts_with('L'))
 }
 
-/// Whether a property's value may be null (a nullable type or a type parameter), which `hashCode`
-/// checks.
+/// Whether a property's value may be null (a nullable type or a type parameter whose bounds admit
+/// `null`), which `hashCode` checks. A type parameter with a non-null bound is hashed directly
+/// (derived from kotlinc output, sweep `d22`: `Labeled.hashCode` has no null check on `value`).
 fn may_be_null(ty: &Type) -> bool {
-    matches!(ty, Type::Param { .. } | Type::Class { nullable: true, .. })
+    match ty {
+        Type::Param { .. } => code::is_nullable(ty),
+        Type::Class { nullable, .. } => *nullable,
+        _ => false,
+    }
 }
 
 /// The owner of the `hashCode` that a property's value is hashed with, as kotlinc picks it: a

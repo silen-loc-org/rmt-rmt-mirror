@@ -1188,11 +1188,16 @@ fn lambda_with<'a>(
         }
         // A SAM conversion's parameter that the SAM declares as a type parameter (`Comparator<Int>`'s
         // `compare(T, T)`) is the wrapper in the lambda's method (`main$lambda$0(Integer, Integer)`;
-        // derived from kotlinc output, `z33`).
+        // derived from kotlinc output, `z33`). A Kotlin `fun interface` over a type parameter instantiated to
+        // a primitive keeps the primitive: `filterWith(nums) { it > 4 }` is `main$lambda$0(I)Z`, its indy
+        // instantiated type `(Integer)Z` (probes `d21`, `s15u40e3`, `target/probe-15u40e1/p/a1`, `a4`); a Java
+        // SAM keeps the wrapper (`java.util.function.Predicate<Int>` is `main$lambda$0(Integer)Z`, probe `a2`).
         let generic_input = lambda.sam.as_ref().is_some_and(|(_, sam)| {
-            sam.params
-                .get(index)
-                .is_some_and(|parameter| returns_type_parameter(&parameter.ty))
+            sam.origin == kt_front::symbols::Origin::Java
+                && sam
+                    .params
+                    .get(index)
+                    .is_some_and(|parameter| returns_type_parameter(&parameter.ty))
         });
         if (boxed_inputs || generic_input) && boxed(&descriptor) != descriptor {
             descriptor = boxed(&descriptor);
@@ -1264,6 +1269,12 @@ fn lambda_with<'a>(
         .sam
         .as_ref()
         .is_some_and(|(_, sam)| returns_type_parameter(&sam.return_type));
+    // A Kotlin `fun interface` over a type parameter instantiated to a primitive returns the primitive
+    // (`fold2(nums, 0) { acc, x -> acc + x }` is `main$lambda$7(II)I`; probes `d21`, `a9`); a Java SAM boxes it.
+    let java_sam_result = lambda
+        .sam
+        .as_ref()
+        .is_some_and(|(_, sam)| sam.origin == kt_front::symbols::Origin::Java);
     // A SAM method (not generic) that returns `kotlin.Result` is mangled (`h-IoAF18A`): its implementation
     // returns the underlying value, as kotlinc writes it (derived from kotlinc output, probe `p9`).
     let mangled_sam_result = !generic_sam_result
@@ -1285,7 +1296,7 @@ fn lambda_with<'a>(
         // 15u39e10i9b2. kotlinc returns `String` from `invoke-<hash>` and boxes it in its `invoke` bridge; rmt returns
         // the box from the implementation (same output, other bytes).
         format!("L{class};")
-    } else if generic_sam_result || boxed_result {
+    } else if (generic_sam_result && java_sam_result) || boxed_result {
         boxed(&lambda_return(&ret)?)
     } else {
         lambda_return(&ret)?

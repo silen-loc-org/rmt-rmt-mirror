@@ -34218,7 +34218,22 @@ fn can_have_subtypes(ty: &Type, module: &Module<'_>) -> bool {
         Type::Flexible(lower, _) => can_have_subtypes(lower, module),
         Type::Class { id, args, .. } => {
             let class = module.class_variance(id);
-            let final_class = class.final_class || id.internal_name() == "kotlin/Array";
+            // Arrays are final: `kotlin/Array` and the primitive arrays (`IntArray`, ...), which are
+            // builtins whose class variance does not say so. `List<IntArray>` is written without a
+            // wildcard (derived from kotlinc output, fixture `wild15u42c`: `(Ljava/util/List<[I>;)V`).
+            let final_class = class.final_class
+                || matches!(
+                    id.internal_name().as_str(),
+                    "kotlin/Array"
+                        | "kotlin/ByteArray"
+                        | "kotlin/ShortArray"
+                        | "kotlin/IntArray"
+                        | "kotlin/LongArray"
+                        | "kotlin/CharArray"
+                        | "kotlin/BooleanArray"
+                        | "kotlin/FloatArray"
+                        | "kotlin/DoubleArray"
+                );
             if !final_class {
                 return true;
             }
