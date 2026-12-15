@@ -2499,6 +2499,11 @@ fn initialize_properties<'a>(
             }
             // Its classes are named after the property (`Owner$x$2`) and enclosed by the constructor.
             let class_scope = code.class_scope.replace(initialized.symbol.name.clone());
+            // The inline markers of a class's delegate are named after the property (`$i$a$-mapValues-Settings$theme$2`),
+            // while its lambdas keep `theme_delegate` (derived from kotlinc output, probe `e12`).
+            let saved_accessor = code
+                .accessor_marker
+                .replace(initialized.symbol.name.clone());
             let saved_enclosing = if !statics {
                 code.enclosing_method.replace("<init>".to_owned())
             } else {
@@ -2510,6 +2515,7 @@ fn initialize_properties<'a>(
                 code.method_markers = saved_markers;
             }
             code.function_name = function;
+            code.accessor_marker = saved_accessor;
             code.class_scope = class_scope;
             code.enclosing_method = saved_enclosing;
             let pushed = pushed?;

@@ -2249,6 +2249,9 @@ impl<'s, 'a> Checker<'s, 'a> {
         // A lambda whose body throws has the type `Nothing`, but its result is the variable it was checked
         // against: it gets the variable's solved type once the call is fixed.
         let mut diverging: Vec<(usize, Type)> = Vec::new();
+        // A lambda whose expected result is a variable keeps its body's type until the call is fixed; the
+        // variable may then take a supertype of it (a receiver's `Any` lower bound joins the body's `String`).
+        let mut open_results: Vec<(usize, Type)> = Vec::new();
         let mut nullable_results: Vec<(usize, Type)> = Vec::new();
         let mut variable_lambdas: Vec<(usize, Type)> = Vec::new();
         // The parameter types written in a lambda bound the expected ones as soon as the candidate
@@ -2442,6 +2445,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                 inference.add_subtype(&lambda_expr.ty(), variable)?;
                 variable_lambdas.push((index, variable.clone()));
             }
+            if let Some((_, _, result)) = function_type_parts(&target)
+                && inference.is_variable(&result).is_some()
+            {
+                open_results.push((index, result));
+            }
             checked[index] = Some(lambda_expr);
         }
         if let Some(expected) = expected
@@ -2451,6 +2459,27 @@ impl<'s, 'a> Checker<'s, 'a> {
             inference.add_subtype(&return_type, expected)?;
         }
         inference.fix_all()?;
+        // The fixed result of a lambda's variable is its erased return type: `Any` when a receiver's lower bound joins
+        // the body's `String` (kotlinc's `lang_delegate$lambda$0(String)Object`). Only a reference result is taken.
+        for (index, result) in open_results {
+            let Some(Expr::Lambda(lambda)) = &checked[index] else {
+                continue;
+            };
+            let fixed = inference.apply(&result);
+            if fixed == lambda.return_type
+                || !matches!(fixed, Type::Class { .. })
+                || is_nothing(&fixed)
+                || !self.session.is_subtype(&lambda.return_type, &fixed)?
+            {
+                continue;
+            }
+            let mut value = (**lambda).clone();
+            if let Some((receiver, inputs, _)) = function_type_parts(&value.ty) {
+                value.ty = Type::function(receiver, inputs, fixed.clone());
+                value.return_type = fixed;
+                checked[index] = Some(Expr::Lambda(Rc::new(value)));
+            }
+        }
         for (index, result) in diverging {
             let Some(Expr::Lambda(lambda)) = &checked[index] else {
                 continue;

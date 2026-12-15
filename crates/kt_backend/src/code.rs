@@ -754,6 +754,10 @@ pub struct Code<'a> {
     /// platform values (`MutableEntry<K!, V!>`), so the `key` read of one is checked under the getter's name
     /// (`library::platform_entries_receiver`; derived from kotlinc output, probe `target/probe-15u39e10a2b2aaa`).
     pub(crate) platform_entry_locals: HashSet<LocalId>,
+    /// The loop variables of a `for` over a Java map's `entries` (`HashMap`, `LinkedHashMap`, `TreeMap`): their `value`
+    /// is a platform `V!`, which a `hashCode()` casts to its wrapper (derived from kotlinc output, fixture
+    /// `javahashentry15u39e10a2b2aaaaaaa`: no `<get-value>` check in a `for` loop).
+    pub(crate) platform_loop_entries: HashSet<LocalId>,
     /// The platform parameters of a Java SAM lambda over a reference value class (`compare-3l-vTnI(String, String)`):
     /// a read of their property is null-safely boxed and checked first (`Code` arm of `GetProperty`; derived from
     /// kotlinc output, probe `target/probe-15u35g2bcabaab/p1`).
@@ -7382,6 +7386,25 @@ fn expression_inner<'a>(
                 }
             {
                 let pushed = expression(code, facades, receiver)?;
+                // The `value` of a Java map's entry is a platform `Int!`: kotlinc checks it under `<get-value>(...)`, casts
+                // it to its wrapper and calls `Object.hashCode()` virtually (derived from kotlinc output, fixture
+                // `javahashentry15u39e10a2b2aaaaaaa`: `checkNotNullExpressionValue; checkcast Integer; invokevirtual
+                // Object.hashCode`). Not a `Number` read: that is the `Kotlin` map's erased `Int`.
+                let entry = receiver.as_ref();
+                if pushed == OBJECT_DESCRIPTOR
+                    && matches!(entry, Expr::GetProperty { property: kt_front::fir::PropertyTarget::Property(symbol), .. } if symbol.name == "value" && matches!(symbol.ty, Type::Param { .. }))
+                    && matches!(receiver_entry(entry), Some(id) if code.platform_loop_entries.contains(&id))
+                {
+                    code.insn(Insn::Type(op::CHECKCAST, wrapper.to_owned()));
+                    code.insn(Insn::Method(
+                        op::INVOKEVIRTUAL,
+                        "java/lang/Object".to_owned(),
+                        "hashCode".to_owned(),
+                        "()I".to_owned(),
+                        false,
+                    ));
+                    return Ok("I".to_owned());
+                }
                 // An erased generic read of a primitive type (`it.value` of a `Map.Entry<_, Int>`) is unboxed before
                 // `Integer.hashCode(I)`, as kotlinc has it (derived from kotlinc output, probe `hashcodeentry15u39e10a2b2aaaaaa`:
                 // `checkcast Number; intValue; Integer.hashCode(I)`). Without it the verifier sees an `Object`.
@@ -15390,8 +15413,13 @@ fn set_source_property<'a>(
         pushed = crate::lambda::box_value(code, &pushed);
     }
     checkcast_parameter(code, value, &pushed, &symbol.ty)?;
-    // The setter of an interface's `var` is called through the interface.
-    let interface = owner_is_interface(facades, owner);
+    // The setter is called on the receiver's class, as the getter is (`Ledger.setCount` for `ledger.count = 10`
+    // where `Ledger : Counter`). An interface's `var` on an interface receiver is called through the interface.
+    // Derived from kotlinc output (sweep `s15u46bcb`: `invokevirtual Ledger.setCount`, not `invokeinterface
+    // Counter.setCount`). Upstream source not fetched.
+    let accessor_owner = receiver_class(receiver).unwrap_or_else(|| owner.clone());
+    let owner_name = accessor_owner.internal_name();
+    let interface = owner_is_interface(facades, &accessor_owner);
     // An `internal` property of a source class has its setter mangled with the module name, as its getter is
     // (`code.rs`, the getter call; derived from kotlinc output, probe `b1`: `Outer$Companion.setQ$main`).
     let mut setter = setter_name(&symbol.name);
@@ -35470,6 +35498,14 @@ fn element_loop<'a>(
             let start = code.here();
             name_inline_local(code, variable);
             code.declare(variable, &element_descriptor, start, false);
+            // The entry of a Java map's `entries` is a platform `Map.Entry<K!, V!>` (`platform_element_source`): its
+            // `value` is hashed through the wrapper (`hashCode`, derived from kotlinc output, fixture
+            // `javahashentry15u39e10a2b2aaaaaaa`).
+            if matches!(iterable, Expr::GetProperty { property: kt_front::fir::PropertyTarget::Property(property), .. } if property.name == "entries")
+                && platform_element_source(iterable)
+            {
+                code.platform_loop_entries.insert(variable);
+            }
             if platform_wrapper {
                 code.platform_parameters.insert(variable);
                 code.boxed_locals.insert(variable);
