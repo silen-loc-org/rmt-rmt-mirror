@@ -3035,6 +3035,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                     self.locals[id as usize].lateinit = true;
                 }
+                self.locals[id as usize].inferred = property.ty.is_none();
                 // A `val` initialized with `null` is known to be `null` after its store: kotlinc folds a
                 // `== null` test of it (`val h: Holder? = null; h == null` is `iconst_1`). Derived from
                 // kotlinc output (`meta15r42`); the local itself is still stored.

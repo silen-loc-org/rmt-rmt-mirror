@@ -30,6 +30,7 @@ pub struct Frame<'a> {
     pub(crate) names: HashMap<LocalId, String>,
     pub(crate) types: HashMap<LocalId, Type>,
     pub(crate) shared_locals: HashSet<LocalId>,
+    pub(crate) inferred_locals: HashSet<LocalId>,
     pub(crate) callee: String,
     pub(crate) callee_defaulted: bool,
     pub(crate) callee_descriptor: String,
@@ -751,6 +752,8 @@ pub struct Code<'a> {
     /// The `var` locals that a non-inline closure captures: each lives in a `Ref` cell, and its slot
     /// holds the cell (row 15r44g). Set from `Local::shared` by `set_names`.
     pub(crate) shared_locals: HashSet<LocalId>,
+    /// The locals declared without a type (`val y = it`), from `Local::inferred` (row 15u40e1aa).
+    pub(crate) inferred_locals: HashSet<LocalId>,
     /// The `var` locals (a platform `var` given for a primitive parameter is refused, row 15r35aq16).
     pub(crate) var_locals: HashSet<LocalId>,
     /// The progression locals whose declared type is wider than their initializer's (`val r: IntProgression = 0..n`):
@@ -1219,6 +1222,7 @@ impl<'a> Code<'a> {
         // its type is the caller's (row 15u35h2, `inlinecap15u35h`: `counter += 4` in the lambda of `withLog`).
         std::mem::swap(&mut self.shared_locals, &mut frame.shared_locals);
         std::mem::swap(&mut self.types, &mut frame.types);
+        std::mem::swap(&mut self.inferred_locals, &mut frame.inferred_locals);
         std::mem::swap(&mut self.line_map, &mut frame.line_map);
         std::mem::swap(&mut self.body_lines, &mut frame.body_lines);
         std::mem::swap(&mut self.params, &mut frame.params);
@@ -2565,6 +2569,12 @@ impl<'a> Code<'a> {
             .enumerate()
             .map(|(index, local)| (index as LocalId, local.ty.clone()))
             .collect();
+        self.inferred_locals = locals
+            .iter()
+            .enumerate()
+            .filter(|(_, local)| local.inferred)
+            .map(|(index, _)| index as LocalId)
+            .collect();
         self.shared_locals = locals
             .iter()
             .enumerate()
@@ -3067,6 +3077,7 @@ impl<'a> Code<'a> {
             is_lambda: true,
             types: self.types.clone(),
             shared_locals: self.shared_locals.clone(),
+            inferred_locals: self.inferred_locals.clone(),
             lateinit_locals: self.lateinit_locals.clone(),
             names: self.names.clone(),
             this_class: self.this_class.clone(),
@@ -5540,6 +5551,26 @@ pub fn expression<'a>(
 /// (`r.takeIf { it.isSuccess }`) and `firstOrNull` of a `List<Result<T>>`. kotlinc boxes the receiver with
 /// `Result.box-impl`, unboxes it into the lambda's `it`, and returns the box (derived from kotlinc output,
 /// `tests/fixtures/nullres15u39c8a`; `// Kotlin:` rule of the boxed receiver: `library.rs`, the inline parameter store).
+/// An erased generic call's array stored in a local (`val r = rows[0]` of a `List<IntArray>`) is cast to the
+/// array's own type before the store (derived from kotlinc output: `checkcast [I; astore`, probe `V`, row 15u42c1a).
+/// A reference array keeps its exact type (`checkcast [Ljava/lang/String;; astore`, probe `W`).
+fn cast_erased_array_call(
+    code: &mut Code<'_>,
+    value: &Expr<'_>,
+    pushed: String,
+) -> Result<String, String> {
+    if pushed == OBJECT_DESCRIPTOR
+        && let Expr::Call { function, .. } = value
+        && matches!(function.return_type, Type::Param { .. })
+        && let Ok(wanted) = descriptor(&value.ty())
+        && wanted.starts_with('[')
+    {
+        code.insn(Insn::Type(op::CHECKCAST, wanted.clone()));
+        return Ok(wanted);
+    }
+    Ok(pushed)
+}
+
 fn nullable_result_call_lowered(name: &str, receiver: Option<&Expr<'_>>) -> bool {
     let Some(receiver) = receiver else {
         return false;
@@ -13265,7 +13296,14 @@ fn erased_array_receiver<'a>(
     pushed: &str,
     array: &str,
 ) -> String {
-    if is_erased_property(receiver) && pushed == OBJECT_DESCRIPTOR && array.starts_with('[') {
+    // An erased generic call's array (`rows[0][1]` of a `List<IntArray>`) is cast before its element is read, as
+    // `checkcast [I; iconst_1; iaload` (derived from kotlinc output, probe `V`, row 15u42c1a).
+    let erased_call = matches!(receiver, Expr::Call { function, .. }
+        if matches!(function.return_type, Type::Param { .. }));
+    if (is_erased_property(receiver) || erased_call)
+        && pushed == OBJECT_DESCRIPTOR
+        && array.starts_with('[')
+    {
         code.insn(Insn::Type(op::CHECKCAST, array.to_owned()));
         return array.to_owned();
     }
@@ -16496,6 +16534,22 @@ fn get_property<'a>(
         let pushed = expression(code, facades, receiver)?;
         if pushed.starts_with("[[") {
             code.insn(Insn::Type(op::CHECKCAST, "[Ljava/lang/Object;".to_owned()));
+        }
+        // An erased generic call's array (`rows[0].size` of a `List<IntArray>`, `List.get` returns `Object`) is cast
+        // before `arraylength`: a primitive array to its own type, a reference array to `Object[]` (derived from
+        // kotlinc output: `checkcast [I; arraylength` and `checkcast [Object; arraylength`, probes `V`, `W`, row 15u42c1a).
+        if pushed == OBJECT_DESCRIPTOR
+            && let Expr::Call { function, .. } = receiver
+            && matches!(function.return_type, Type::Param { .. })
+            && let Ok(wanted) = descriptor(&receiver.ty())
+            && wanted.starts_with('[')
+        {
+            let cast = if wanted.starts_with("[L") || wanted.starts_with("[[") {
+                "[Ljava/lang/Object;".to_owned()
+            } else {
+                wanted
+            };
+            code.insn(Insn::Type(op::CHECKCAST, cast));
         }
         code.op(op::ARRAYLENGTH);
         return Ok("I".to_owned());
@@ -28763,6 +28817,24 @@ fn statement_after<'a>(
                     "line {declaration_line}: a value class stored in a local of another type is not boxed yet (row 15u40f)"
                 ));
             }
+            // An inferred `Int` local of a platform parameter (`val y = it` in a Java SAM lambda) has the platform type
+            // of its initializer: kotlinc stores the wrapper and unboxes it at each use (derived from kotlinc output,
+            // probe `q1` of row 15u40e1aa: `aload_0; astore_1`, `aload_1; intValue`). No upstream rule cited: the
+            // rule is derived from kotlinc output.
+            if code.inferred_locals.contains(id)
+                && matches!(unwrap_smart_cast(value), Expr::GetLocal { id: read, .. } if code.platform_parameters.contains(read))
+                && let Some(
+                    ty @ Type::Class {
+                        nullable: false, ..
+                    },
+                ) = code.types.get(id).cloned()
+                && descriptor(&ty).is_ok_and(|d| d == "I")
+            {
+                code.types.insert(
+                    *id,
+                    Type::Flexible(Box::new(ty.clone()), Box::new(ty.with_nullable(true))),
+                );
+            }
             // `val r: IntProgression = 0..n`: the declared type is wider than the initializer's `IntRange`, which
             // kotlinc iterates through (`DefaultProgressionHandler` takes the initializer's type). Not lowered yet.
             // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/DefaultProgressionHandler.kt:DefaultProgressionHandler
@@ -29000,9 +29072,12 @@ fn statement_after<'a>(
                                     }))));
                     // A platform local copied into another platform local (`val y = x`) keeps its wrapper, as
                     // kotlinc stores it (row 15r35aq15c; derived from kotlinc output: `aload_0; astore_1`).
+                    // An inferred local of a platform parameter (`val y = it`) is stored as the wrapper too (row 15u40e1aa).
+                    let inferred_platform = code.inferred_locals.contains(id)
+                        && matches!(unwrap_smart_cast(value), Expr::GetLocal { id: read, .. } if code.platform_parameters.contains(read));
                     code.keep_platform_wrapper = matches!(value, Expr::GetLocal { .. })
                         && matches!(code.types.get(id), Some(Type::Flexible(..)))
-                        && platform_wrapper_primitive(value).is_some();
+                        && (platform_wrapper_primitive(value).is_some() || inferred_platform);
                     // A platform wrapper parameter stored in a primitive `Int` local is checked before its unboxing
                     // (`aload_0; checkNotNull; aload_0; intValue; istore_1`), once per slot; a `val y = it` keeps the
                     // wrapper and is not checked. Derived from kotlinc output, probe `a2` of row 15u40e1a.
@@ -29047,6 +29122,7 @@ fn statement_after<'a>(
                         Ok(push_lambda_box(code, value))
                     } else {
                         expression(code, facades, value)
+                            .and_then(|pushed| cast_erased_array_call(code, value, pushed))
                     };
                     code.inline_value_sink = false;
                     code.local_initializer = false;

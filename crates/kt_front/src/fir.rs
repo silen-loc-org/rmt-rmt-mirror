@@ -42,6 +42,9 @@ pub struct Local {
     /// Whether a `var` is initialized with the `null` literal: its representation is boxed, from its start, whatever
     /// the flow says later (a loop forgets the flow of the locals it assigns; row 15u36b).
     pub start_null: bool,
+    /// A local declared without its type (`val y = it`): its type is the initializer's, which may be a platform type
+    /// of a Java SAM's parameter (row 15u40e1aa). Set by the `val` declaration in `check/expr.rs`.
+    pub inferred: bool,
     /// A `lateinit var` local (row 15u40k): its reads are checked against `null` as kotlinc's
     /// `LateinitLowering` does, and its flow decides which read keeps the check (`code.rs`, `load_local`).
     pub lateinit: bool,

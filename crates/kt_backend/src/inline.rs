@@ -537,6 +537,7 @@ fn expand_with<'a>(
         names: std::mem::take(&mut code.names),
         types: std::mem::take(&mut code.types),
         shared_locals: std::mem::take(&mut code.shared_locals),
+        inferred_locals: std::mem::take(&mut code.inferred_locals),
         // A call with a defaulted argument expands the function's `$default` method, whose copies are named so.
         callee: std::mem::replace(&mut code.callee, body.name.clone()),
         callee_defaulted: std::mem::replace(
@@ -743,6 +744,7 @@ fn expand_with<'a>(
     code.names = frame.names;
     code.types = frame.types;
     code.shared_locals = frame.shared_locals;
+    code.inferred_locals = frame.inferred_locals;
     code.callee = frame.callee;
     code.callee_defaulted = frame.callee_defaulted;
     code.callee_descriptor = frame.callee_descriptor;

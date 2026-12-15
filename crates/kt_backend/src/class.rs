@@ -12226,10 +12226,18 @@ fn java_collection_bridges(
             code.mark(start);
             code.this_local(class, start);
             code.line(line);
+            // A stdlib superclass (`AbstractList`) is read from metadata: its bridge has the built-in's
+            // parameter names (`element`), a Java superclass's are `p0` (derived from kotlinc output,
+            // `coll15u42a6b2b`).
+            let builtin_names = kt_front::check::lookup::is_stdlib_abstract_collection(superclass);
             let mut slots = Vec::new();
             for (index, parameter) in descriptor_parameters(&descriptor).iter().enumerate() {
+                let name = match kotlin_names.get(index) {
+                    Some(kotlin) if builtin_names => kotlin.clone(),
+                    _ => format!("p{index}"),
+                };
                 slots.push((
-                    code.anonymous_parameter(&format!("p{index}"), parameter, start),
+                    code.anonymous_parameter(&name, parameter, start),
                     parameter.clone(),
                 ));
             }

@@ -1648,7 +1648,7 @@ pub fn java_collection_special_members<'a>(
         let Type::Class { id, .. } = supertype else {
             return false;
         };
-        matches!(session.class(id), Ok(Some(c)) if c.kind == ClassKind::Class && c.origin == Origin::Java)
+        matches!(session.class(id), Ok(Some(c)) if c.kind == ClassKind::Class && (c.origin == Origin::Java || is_stdlib_abstract_collection(&id.internal_name())))
     }) else {
         return Ok(Vec::new());
     };
@@ -1829,7 +1829,7 @@ pub fn java_collection_special_members<'a>(
             let Some(java) = session.class(&id)? else {
                 break;
             };
-            if java.origin != Origin::Java {
+            if java.origin != Origin::Java && !is_stdlib_abstract_collection(&id.internal_name()) {
                 break;
             }
             if let Some(found) = java.functions.iter().find(|f| {
@@ -1879,6 +1879,22 @@ pub fn java_collection_special_members<'a>(
         });
     }
     Ok(out)
+}
+
+/// The stdlib's abstract collection classes that a class extends (`class D : AbstractList<String>()`):
+/// read from the Kotlin metadata, not a Java class file, but their members are walked like a Java
+/// superclass's (`java_collection_special_members`).
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:createBridges
+// (the fake override `contains` of `AbstractCollection`, inherited through `AbstractList` or
+// `AbstractSet`, is not abstract: it gets a bridge calling the superclass with `invokespecial`).
+// The list of classes is derived from kotlinc output (`coll15u42a6b2b`).
+pub fn is_stdlib_abstract_collection(internal: &str) -> bool {
+    matches!(
+        internal,
+        "kotlin/collections/AbstractList"
+            | "kotlin/collections/AbstractSet"
+            | "kotlin/collections/AbstractCollection"
+    )
 }
 
 /// A member of a read-only `List` that an abstract class implementing it does not implement, with

@@ -919,6 +919,18 @@ fn outer_classes_first(
     class: &mut kt_asm::tree::ClassNode,
     nested: &[kt_asm::tree::InnerClassNode],
 ) {
+    // An anonymous object's outers are those of its `EnclosingMethod` class, which
+    // `enclosing_classes_first` already lists. Its name prefixes are not its outers: `C$Companion$k$1`
+    // is enclosed by `C`, so `C$Companion` is not listed (derived from kotlinc output, fixtures
+    // `anoncomp15u42a6b5a` and `anonnest15u42a6b5a`; `A$B$f$1` lists `A$B` and `A` through its `EnclosingMethod`).
+    let anonymous = class
+        .name
+        .rsplit('$')
+        .next()
+        .is_some_and(|last| !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()));
+    if anonymous && class.outer.is_some() {
+        return;
+    }
     let mut chain = Vec::new();
     let mut name = class.name.as_str();
     while let Some(index) = name.rfind('$') {
