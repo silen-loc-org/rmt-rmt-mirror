@@ -5530,6 +5530,10 @@ fn expand_call<'a>(
     // the next lambda's parameters are keyed (`valueParamShift = max(nextLocalIndex, markerShift)`).
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline
     let lambda_store_end: std::cell::Cell<Option<u16>> = std::cell::Cell::new(None);
+    // The body index of the last inlined lambda's call: a jump between it and the next call means the next
+    // call is in another branch of the body (`fold`'s `onFailure` after `onSuccess`), whose parameters are
+    // keyed from the body's own locals only.
+    let last_lambda_index: std::cell::Cell<Option<usize>> = std::cell::Cell::new(None);
     let marker_end: u32 = library
         .code
         .locals
@@ -7258,6 +7262,19 @@ fn expand_call<'a>(
             // frame (`groupBy(k, v)`: `v`'s parameter is in the slot of `k`'s marker).
             let mut lambda_key = lambda_frame_start.max(marker_key);
             let mut reused: Vec<Option<u16>> = Vec::new();
+            // Derived from kotlinc output (`Result.fold`, probe p2 of row 15u44b: both `it` at slot 2, both markers
+            // at 3): a lambda after a jump is in another branch of the body, so its parameters are keyed from the
+            // body's own locals, not past the earlier lambda's marker.
+            let other_branch = last_lambda_index.get().is_some_and(|prev| {
+                insns[prev..index]
+                    .iter()
+                    .any(|insn| matches!(insn, Insn::Jump(op::GOTO, _)))
+            });
+            let key_floor = if other_branch {
+                next_parameter
+            } else {
+                next_parameter.max(orig_end.get())
+            };
             if let (Some((start1, width1, key1, _)), Some(store_end)) =
                 (lambda_frame.get(), lambda_store_end.get())
                 && frame_start.is_none()
@@ -7278,7 +7295,11 @@ fn expand_call<'a>(
                     })
                     .max()
                     .unwrap_or(0);
-                lambda_key = identity_end.max(store_end).max(marker_key);
+                lambda_key = if other_branch {
+                    identity_end.max(marker_key)
+                } else {
+                    identity_end.max(store_end).max(marker_key)
+                };
                 let mut key = lambda_key;
                 for width in &parameter_widths {
                     reused.push(
@@ -7306,7 +7327,7 @@ fn expand_call<'a>(
             }
             // An inline-only body's later lambda takes the slots its parameters' keys have in the registry.
             if library.inline_only {
-                let orig_m = body_end_index(&insns[..index], next_parameter.max(orig_end.get()));
+                let orig_m = body_end_index(&insns[..index], key_floor);
                 let mut offset = 0u32;
                 let hits: Vec<Option<u16>> = parameter_widths
                     .iter()
@@ -7339,6 +7360,18 @@ fn expand_call<'a>(
                     })
                     .collect()
             };
+            // A lambda after a jump that reuses the earlier lambda's parameter slots keeps its marker after them:
+            // the slots it reuses are the earlier frame's, and the marker is the next free slot past them (`fold`'s
+            // `onFailure` marker is slot 3 as in kotlinc, not the freed slot 2).
+            if other_branch && reused.iter().any(Option::is_some) {
+                let reused_end = reused
+                    .iter()
+                    .zip(&parameter_widths)
+                    .filter_map(|(slot, width)| slot.map(|slot| slot + width))
+                    .max()
+                    .unwrap_or(0);
+                code.set_next_slot(code.next_slot().max(reused_end));
+            }
             let consumed_lambda = inline_lambda(
                 code,
                 facades,
@@ -7419,8 +7452,9 @@ fn expand_call<'a>(
             )?;
             let consumed = consumed_lambda;
             lambda_store_end.set(Some(lambda_key + parameter_widths.iter().sum::<u16>()));
+            last_lambda_index.set(Some(index));
             if library.inline_only {
-                let body_end = body_end_index(&insns[..index], next_parameter.max(orig_end.get()));
+                let body_end = body_end_index(&insns[..index], key_floor);
                 let mut offset = 0u32;
                 let mut keys = lambda_keys.borrow_mut();
                 for (j, width) in parameter_widths.iter().enumerate() {
