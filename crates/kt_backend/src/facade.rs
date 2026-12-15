@@ -3123,7 +3123,21 @@ pub fn lower_function<'a>(
             // Registered before its body is lowered, so that a call of the local inside its own
             // body (a recursive local function) finds the method.
             facades.register_local(key, &owner, &name, captures.clone());
-            let (method, produced, _) = lower_function(&checked, facades, None, &fields)?;
+            // kotlinc generates a local function after the enclosing method and `main`, so its inlined lines
+            // are numbered when the class's methods are in order (row 15u45b4ba, as for a lambda method).
+            let lines = match &symbol.origin {
+                Origin::Source { file } => Some((*file, facades.begin_lambda_lines(*file))),
+                _ => None,
+            };
+            let lowered = lower_function(&checked, facades, None, &fields);
+            if let Some((file, lines)) = lines {
+                let (method_name, method_descriptor) = match &lowered {
+                    Ok((method, _, _)) => (method.name.clone(), method.descriptor.clone()),
+                    Err(_) => (name.clone(), String::new()),
+                };
+                facades.end_lambda_lines(file, lines, &method_name, &method_descriptor);
+            }
+            let (method, produced, _) = lowered?;
             // kotlinc writes the local functions before the body's lambdas, and their lambdas after.
             local_methods.push(method);
             local_lambdas.extend(produced);

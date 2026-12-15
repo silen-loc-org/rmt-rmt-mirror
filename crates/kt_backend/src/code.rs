@@ -8258,6 +8258,28 @@ fn expression_inner<'a>(
             let nullable = !matches!(inner.as_ref(), Expr::GetLocal { .. } | Expr::This { .. });
             primitive_cast(code, facades, inner, target, &wanted, &pushed, nullable)
         }
+        // `x as MutableMap<..>` (any operand, even one already a `MutableMap`) is `TypeIntrinsics.asMutableMap(x)`
+        // with no null check, as the mutable collections are cast (derived from kotlinc output, probe
+        // `target/probe-15u42a6b3baabaaa/cast/d`, sweep `s15u42a6b3baabaaa`; the Kotlin source was not consulted).
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::As,
+            operand,
+            target: Type::Class { id, nullable: false, .. },
+            ..
+        } if mutable_cast_method(&id.internal_name()).is_some() => {
+            let Some((method, erased)) = mutable_cast_method(&id.internal_name()) else {
+                unreachable!("guarded above")
+            };
+            expression(code, facades, operand)?;
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/TypeIntrinsics".to_owned(),
+                method.to_owned(),
+                format!("({OBJECT_DESCRIPTOR})L{erased};"),
+                false,
+            ));
+            Ok(format!("L{erased};"))
+        }
         Expr::TypeOp {
             operator: kt_front::fir::TypeOperator::As,
             operand,
@@ -13522,6 +13544,20 @@ pub(crate) fn platform_text_in(facades: &Module<'_>, value: &Expr<'_>) -> Option
 /// result is non-null `V`, so no check is written. A source class extending a Java map is not this case.
 // Kotlin: compiler/fir/fir-jvm/src/org/jetbrains/kotlin/fir/scopes/jvm/FirJvmDelegatedMembersFilter.kt:shouldNotGenerateDelegatedMember
 // Derived from kotlinc output (probe `mapdef15u42a6b2baaa`, sweep `s15u42a6b2baaa`); the Kotlin source was not consulted.
+/// The `TypeIntrinsics` cast method of a mutable collection type and its erased `java/util` type, for a
+/// cast `x as MutableMap<..>`. Derived from kotlinc output (probe `target/probe-15u42a6b3baabaaa/cast`).
+fn mutable_cast_method(internal: &str) -> Option<(&'static str, &'static str)> {
+    match internal {
+        "kotlin/collections/MutableList" => Some(("asMutableList", "java/util/List")),
+        "kotlin/collections/MutableSet" => Some(("asMutableSet", "java/util/Set")),
+        "kotlin/collections/MutableMap" => Some(("asMutableMap", "java/util/Map")),
+        "kotlin/collections/MutableCollection" => {
+            Some(("asMutableCollection", "java/util/Collection"))
+        }
+        _ => None,
+    }
+}
+
 fn is_stdlib_abstract_map_call(facades: &Module<'_>, expr: &Expr<'_>) -> bool {
     let Expr::Call {
         function,
@@ -13536,7 +13572,8 @@ fn is_stdlib_abstract_map_call(facades: &Module<'_>, expr: &Expr<'_>) -> bool {
     }
     receiver_class(receiver).is_some_and(|class| {
         !class.internal_name().starts_with("kotlin/")
-            && source_has_supertype(facades, &class, "kotlin/collections/AbstractMap")
+            && (source_has_supertype(facades, &class, "kotlin/collections/AbstractMap")
+                || source_has_supertype(facades, &class, "kotlin/collections/AbstractMutableMap"))
     })
 }
 

@@ -9007,6 +9007,48 @@ fn expand_call<'a>(
             code.replace_insn(index, Insn::Op(op::NOP));
         }
     }
+    // A discarded non-`Unit` expansion whose value is a pure push (`listOf(1, 2).let { it }` or `let { 5 }` as a
+    // statement) ends with that push and the statement's pop, and kotlinc writes two `nop`s for them. Derived from
+    // kotlinc output (probe `p1` of row 15u45b4e1b: `aload_3; pop` and `iconst_5; pop` become `nop; nop`, the
+    // offsets kept). Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/PopBackwardPropagationTransformer.kt:combineWithPop
+    // (`isPurePush` -> REPLACE_WITH_NOP, the POP too).
+    if call_discarded
+        && !unit_expansion
+        && !value_dropped
+        && !has_jumps
+        && !code.in_reference
+        && let Some(last) = code
+            .insns()
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)))
+        && last >= emit_start
+    {
+        // The expansion's trailing optional `nop` (`Code::optional_nop`) is the statement's pop: it becomes the `nop`.
+        let (push, pop_nop) = if code.insns()[last] == Insn::Op(code::OPTIONAL_NOP) {
+            (
+                code.insns()[..last]
+                    .iter()
+                    .rposition(|insn| !matches!(insn, Insn::Label(_))),
+                Some(last),
+            )
+        } else {
+            (Some(last), None)
+        };
+        if let Some(push) = push
+            && push >= emit_start
+            && matches!(
+                code.insns()[push],
+                Insn::Var(op::ILOAD | op::ALOAD, _) | Insn::Op(op::ICONST_M1..=op::ICONST_5)
+            )
+        {
+            code.replace_insn(push, Insn::Op(op::NOP));
+            match pop_nop {
+                Some(at) => code.replace_insn(at, Insn::Op(op::NOP)),
+                None => code.op(op::NOP),
+            }
+            value_dropped = true;
+        }
+    }
     // A jumping expansion whose result is cast (generic) leaves its line to the return (kotlinc writes
     // no line again there); a non-generic one writes its return line (derived from kotlinc output:
     // `cap`/`capLambda` in `replacefirst15s4c` vs `getOrPut` in `sortedmap15s1b`).
