@@ -333,6 +333,9 @@ pub struct Checker<'s, 'a> {
     pub lambda_ordinals: HashMap<String, u32>,
     /// Nesting depth of lambdas currently being checked (`0` = top level of current function).
     pub lambda_depth: u32,
+    /// The first local id declared in the innermost lambda being checked (`locals.len()` on entry). A local below it
+    /// is captured by that lambda, and its value is not known there (`known_null`, `known_local_null`).
+    pub lambda_local_base: usize,
     /// Nesting depth of `if` and `when` branches being checked, reset in a lambda's body: a `when`
     /// inside a branch does not take the expected type as its own (`when_expr`).
     pub branch_depth: u32,
@@ -640,6 +643,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             anonymous_count: HashMap::new(),
             lambda_ordinals: HashMap::new(),
             lambda_depth: 0,
+            lambda_local_base: 0,
             branch_depth: 0,
             name_path: Vec::new(),
             member_scope: None,

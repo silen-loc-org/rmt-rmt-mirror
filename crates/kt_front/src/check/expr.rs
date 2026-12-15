@@ -33,6 +33,16 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.locals[id as usize].ty.clone()
     }
 
+    /// The value a `val` local is known to hold (`known_null`), or `None` for a local a lambda being checked captures:
+    /// kotlinc keeps the captured read's null test in the lambda's body (`val acc: Int? = 10` read in `map { acc?.plus(x) }`,
+    /// and in a `val` lambda; derived from kotlinc output, probes `a`, `g`, `i`).
+    pub fn known_local_null(&self, id: LocalId) -> Option<bool> {
+        if (id as usize) < self.lambda_local_base {
+            return None;
+        }
+        self.locals[id as usize].known_null
+    }
+
     pub fn narrowed(&self, key: &FlowKey) -> Option<Type> {
         let (index, found) = self
             .flow
@@ -334,7 +344,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     // (`val t: String? = "abc"; t!!.length`, `val k: Int? = 42; k!!`), it reads the local as the
                     // non-null type (derived from kotlinc output, probes `s1` and `ag1`).
                     if let Expr::GetLocal { id, .. } = &value
-                        && self.locals[*id as usize].known_null == Some(false)
+                        && self.known_local_null(*id) == Some(false)
                     {
                         Expr::TypeOp {
                             operator: crate::fir::TypeOperator::SmartCast,
@@ -1349,7 +1359,8 @@ impl<'s, 'a> Checker<'s, 'a> {
         if safe {
             let keep = std::mem::take(&mut self.keep_safe_access);
             let value = self.expr(receiver, None)?;
-            let known = known_safe_receiver(&value, &self.locals).filter(|_| !keep);
+            let known =
+                known_safe_receiver(&value, &self.locals, self.lambda_local_base).filter(|_| !keep);
             let access = self.member_access(value, name, true, line)?;
             return Ok(fold_known_safe(access, known));
         }
@@ -1455,7 +1466,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                 if *safe {
                     let keep = std::mem::take(&mut self.keep_safe_access);
                     let value = self.expr(receiver, None)?;
-                    let known = known_safe_receiver(&value, &self.locals).filter(|_| !keep);
+                    let known = known_safe_receiver(&value, &self.locals, self.lambda_local_base)
+                        .filter(|_| !keep);
                     let call = self.resolve_call(
                         name,
                         Explicit::Value { value, safe: true },
@@ -1886,7 +1898,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         )
                     };
                     let known_null = |e: &Expr<'a>, other: &Expr<'a>| {
-                        matches!(e, Expr::GetLocal { id, .. } if self.locals[*id as usize].known_null == Some(true))
+                        matches!(e, Expr::GetLocal { id, .. } if self.known_local_null(*id) == Some(true))
                             && is_null(other)
                     };
                     if known_null(&left, &right) || known_null(&right, &left) {
@@ -1966,10 +1978,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                 // FIR adds no type statement for a literal initializer (compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/dfa/FirDataFlowAnalyzer.kt:exitVariableInitialization).
                 // Derived from kotlinc output (sweep `s07`, `s15u14a5a`).
                 if let Some(id) = safe_receiver_local(&left) {
-                    if self.locals[id as usize].known_null == Some(true) {
+                    if self.known_local_null(id) == Some(true) {
                         return Ok(right);
                     }
-                    if self.locals[id as usize].known_null == Some(false) {
+                    if self.known_local_null(id) == Some(false) {
                         let mut left = left;
                         if let Expr::Call { safe, ty, .. } | Expr::GetProperty { safe, ty, .. } =
                             &mut left
@@ -4107,9 +4119,11 @@ impl<'s, 'a> Checker<'s, 'a> {
             returned: Vec::new(),
         });
         self.lambda_depth += 1;
+        let saved_lambda_base = std::mem::replace(&mut self.lambda_local_base, self.locals.len());
         let saved_branch_depth = std::mem::replace(&mut self.branch_depth, 0);
         let block_result = self.block(&lambda.body, expected_body.as_ref(), false);
         self.branch_depth = saved_branch_depth;
+        self.lambda_local_base = saved_lambda_base;
         self.lambda_depth -= 1;
         let mut body = block_result?;
         // An increment as the lambda's result is lowered for a local (row 15r44c) and for a property (row 15r44c8, probes
@@ -4193,9 +4207,11 @@ impl<'s, 'a> Checker<'s, 'a> {
             Origin::Source { file: self.file },
         )?);
         self.lambda_depth += 1;
+        let saved_lambda_base = std::mem::replace(&mut self.lambda_local_base, self.locals.len());
         let saved_branch_depth = std::mem::replace(&mut self.branch_depth, 0);
         let checked_local = self.check_local_function(&symbol);
         self.branch_depth = saved_branch_depth;
+        self.lambda_local_base = saved_lambda_base;
         self.lambda_depth -= 1;
         let (body, ty, _) = checked_local?;
         let params: Vec<Type> = symbol.params.iter().map(|p| p.ty.clone()).collect();
@@ -5141,9 +5157,12 @@ fn assigned_int(declared: &Type, value: &Expr<'_>) -> Option<Type> {
 /// (`val s: String? = null; println(s?.length)` is `aconst_null`; `val t: String? = "abc"; t?.length` is
 /// `aload; invokevirtual length`). Derived from kotlinc output (sweep `s07`, probes `q5a1`, `q5a1b`); the
 /// bytecode rule is `RedundantNullCheckMethodTransformer.kt:transformTrivialChecks`.
-fn known_safe_receiver(value: &Expr<'_>, locals: &[Local]) -> Option<bool> {
+fn known_safe_receiver(value: &Expr<'_>, locals: &[Local], lambda_base: usize) -> Option<bool> {
     match value {
-        Expr::GetLocal { id, .. } => locals.get(*id as usize).and_then(|local| local.known_null),
+        // A local a lambda captures is not known in the lambda's body (`known_local_null`).
+        Expr::GetLocal { id, .. } if (*id as usize) >= lambda_base => {
+            locals.get(*id as usize).and_then(|local| local.known_null)
+        }
         _ => None,
     }
 }

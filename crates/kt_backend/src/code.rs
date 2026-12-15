@@ -2213,6 +2213,20 @@ impl<'a> Code<'a> {
         ) {
             self.write_carried_line();
         }
+        // A `Character` box's `Comparable` cast (a `compareBy<Char>` selector's boxed result) has no line entry
+        // of its own: the entry the box's `valueOf` left is dropped, and the lambda's return marks the `nop` after
+        // the cast instead (derived from kotlinc output, fixture `cmpchar15u43p1`: `line 326` at the `nop` only).
+        // Limited to `Character`: the `Int` and `Long` comparators are identical without it.
+        if matches!(&insn, Insn::Type(op::CHECKCAST, class) if class == "java/lang/Comparable")
+            && self.line_is_at_end()
+            && matches!(
+                self.insns.iter().rev().find(|i| !matches!(i, Insn::Label(_))),
+                Some(Insn::Method(op::INVOKESTATIC, owner, name, desc, _))
+                    if name == "valueOf" && owner == "java/lang/Character" && desc == "(C)Ljava/lang/Character;"
+            )
+        {
+            self.lines.pop();
+        }
         // kotlinc writes the line after an inline call when the next expression or the call
         // instruction marks it, after the value's coercion (derived from kotlinc output:
         // `xs.map { .. } + ys.map { .. }` has the line at `ys`'s load, after `checkcast`).
@@ -18866,13 +18880,36 @@ fn remove_boxed_locals_once(
             continue;
         };
         // The box's store follows it, with labels between them (`Integer.valueOf; L; astore`).
-        let store_at = (index + 1..insns.len())
+        let next_at = (index + 1..insns.len())
             .find(|at| !matches!(insns[*at], Insn::Label(_)))
             .unwrap_or(insns.len());
-        let Some(Insn::Var(op::ASTORE, slot)) = insns.get(store_at) else {
-            continue;
+        // A box that jumps to a join (`Integer.valueOf; goto J; ...; J: istore`, one branch of `val x: Int? = if (c) 1 else 2`)
+        // is one of the values the join stores. The join's store is found past its label. Such a store is primitive
+        // when the other branches' boxes were already removed (the boxes are decided from the last one back).
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingInterpreter.kt:BoxedValueDescriptor
+        // (derived from kotlinc output, probe `localelvis15u40o2a2` `lC`).
+        let (store_at, joined) = match insns.get(next_at) {
+            Some(Insn::Jump(op::GOTO, target)) => {
+                let Some(label_at) = insns
+                    .iter()
+                    .position(|insn| matches!(insn, Insn::Label(label) if label == target))
+                else {
+                    continue;
+                };
+                let at = (label_at + 1..insns.len())
+                    .find(|at| !matches!(insns[*at], Insn::Label(_)))
+                    .unwrap_or(insns.len());
+                (at, true)
+            }
+            _ => (next_at, false),
         };
-        let slot = *slot;
+        let slot = match insns.get(store_at) {
+            Some(Insn::Var(op::ASTORE, slot)) if !joined => *slot,
+            Some(Insn::Var(op::ISTORE | op::LSTORE | op::DSTORE | op::FSTORE, slot)) if joined => {
+                *slot
+            }
+            _ => continue,
+        };
         // A box that joins another value at a label before its store (the right side of `Integer.getInteger(p) ?:
         // Integer.valueOf(11)`: the left wrapper of a call is `dup`ed and jumps to the store) is one of the joined
         // reference values: kotlinc keeps it boxed (derived from kotlinc output, fixture elvis15u35k).
@@ -18899,6 +18936,9 @@ fn remove_boxed_locals_once(
         let Some((unbox, load, store, ret)) = unbox_name(&primitive) else {
             continue;
         };
+        if joined && !matches!(insns[store_at], Insn::Var(code, _) if code == store) {
+            continue;
+        }
         // The box's live range: from its store to the next reference store of the slot, which starts
         // another value that the slot's earlier or later loads do not read (a reused slot).
         let end = insns
@@ -23252,6 +23292,17 @@ pub(crate) fn when_branch<'a>(
                 crate::lambda::box_value(code, &pushed);
                 code.insn(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
                 pushed = descriptor.to_owned();
+            }
+            // A value class over a primitive given as an `Object` branch (`when (it.n) { 1 -> it; else -> "x" }` of `Any`,
+            // `it` read as its unboxed `int`) is boxed by its `box-impl`, not its wrapper (derived from kotlinc output,
+            // probe target/probe-15u40e4a1/a5: `iload 5; box-impl; goto`).
+            let body_ty = body.ty();
+            if !pushed.starts_with('L')
+                && descriptor == OBJECT_DESCRIPTOR
+                && matches!(&body_ty, Type::Class { id, .. }
+                    if value_class_underlying(id).as_deref() == Some(pushed.as_str()))
+            {
+                pushed = box_for(code, &pushed, &body_ty);
             }
             // A primitive value of a `when` whose result is `Object` (a mixed statement `when` joined as `Any`) is boxed
             // by its wrapper (`Boolean.valueOf`).
