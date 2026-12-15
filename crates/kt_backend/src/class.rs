@@ -9664,12 +9664,15 @@ fn anonymous_class<'a>(
             _ => None,
         })
         .unwrap_or_else(|| "java/lang/Object".to_owned());
+    // The superclass's arguments may name the enclosing class's parameters (`object : LinkedHashMap<K, V>`
+    // in `LruCache<K, V>`): they are the enclosing class's type parameters, not their bounds. Derived from
+    // kotlinc output (probe c09, `LruCache$map$1`: `#77` has no `kotlin/Any` string, arguments are `TP#0`, `TP#1`).
     let superclass_arguments = match superclass_type {
-        Some(ty) => code::type_argument_refs(&[], &[], ty)?,
+        Some(ty) => code::type_argument_refs(&enclosing_scope, &enclosing_scope, ty)?,
         None => Vec::new(),
     };
     let superclass_alias = match superclass_type {
-        Some(ty) => code::type_alias_ref(&[], &[], ty)?,
+        Some(ty) => code::type_alias_ref(&enclosing_scope, &enclosing_scope, ty)?,
         None => None,
     };
     // The outer class of an inner superclass, written as the supertype's outer type.
@@ -11286,7 +11289,11 @@ fn override_bridges_grouped(
         let mut target = code::function_descriptor(own)?;
         // An override of a generic member returns the wrapper of its primitive result (`overrides_generic_primitive`).
         // A value class result is its underlying value, not a wrapper: the bridge boxes it (`box-impl`).
-        if matches!(overridden.return_type, Type::Param { .. })
+        // The overridden member is seen substituted (`get` of `AbstractMutableList<Int>` returns `Int`), so a
+        // generic result is also told by its erasure, `Object` (derived from kotlinc output, `Va` of `<Int>`).
+        let erased_object_result =
+            code::function_descriptor(overridden)?.ends_with(")Ljava/lang/Object;");
+        if (matches!(overridden.return_type, Type::Param { .. }) || erased_object_result)
             && !code::is_value_class_type(&own.return_type)
         {
             let close = target.rfind(')').unwrap_or(0);
@@ -11339,7 +11346,14 @@ fn override_bridges_grouped(
         let param_names: Vec<String> = overridden.params.iter().map(|p| p.name.clone()).collect();
         // The bridge is on the line where the class starts, its first annotation's.
         // The bridge calls the override by its own JVM name: mangled when it takes or returns a value class.
-        let invoke = if unboxed.iter().any(Option::is_some)
+        // An override of `removeAt` (the Java `remove(int)` of `AbstractMutableList`, final there) gets the
+        // bridge `removeAt(I)Object` calling `removeAt`, and the special bridge `remove(I)R` (see
+        // `remove_at_special_bridge`); the erased `remove(I)Object` is not written.
+        let removes_at =
+            own.name == "removeAt" && method == "remove" && erased == "(I)Ljava/lang/Object;";
+        let invoke = if removes_at {
+            "removeAt".to_owned()
+        } else if unboxed.iter().any(Option::is_some)
             || own.params.iter().any(|p| code::is_any_value_class(&p.ty))
             || boxed_result.is_some()
             || code::is_any_value_class(&own.return_type)
@@ -11348,10 +11362,15 @@ fn override_bridges_grouped(
         } else {
             method.clone()
         };
+        let bridge_name = if removes_at {
+            "removeAt".to_owned()
+        } else {
+            method.clone()
+        };
         let mut bridge = override_bridge_with(
             name,
             checked.start_line,
-            &method,
+            &bridge_name,
             &invoke,
             &erased,
             &target,
@@ -11367,7 +11386,20 @@ fn override_bridges_grouped(
             .iter()
             .map(|id| code::jvm_name(&id.internal_name()))
             .collect();
-        methods.push(bridge);
+        if removes_at {
+            // The `removeAt(I)Object` bridge is written by the removeAt special path already.
+            let result = result_of(&code::function_descriptor(own)?).to_owned();
+            methods.extend(remove_at_special_bridge(
+                name,
+                checked.start_line,
+                "removeAt",
+                &target,
+                &result,
+                &param_names,
+            )?);
+        } else {
+            methods.push(bridge);
+        }
     }
     Ok(())
 }
@@ -12205,6 +12237,66 @@ fn special_bridges(
         ));
     }
     Ok(out)
+}
+
+/// The special bridge of an overridden `removeAt` (the Java `remove(int)` of `AbstractMutableList`): a
+/// final `remove(I)R` with the substituted return type `R` (`I` for `Int`, unboxed from the `Integer`
+/// that `removeAt` returns; `Ljava/lang/String;` for `String`), calling `removeAt` virtually. The erased
+/// `remove(I)Object` is not written: `AbstractMutableList` declares `remove(int)` final, so a same-descriptor
+/// override fails at load (`IncompatibleClassChangeError`). Derived from kotlinc output (`javap` of a
+/// `class Box : AbstractMutableList<Int>` and of `<String>`, probe `15u45d`).
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:createBridges
+// (a special bridge of a fake override with a final superclass method of the same erasure is not created)
+fn remove_at_special_bridge(
+    class: &str,
+    line: u32,
+    target_name: &str,
+    target: &str,
+    result: &str,
+    param_names: &[String],
+) -> Result<Vec<MethodNode>, String> {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    code.line(line);
+    let fallback = "p0".to_owned();
+    let name = param_names.first().unwrap_or(&fallback);
+    let slot = code.anonymous_parameter(name, "I", start);
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.load("I", slot);
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        class.to_owned(),
+        target_name.to_owned(),
+        target.to_owned(),
+        false,
+    ));
+    if result == "I" {
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            "java/lang/Integer".to_owned(),
+            "intValue".to_owned(),
+            "()I".to_owned(),
+            false,
+        ));
+    } else if result != result_of(target)
+        && let Some(internal) = result.strip_prefix('L').and_then(|r| r.strip_suffix(';'))
+    {
+        code.insn(Insn::Type(op::CHECKCAST, internal.to_owned()));
+    }
+    code.return_value(result);
+    let end = code.new_label();
+    code.mark(end);
+    Ok(vec![method(
+        op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_BRIDGE,
+        "remove",
+        format!("(I){result}"),
+        code,
+        end,
+        Vec::new(),
+        Vec::new(),
+    )])
 }
 
 /// A type with every type parameter replaced by `Any?`, type arguments included (`MutableCollection<V>` is

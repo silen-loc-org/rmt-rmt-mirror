@@ -10833,6 +10833,18 @@ fn expression_inner<'a>(
                         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitReturn
                         let mapped = code.map_line(*line);
                         code.line_mark(mapped);
+                    } else if *line != 0
+                        && matches!(value.as_ref(), Expr::Call { function, extension, dispatch, .. }
+                            if crate::library::is_result_erased_member(extension.as_deref().or(dispatch.as_deref()), function.name.as_str()))
+                        && code.lines.len() >= 2
+                        && code.last_line() == Some(code.map_line(value.line()))
+                    {
+                        // The erased value of a `Result`'s `getOrThrow()` is cast or unboxed after the call's line was
+                        // written, and the return writes the line again after the unbox, at `ireturn` (derived from
+                        // kotlinc output, probe p9 of row 15u45b4e2: `line 3: 21; line 3: 34` for `checkcast Number;
+                        // intValue; ireturn`). The expansion's own entry at the unbox is replaced by the return's.
+                        code.lines.pop();
+                        code.line_again(*line);
                     } else if *line != 0 {
                         code.line(*line);
                     }
@@ -36101,6 +36113,128 @@ fn val_local_receiver(code: &Code<'_>, receiver: &Expr<'_>) -> bool {
             && code.slots.contains_key(id))
 }
 
+/// Whether two expressions read the same place: a local, `this`, a property or a zero-argument getter
+/// over one of those (`p.tag`, `requestURI.rawQuery`). Smart casts are looked through.
+fn same_place(a: &Expr<'_>, b: &Expr<'_>) -> bool {
+    fn opt_same(a: &Option<Box<Expr<'_>>>, b: &Option<Box<Expr<'_>>>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => same_place(a, b),
+            _ => false,
+        }
+    }
+    let a = unwrap_smart_cast(a);
+    let b = unwrap_smart_cast(b);
+    match (a, b) {
+        (Expr::GetLocal { id: x, .. }, Expr::GetLocal { id: y, .. }) => x == y,
+        (Expr::This { target: x, .. }, Expr::This { target: y, .. }) => x == y,
+        (
+            Expr::GetProperty {
+                property: px,
+                dispatch: dx,
+                extension: ex,
+                ..
+            },
+            Expr::GetProperty {
+                property: py,
+                dispatch: dy,
+                extension: ey,
+                ..
+            },
+        ) => {
+            let same_target = match (px, py) {
+                (
+                    kt_front::fir::PropertyTarget::Property(x),
+                    kt_front::fir::PropertyTarget::Property(y),
+                ) => x.name == y.name,
+                (
+                    kt_front::fir::PropertyTarget::JavaAccessor { getter: x, .. },
+                    kt_front::fir::PropertyTarget::JavaAccessor { getter: y, .. },
+                ) => x.name == y.name,
+                _ => false,
+            };
+            same_target && opt_same(dx, dy) && opt_same(ex, ey)
+        }
+        (
+            Expr::Call {
+                function: fx,
+                dispatch: dx,
+                extension: ex,
+                args: ax,
+                ..
+            },
+            Expr::Call {
+                function: fy,
+                dispatch: dy,
+                extension: ey,
+                args: ay,
+                ..
+            },
+        ) => {
+            fx.name == fy.name
+                && ax.is_empty()
+                && ay.is_empty()
+                && opt_same(dx, dy)
+                && opt_same(ex, ey)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the lambda argument of the inline call `plain` reads the place `receiver` reads.
+fn lambda_rereads_receiver(plain: &Expr<'_>, receiver: &Expr<'_>) -> bool {
+    match plain {
+        Expr::Call { args, .. } => args.iter().any(|arg| {
+            matches!(arg, Argument::Value(Expr::Lambda(lambda)) if reads_again(&lambda.body, receiver))
+        }),
+        _ => true,
+    }
+}
+
+/// Whether a lambda body reads the place `receiver` reads (`same_place`) anywhere. A body shape this
+/// walk does not know counts as a read, so no gap is added for it.
+/// Derived from kotlinc output (probes `q1` and `q6` of row 15u43aaaa): a receiver read again in the
+/// body keeps its temporary as a used slot, so the elvis left as an argument takes no gap.
+fn reads_again(body: &Expr<'_>, receiver: &Expr<'_>) -> bool {
+    if same_place(body, receiver) {
+        return true;
+    }
+    let any_opt = |e: &Option<Box<Expr<'_>>>| e.as_ref().is_some_and(|e| reads_again(e, receiver));
+    match body {
+        Expr::Const { .. } | Expr::GetLocal { .. } | Expr::This { .. } => false,
+        Expr::GetProperty {
+            dispatch,
+            extension,
+            ..
+        } => any_opt(dispatch) || any_opt(extension),
+        Expr::Call {
+            dispatch,
+            extension,
+            args,
+            ..
+        } => {
+            any_opt(dispatch)
+                || any_opt(extension)
+                || args.iter().any(|arg| match arg {
+                    Argument::Value(e) => reads_again(e, receiver),
+                    Argument::Vararg(items, _) => {
+                        items.iter().any(|(_, e)| reads_again(e, receiver))
+                    }
+                    Argument::Default => false,
+                })
+        }
+        Expr::Template { parts, .. } => parts.iter().any(|e| reads_again(e, receiver)),
+        // A lambda body of several statements (`{ val x = ..; x }`): each statement is read in turn.
+        Expr::Block { statements, .. } => statements.iter().any(|statement| match statement {
+            kt_front::fir::Statement::Expr(e) => reads_again(e, receiver),
+            kt_front::fir::Statement::Local { value: Some(e), .. } => reads_again(e, receiver),
+            kt_front::fir::Statement::Local { value: None, .. } => false,
+            _ => true,
+        }),
+        _ => true,
+    }
+}
+
 fn safe_access_link<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -36680,7 +36814,8 @@ fn safe_access_link<'a>(
     // local's elvis-initializer left side `val n = p.name?.let { } ?: 0`): kotlinc stores the receiver in a temporary
     // before the lambda's parameter, and temporary elimination folds that store into `dup`s, leaving a gap slot below
     // the inlined body. An elvis on the left keeps a second one (its own temporary), for a local initializer only: the
-    // elvis left as an argument or `return` value is not yet covered (row 15u43aaaa). `drop_unused_gaps` drops each
+    // elvis left as an argument or `return` value takes them too unless the body reads the receiver again
+    // (`lambda_rereads_receiver`, row 15u43aaaa). `drop_unused_gaps` drops each
     // one that no instruction or table entry of the method uses. A parameter receiver keeps none (`tor15s7c`). A local
     // initializer keeps the one gap that `library::expand` reserves (probes `letgap15u44a1a`). The right side of an
     // elvis keeps none (`elvis_right_expression`, fixture `letelvis15s4`). Derived from kotlinc output, probes
@@ -36692,7 +36827,7 @@ fn safe_access_link<'a>(
         && !multiline
         && !chained
         && !elvis_right
-        && (fallback.is_none() || elvis_init)
+        && (fallback.is_none() || elvis_init || !lambda_rereads_receiver(&plain, inner_receiver))
         && temporary_slot.is_none()
         && !matches!(inner_receiver, Expr::GetLocal { id, .. }
             if code.slots.get(id).is_some_and(|(slot, _)| *slot < code.parameter_end))
