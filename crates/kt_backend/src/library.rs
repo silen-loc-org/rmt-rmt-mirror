@@ -4614,6 +4614,7 @@ fn expand_call<'a>(
     let no_return_line = std::mem::take(&mut code.no_return_line);
     let stored_expansion = std::mem::take(&mut code.stored_expansion);
     let initializer_expansion = std::mem::take(&mut code.initializer_expansion);
+    let returned_expansion = std::mem::take(&mut code.returned_expansion);
     let local_initializer = std::mem::take(&mut code.local_initializer);
     let chain_inline_receiver = std::mem::take(&mut code.chain_inline_receiver);
     // Whether the expansion is the value of a condition that is jumped on.
@@ -5634,14 +5635,26 @@ fn expand_call<'a>(
     // the first free slot, as kotlinc does, with no gap (derived from kotlinc output, probes `p2`, `v` a1 and a4;
     // sweep `a31`, `A31Kt.main` at offset 698). A `T`-returning call (`takeIf`, `also`) on a source inline call takes
     // no gap either: its receiver temporary is the first free slot (derived from kotlinc output, probes `gapA`, `gapAlso`).
+    // A local read in place as the receiver of a `T`-returning inline call that is a local's initializer (`val c =
+    // b?.let { }`) also leaves its gap: kotlinc's inlined body keeps the receiver's slot, which `finish` drops
+    // (`drop_unused_gaps`) unless a later instruction uses it (probes `A`, `B`: `it` at 2 with nothing later, 3 with
+    // `listOf(1).map { }` after the let).
+    let in_place_let_receiver = returns_type_param
+        && local_initializer
+        && receiver_read_once
+        && function.flags.inline
+        && library.code.handlers.is_empty()
+        && !primitive_let_receiver
+        && matches!(passed.first(), Some(Passed::Value(Expr::GetLocal { .. })));
     if ((receiver_is_inline_call && returns_type_param)
         || (chain_from_inline && !primitive_let_receiver)
-        || temporary_let_receiver)
+        || temporary_let_receiver
+        || in_place_let_receiver)
         && library.inline_only
         && (receiver.is_some() || temporary_let_receiver)
         && !lambda_slots.is_empty()
     {
-        code.reserve(1);
+        code.reserve_gap();
     }
     let base = code.reserve(block);
     // The frame base as a `u16` slot, saturated: `reserve` returns a slot that the counter holds, so
@@ -7952,6 +7965,27 @@ fn expand_call<'a>(
                             // call's line before the cast; the other branch's `goto` lands after it (derived from kotlinc
                             // output, probe `tests/pending/getorelse15u41k1b`: `line 4: 46`, `nop`, `checkcast`). The argument
                             // form (`println(xs.getOrElse(3) { 8 })`) has no `nop`.
+                            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:processReturns
+                            code.optional_nop_before_labels_at(call_line);
+                            value_nop = true;
+                        } else if library.inline_only
+                            && *opcode == op::ARETURN
+                            && returned_expansion
+                            && has_jumps
+                            && merges_values
+                            && result == OBJECT
+                            && expected.as_ref().is_some_and(|e| e.starts_with('L'))
+                            && lambda_slots.len() > 1
+                            && calls_function
+                            && !unit_expansion
+                            && !dead_after_lambda
+                            && lambda_invoke_before_return(&insns[..index])
+                        {
+                            // A `return` of a merged value (`Result.fold`'s `describe`): the last lambda's `return` keeps its
+                            // `nop` before the join's label, marked with the call's line, and the other branch's `goto`
+                            // lands after it (derived from kotlinc output, fixture `fold15u44b2b`: `78: nop`, `79: areturn`).
+                            // Only with two lambdas (the sibling branches of `fold`): `getOrElse { this }` of one lambda has no `nop`
+                            // (`Level.next`, sweep `b10`).
                             // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:processReturns
                             code.optional_nop_before_labels_at(call_line);
                             value_nop = true;

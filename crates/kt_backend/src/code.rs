@@ -795,6 +795,9 @@ pub struct Code<'a> {
     /// Whether the inline call being lowered is the initializer of a variable (a local's declaration or
     /// a safe access's receiver temporary), whose line kotlinc marks before the value's cast.
     pub(crate) initializer_expansion: bool,
+    /// Whether the inline call being lowered is the whole value of a `return` (an expression body or a `return`
+    /// statement of a function): its lambda's `return` `nop` stays before the join (`Result.fold`, `describe`).
+    pub(crate) returned_expansion: bool,
     /// Whether the inline call lowered next is the whole value of a local's declaration (`val r = with(..) { }`),
     /// not a link of a chain: its receiver temporary's gap is kept (taken by `library::expand`).
     pub(crate) local_initializer: bool,
@@ -886,6 +889,9 @@ pub struct Code<'a> {
     pub(crate) reserved: Vec<u16>,
     /// The slots of locals that a freed temporary lies below (see `hole_local`).
     pub(crate) holes: Vec<u16>,
+    /// The gap slots reserved for an inlined `let`-like receiver (`reserve_gap`): `finish` drops each one that no
+    /// instruction or table entry of the method uses.
+    pub(crate) unused_gaps: Vec<u16>,
     /// Variables whose scope has ended, in the order their scopes ended (the table's order).
     closed: Vec<LocalVariableNode>,
     /// Variables whose scope is open, in declaration order.
@@ -3142,6 +3148,116 @@ impl<'a> Code<'a> {
         base
     }
 
+    /// Reserves the one gap slot of an inlined `let`-like receiver, and records it for `drop_unused_gaps`.
+    pub fn reserve_gap(&mut self) -> u32 {
+        let slot = self.reserve(1);
+        self.unused_gaps.push(slot as u16);
+        slot
+    }
+
+    /// Whether an instruction or a table entry of the method uses `gap` (a wide one covers `gap + 1` too).
+    fn gap_used(&self, gap: u16) -> bool {
+        let gap = i32::from(gap);
+        let spilled: HashSet<usize> = self
+            .spill_sites
+            .iter()
+            .chain(&self.late_sites)
+            .map(|(index, _)| *index)
+            .collect();
+        let insn_uses = self.insns.iter().enumerate().any(|(index, insn)| {
+            if spilled.contains(&index) {
+                return false;
+            }
+            match insn {
+                Insn::Var(opcode, slot) => {
+                    let size = if matches!(*opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE)
+                    {
+                        2
+                    } else {
+                        1
+                    };
+                    (*slot..*slot + size).contains(&gap)
+                }
+                Insn::Iinc(slot, _) => *slot == gap,
+                _ => false,
+            }
+        });
+        let table_uses = self
+            .closed
+            .iter()
+            .chain(&self.open)
+            .chain(&self.parameters)
+            .chain(self.library_open.iter().map(|(_, node)| node))
+            .any(|node| {
+                let size = if matches!(node.descriptor.as_str(), "J" | "D") {
+                    2
+                } else {
+                    1
+                };
+                (node.index..node.index + size).contains(&gap)
+            });
+        insn_uses || table_uses
+    }
+
+    /// Drops each reserved gap slot that nothing uses, as kotlinc's `removeUnusedLocalVariables` does for a method
+    /// with an inlined call whose arguments are in place (`InplaceArgumentsMethodTransformer`, the first normalization
+    /// pass): every slot above it moves down by one, in the instructions, the table and the recorded slots.
+    /// Derived from kotlinc output (fixtures `a03`, `a07`, `b38`, `c29`: `it` of an inlined `let` one slot lower when
+    /// no later local or temporary takes the gap).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/InplaceArgumentsMethodTransformer.kt:transform
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/common/Util.kt:removeUnusedLocalVariables
+    fn drop_unused_gaps(&mut self) {
+        let mut gaps: Vec<u16> = std::mem::take(&mut self.unused_gaps)
+            .into_iter()
+            .filter(|gap| *gap >= self.parameter_end)
+            .collect();
+        gaps.sort_unstable();
+        gaps.dedup();
+        for gap in gaps.into_iter().rev() {
+            if self.gap_used(gap) {
+                continue;
+            }
+            let gap = i32::from(gap);
+            let shift = |slot: i32| {
+                if slot > gap && !is_captured_wide_slot(slot) {
+                    slot - 1
+                } else {
+                    slot
+                }
+            };
+            let shift16 = |slot: u16| u16::try_from(shift(i32::from(slot))).unwrap_or(slot);
+            for insn in &mut self.insns {
+                if let Insn::Var(_, slot) | Insn::Iinc(slot, _) = insn {
+                    *slot = shift(*slot);
+                }
+            }
+            for node in self
+                .closed
+                .iter_mut()
+                .chain(self.open.iter_mut())
+                .chain(self.parameters.iter_mut())
+                .chain(self.library_open.iter_mut().map(|(_, node)| node))
+            {
+                node.index = shift(node.index);
+            }
+            self.local_gaps = std::mem::take(&mut self.local_gaps)
+                .into_iter()
+                .map(|((slot, start), parts)| ((shift(slot), start), parts))
+                .collect();
+            for slot in self
+                .wide_boxes
+                .iter_mut()
+                .chain(self.captured_wide.iter_mut())
+            {
+                *slot = shift16(*slot);
+            }
+            self.marker_max = shift16(self.marker_max);
+            for region in &mut self.renumber_regions {
+                region.2 = shift16(region.2);
+            }
+        }
+    }
+
     /// The slots at or after `base` that a local keeps over a freed temporary below it
     /// (`hole_local`), in order: an inline call's frame from `base` skips them.
     pub fn holes_from(&self, base: u32) -> Vec<u16> {
@@ -3674,7 +3790,25 @@ impl<'a> Code<'a> {
         let label = self.new_label();
         self.insns.insert(at, Insn::Label(label));
         self.insns.insert(at + 1, Insn::Op(OPTIONAL_NOP));
+        // The entry goes before the line entries of the labels after it (written earlier, at the body's end), as
+        // kotlinc's table is in offset order: the `nop` is the line's start, and the labels after it start the next.
+        let position = |found: usize| {
+            self.insns
+                .iter()
+                .position(|insn| matches!(insn, Insn::Label(l) if *l == found))
+        };
+        let before = self.lines.len();
+        let after = self
+            .lines
+            .iter()
+            .position(|(other, _)| position(*other).is_some_and(|pos| pos > at));
         self.lines.push((label, line));
+        if let Some(index) = after
+            && index < before
+        {
+            let entry = self.lines.pop().expect("the pushed line entry");
+            self.lines.insert(index, entry);
+        }
         self.nop_initializer_line = true;
         self.nop_marked_label = Some(label);
         self.trailing_inline_only_nop = None;
@@ -3738,6 +3872,7 @@ impl<'a> Code<'a> {
                 slot_overflow: true,
             };
         }
+        self.drop_unused_gaps();
         let gaps = std::mem::take(&mut self.local_gaps);
         let mut locals = Vec::new();
         // The first part of each closed local is listed in the order of its ending; the parts after a copy's
@@ -6526,7 +6661,9 @@ fn expression_value<'a>(
                     || (code.println_call == std::ptr::from_ref(expr) as usize
                         && ((matches!(function.return_type, Type::Param { .. })
                             && matches!(expr.ty(), Type::Flexible(..)))
-                            || (function.name == "getOrDefault" && platform_text(expr).is_some())))
+                            || (function.name == "getOrDefault"
+                                && platform_text(expr).is_some()
+                                && !is_stdlib_abstract_map_call(facades, expr))))
                     // `removeAt` of a Java list, directly or through a source subclass: a platform value of its
                     // erased result, checked under its text (row 15u42a6b6; `erased_number_read_checked`).
                     || (!is_nullable(&expr.ty()) && is_java_list_remove_at(facades, expr)))
@@ -10417,7 +10554,13 @@ fn expression_inner<'a>(
                             code.keep_platform_wrapper = false;
                             lowered?
                         }
-                        _ => expression(code, facades, value)?,
+                        _ => {
+                        code.returned_expansion = !code.is_lambda
+                            && matches!(value.as_ref(), Expr::Call { function, .. } if function.flags.inline);
+                        let lowered = expression(code, facades, value);
+                        code.returned_expansion = false;
+                        lowered?
+                    }
                     };
                     // A non-null `kotlin.Result` returned from a function that does not return `Result` is boxed by its
                     // `box-impl` (`return r` of a function that returns `Any` is `aload_0; box-impl; areturn`; derived from
@@ -13217,6 +13360,29 @@ pub(crate) fn platform_text_in(facades: &Module<'_>, value: &Expr<'_>) -> Option
         return Some("removeAt(...)".to_owned());
     }
     platform_text(value)
+}
+
+/// Whether `expr` is a built-in `getOrDefault` of a source class that extends the stdlib `AbstractMap`
+/// (`class M : AbstractMap<String, Int>()`): kotlinc takes the built-in `Map.getOrDefault` there, whose
+/// result is non-null `V`, so no check is written. A source class extending a Java map is not this case.
+// Kotlin: compiler/fir/fir-jvm/src/org/jetbrains/kotlin/fir/scopes/jvm/FirJvmDelegatedMembersFilter.kt:shouldNotGenerateDelegatedMember
+// Derived from kotlinc output (probe `mapdef15u42a6b2baaa`, sweep `s15u42a6b2baaa`); the Kotlin source was not consulted.
+fn is_stdlib_abstract_map_call(facades: &Module<'_>, expr: &Expr<'_>) -> bool {
+    let Expr::Call {
+        function,
+        dispatch: Some(receiver),
+        ..
+    } = expr
+    else {
+        return false;
+    };
+    if !(matches!(function.origin, Origin::Builtin) && function.name == "getOrDefault") {
+        return false;
+    }
+    receiver_class(receiver).is_some_and(|class| {
+        !class.internal_name().starts_with("kotlin/")
+            && source_has_supertype(facades, &class, "kotlin/collections/AbstractMap")
+    })
 }
 
 /// Whether `expr` is `removeAt` of a Java `ArrayList`, a receiver of that class or of a source class that

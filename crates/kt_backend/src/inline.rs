@@ -867,6 +867,10 @@ fn inline_body<'a>(
         return Ok("V".to_owned());
     }
     // A last `return` of the body is its value, as the expansion's value is left on the stack.
+    let explicit_return = matches!(
+        statements.last(),
+        Some(Statement::Expr(Expr::Return { value: Some(_), .. }))
+    );
     let value = match statements.split_last() {
         Some((
             Statement::Expr(Expr::Return {
@@ -898,6 +902,18 @@ fn inline_body<'a>(
     if class_value && descriptor.is_ok() {
         code.line(value.line());
         code.optional_nop();
+    }
+    // A `return` of the body is `nop; goto end` (`processReturns`); the `goto` to the end is elided
+    // when it is the last instruction, and the `nop` stays before the join (`return when (T::class) {..}`).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:processReturns
+    // A `when` value's `nop` is on the `when`'s closing line, as the lambda's `when` body has it.
+    if explicit_return
+        && descriptor.is_ok()
+        && let Expr::When { end_line, .. } = value
+        && *end_line != 0
+    {
+        let end = code.map_line(*end_line);
+        code.line_end_nop(end);
     }
     descriptor
 }

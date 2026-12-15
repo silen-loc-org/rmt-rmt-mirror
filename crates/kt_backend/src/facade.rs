@@ -3460,8 +3460,11 @@ pub fn lower_function<'a>(
                         .is_ok_and(|prim| crate::lambda::boxed(&prim) == return_descriptor);
                 code.return_value_at =
                     std::ptr::from_ref::<kt_front::fir::Expr<'_>>(expression) as usize;
+                code.returned_expansion =
+                    matches!(expression, Expr::Call { function, .. } if function.flags.inline);
                 let lowered =
                     code::expression_returning(&mut code, facades, expression, return_descriptor);
+                code.returned_expansion = false;
                 code.return_value_at = 0;
                 code.boxed_store = false;
                 lowered?
