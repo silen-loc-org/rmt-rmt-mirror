@@ -2367,6 +2367,14 @@ impl<'s, 'a> Checker<'s, 'a> {
                     .is_variable(&target)
                     .is_some_and(|variable| !inference.has_upper_bound(variable)))
             .then(|| target.clone());
+            // A Java SAM's lambda has platform parameters (`Predicate<Int> { it }`): the lambda body is checked against
+            // the function type, so the flag is passed on here.
+            // A SAM constructor of a Java interface (`Predicate<Int> { }`) takes its method's function type.
+            let platform_sam = (function_type.is_some()
+                && self
+                    .sam_method(&target)?
+                    .is_some_and(|method| method.origin == Origin::Java))
+                || (candidate.sam.is_some() && candidate.function.origin == Origin::Java);
             let target = inference.apply(&function_type.unwrap_or(target));
             let label = label.clone().or_else(|| Some(name.to_owned()));
             self.lambda_result_bound =
@@ -2381,7 +2389,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                     _ => None,
                 });
             self.lambda_callee = Some(name.to_owned());
+            self.lambda_platform_sam = platform_sam;
             let lambda_expr = self.lambda(lambda, Some(&target), label);
+            self.lambda_platform_sam = false;
             self.lambda_callee = None;
             self.lambda_result_bound = None;
             let lambda_expr = lambda_expr?;

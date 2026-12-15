@@ -4576,6 +4576,7 @@ fn expand_call<'a>(
     // The erased-box flag of an enclosing call is kept aside while this call's lambdas are lowered.
     let outer_erased_box = std::mem::take(&mut code.lambda_erased_box);
     let call_discarded = std::mem::take(&mut code.call_discarded);
+    let println_argument = std::mem::take(&mut code.println_argument_call);
     let closed_before = code.closed_count();
     let boxed_branch = std::mem::take(&mut code.boxed_branch);
     // An expansion of a library function is nested in the expansion of the caller's inline function too.
@@ -5640,7 +5641,7 @@ fn expand_call<'a>(
     // (`drop_unused_gaps`) unless a later instruction uses it (probes `A`, `B`: `it` at 2 with nothing later, 3 with
     // `listOf(1).map { }` after the let).
     let in_place_let_receiver = returns_type_param
-        && local_initializer
+        && (local_initializer || println_argument)
         && receiver_read_once
         && function.flags.inline
         && library.code.handlers.is_empty()

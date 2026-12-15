@@ -30,7 +30,6 @@ pub struct Frame<'a> {
     pub(crate) names: HashMap<LocalId, String>,
     pub(crate) types: HashMap<LocalId, Type>,
     pub(crate) shared_locals: HashSet<LocalId>,
-    pub(crate) inferred_locals: HashSet<LocalId>,
     pub(crate) callee: String,
     pub(crate) callee_defaulted: bool,
     pub(crate) callee_descriptor: String,
@@ -720,6 +719,8 @@ pub struct Code<'a> {
     pub(crate) safe_drop: bool,
     /// Whether the call being lowered is the value of a statement, whose value is discarded.
     pub(crate) call_discarded: bool,
+    /// Whether the inline call lowered next is the argument of `println` (`println(b?.let { })`), set from `println_call`.
+    pub(crate) println_argument_call: bool,
     /// The key of the receiver in `receiver` (a receiver lambda's own key, or `None` for a method's).
     pub(crate) receiver_key: Option<u32>,
     /// The receivers that a receiver lambda hides, innermost last, with their keys.
@@ -757,8 +758,6 @@ pub struct Code<'a> {
     /// The `var` locals that a non-inline closure captures: each lives in a `Ref` cell, and its slot
     /// holds the cell (row 15r44g). Set from `Local::shared` by `set_names`.
     pub(crate) shared_locals: HashSet<LocalId>,
-    /// The locals declared without a type (`val y = it`), from `Local::inferred` (row 15u40e1aa).
-    pub(crate) inferred_locals: HashSet<LocalId>,
     /// The `var` locals (a platform `var` given for a primitive parameter is refused, row 15r35aq16).
     pub(crate) var_locals: HashSet<LocalId>,
     /// The progression locals whose declared type is wider than their initializer's (`val r: IntProgression = 0..n`):
@@ -1233,7 +1232,6 @@ impl<'a> Code<'a> {
         // its type is the caller's (row 15u35h2, `inlinecap15u35h`: `counter += 4` in the lambda of `withLog`).
         std::mem::swap(&mut self.shared_locals, &mut frame.shared_locals);
         std::mem::swap(&mut self.types, &mut frame.types);
-        std::mem::swap(&mut self.inferred_locals, &mut frame.inferred_locals);
         std::mem::swap(&mut self.line_map, &mut frame.line_map);
         std::mem::swap(&mut self.body_lines, &mut frame.body_lines);
         std::mem::swap(&mut self.params, &mut frame.params);
@@ -1764,6 +1762,26 @@ impl<'a> Code<'a> {
         if self.lines.last().is_none_or(|&(_, last)| last != line) {
             self.lines.push((label, line));
         }
+    }
+
+    /// The line entry of the `else` branch of a `when` with one case: written at its own offset even when the line
+    /// is the last one's (`when (x) { 1 -> println("one") else -> println("other") }` on one line has
+    /// `line 12: 0` and `line 12: 17`; derived from kotlinc 2.4.21 output, fixture `wholine15u41k1bbd`). An entry at
+    /// the same offset is replaced.
+    pub fn line_branch(&mut self, line: u32) {
+        let mapped = self.map_line(line);
+        let label = self.here();
+        let same_position = self.lines.last().is_some_and(|&(at, _)| {
+            self.insns
+                .iter()
+                .rev()
+                .take_while(|insn| matches!(insn, Insn::Label(_)))
+                .any(|insn| matches!(insn, Insn::Label(found) if *found == at))
+        });
+        if same_position {
+            self.lines.pop();
+        }
+        self.lines.push((label, mapped));
     }
 
     /// A line entry at the current place unless the line is the last one's; an entry of another
@@ -2580,12 +2598,6 @@ impl<'a> Code<'a> {
             .enumerate()
             .map(|(index, local)| (index as LocalId, local.ty.clone()))
             .collect();
-        self.inferred_locals = locals
-            .iter()
-            .enumerate()
-            .filter(|(_, local)| local.inferred)
-            .map(|(index, _)| index as LocalId)
-            .collect();
         self.shared_locals = locals
             .iter()
             .enumerate()
@@ -3088,7 +3100,6 @@ impl<'a> Code<'a> {
             is_lambda: true,
             types: self.types.clone(),
             shared_locals: self.shared_locals.clone(),
-            inferred_locals: self.inferred_locals.clone(),
             lateinit_locals: self.lateinit_locals.clone(),
             names: self.names.clone(),
             this_class: self.this_class.clone(),
@@ -20508,19 +20519,27 @@ fn remove_redundant_nops(
     let mut in_range = false;
     for (index, insn) in insns.iter().enumerate() {
         match insn {
-            Insn::Label(label) => {
-                let lines_here = line_count.get(label).copied().unwrap_or(0);
-                // A local's end label right before a `nop` (`$i$a$-getOrElse` of a primitive `getOrElse` initializer,
-                // probe `intgetorelsenop15u36ac3`: the `nop` is the sole instruction between two line labels) does not
-                // end the range: kotlinc keeps that `nop`.
-                let end_before_nop = in_range
-                    && lines_here == 0
-                    && locals.iter().any(|local| local.end == *label)
-                    && matches!(
-                        insns[index + 1..].iter().find(|insn| !matches!(insn, Insn::Label(_))),
-                        Some(insn) if is_nop(insn)
-                    );
-                if (boundaries.contains(label) && !end_before_nop) || lines_here > 0 {
+            Insn::Label(_) => {
+                // Labels at one offset are one point (kotlinc's `LabelNormalizationMethodTransformer` merges
+                // them before the cleanup): a line start and a local's end at the same offset make one point,
+                // which starts the range. Only the run's first label acts; the others are skipped.
+                if index > 0 && matches!(insns[index - 1], Insn::Label(_)) {
+                    continue;
+                }
+                let run: Vec<usize> = insns[index..]
+                    .iter()
+                    .take_while(|insn| matches!(insn, Insn::Label(_)))
+                    .filter_map(|insn| match insn {
+                        Insn::Label(label) => Some(*label),
+                        _ => None,
+                    })
+                    .collect();
+                let lines_here: usize = run
+                    .iter()
+                    .map(|label| line_count.get(label).copied().unwrap_or(0))
+                    .sum();
+                let boundary = run.iter().any(|label| boundaries.contains(label));
+                if boundary || lines_here > 0 {
                     if in_range && let Some(nop) = first_nop {
                         required.insert(nop);
                     }
@@ -22398,7 +22417,12 @@ fn println<'a>(
         matches!(value, Expr::GetLocal { id, .. } if code.platform_parameters.contains(id));
     // `println(Object)` is an `Object` consumer of an inline call of a value class (`println(id(s))`, see `expand_with`).
     code.inline_object_sink = is_inline_value(facades, value) && is_module_value_class(&value.ty());
+    // An inline `let`-like call on a local read in place (`println(b?.let { a + it })`): its receiver keeps the gap that
+    // `expand_call` reserves for a local's initializer (`in_place_let_receiver`). Derived from kotlinc output, sweep `a03`.
+    code.println_argument_call = matches!(value, Expr::Call { function, extension, dispatch, .. }
+        if function.flags.inline && matches!(extension.as_deref().or(dispatch.as_deref()), Some(Expr::GetLocal { .. })));
     let pushed = expression(code, facades, value);
+    code.println_argument_call = false;
     code.inline_object_sink = false;
     code.check_platform_load = false;
     code.erased_argument = false;
@@ -24691,6 +24715,24 @@ fn string_switch_variable(
 
 /// `when` over an `Int` subject. One constant is an `if`; two or more are a `tableswitch`, or a
 /// `lookupswitch` when the constants are sparse (the table would be more than twice the cases).
+/// The line entry of a `when` entry's body. A call in a statement `when` gets its own entry at its offset even when
+/// the line is the last one's; a value or an assignment does not (kotlinc 2.4.21 probes: `when (x) { 1 -> println(..)
+/// 2 -> println(..) else -> println(..) }` on one line has an entry per entry; `val v = when (x) { 1 -> 5 else -> 6 }`
+/// has none for the `else`). The first entry of the `when` has none: its line is the `when`'s own (probe `q.kt`, `a`:
+/// `line 2: 0`, then `36` and `48`, not `24`). Fixtures `wholine15u41k1bbd`.
+fn when_entry_line<'a>(
+    code: &mut Code<'a>,
+    result: Option<&str>,
+    branch: &kt_front::fir::WhenBranch<'a>,
+    own: bool,
+) {
+    if own && result.is_none() && matches!(branch.body, Expr::Call { .. }) {
+        code.line_branch(branch.line);
+    } else {
+        code.line(branch.line);
+    }
+}
+
 fn int_when<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -24785,7 +24827,7 @@ fn int_when<'a>(
             }
             code.mark(labels[index]);
             if !matches!(branch.body, Expr::Block { .. }) {
-                code.line(branch.line);
+                when_entry_line(code, result, branch, index > 0);
             }
             when_branch(code, facades, &branch.body, result)?;
             if !ends_with_return(&branch.body)
@@ -24798,7 +24840,7 @@ fn int_when<'a>(
         code.mark(else_label);
         if let Some(index) = else_index {
             if !matches!(branches[index].body, Expr::Block { .. }) {
-                code.line(branches[index].line);
+                when_entry_line(code, result, &branches[index], index > 0);
             }
             when_branch(code, facades, &branches[index].body, result)?;
         }
@@ -24825,7 +24867,7 @@ fn int_when<'a>(
                 }
                 code.mark(else_label);
                 if !matches!(branches[else_at].body, Expr::Block { .. }) {
-                    code.line(branches[else_at].line);
+                    when_entry_line(code, result, &branches[else_at], else_at > 0);
                 }
                 when_branch(code, facades, &branches[else_at].body, result)?;
                 code.mark(end);
@@ -29111,24 +29153,6 @@ fn statement_after<'a>(
                     "line {declaration_line}: a value class stored in a local of another type is not boxed yet (row 15u40f)"
                 ));
             }
-            // An inferred `Int` local of a platform parameter (`val y = it` in a Java SAM lambda) has the platform type
-            // of its initializer: kotlinc stores the wrapper and unboxes it at each use (derived from kotlinc output,
-            // probe `q1` of row 15u40e1aa: `aload_0; astore_1`, `aload_1; intValue`). No upstream rule cited: the
-            // rule is derived from kotlinc output.
-            if code.inferred_locals.contains(id)
-                && matches!(unwrap_smart_cast(value), Expr::GetLocal { id: read, .. } if code.platform_parameters.contains(read))
-                && let Some(
-                    ty @ Type::Class {
-                        nullable: false, ..
-                    },
-                ) = code.types.get(id).cloned()
-                && descriptor(&ty).is_ok_and(|d| d == "I")
-            {
-                code.types.insert(
-                    *id,
-                    Type::Flexible(Box::new(ty.clone()), Box::new(ty.with_nullable(true))),
-                );
-            }
             // `val r: IntProgression = 0..n`: the declared type is wider than the initializer's `IntRange`, which
             // kotlinc iterates through (`DefaultProgressionHandler` takes the initializer's type). Not lowered yet.
             // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/DefaultProgressionHandler.kt:DefaultProgressionHandler
@@ -29367,11 +29391,15 @@ fn statement_after<'a>(
                     // A platform local copied into another platform local (`val y = x`) keeps its wrapper, as
                     // kotlinc stores it (row 15r35aq15c; derived from kotlinc output: `aload_0; astore_1`).
                     // An inferred local of a platform parameter (`val y = it`) is stored as the wrapper too (row 15u40e1aa).
-                    let inferred_platform = code.inferred_locals.contains(id)
-                        && matches!(unwrap_smart_cast(value), Expr::GetLocal { id: read, .. } if code.platform_parameters.contains(read));
                     code.keep_platform_wrapper = matches!(value, Expr::GetLocal { .. })
                         && matches!(code.types.get(id), Some(Type::Flexible(..)))
-                        && (platform_wrapper_primitive(value).is_some() || inferred_platform);
+                        && platform_wrapper_primitive(value).is_some();
+                    // The local holds the wrapper, so it is a platform local: its uses are checked and unboxed as a
+                    // platform parameter's are (`println(y)`: `aload_1; checkNotNull; aload_1; intValue`).
+                    if code.keep_platform_wrapper {
+                        code.platform_parameters.insert(*id);
+                        code.boxed_locals.insert(*id);
+                    }
                     // A platform wrapper parameter stored in a primitive `Int` local is checked before its unboxing
                     // (`aload_0; checkNotNull; aload_0; intValue; istore_1`), once per slot; a `val y = it` keeps the
                     // wrapper and is not checked. Derived from kotlinc output, probe `a2` of row 15u40e1a.

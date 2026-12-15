@@ -400,6 +400,8 @@ pub struct Checker<'s, 'a> {
     pub lambda_result_bound: Option<Type>,
     /// The function whose argument the next lambda is (`Lambda::receiver_name`), taken by `lambda`.
     pub lambda_callee: Option<String>,
+    /// Set when the next lambda is converted to a Java SAM (`Predicate<Int> { }`): its undeclared parameters are platform types.
+    pub lambda_platform_sam: bool,
     /// Calls whose type variables were fixed without constraints: (callee address, line).
     pub unconstrained: std::collections::HashSet<(usize, u32)>,
     /// Generic calls whose arguments are all integer literals (`listOf(1, 2)`): their type is an integer literal
@@ -687,6 +689,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             lambda_mismatch: false,
             lambda_result_bound: None,
             lambda_callee: None,
+            lambda_platform_sam: false,
             unconstrained: std::collections::HashSet::new(),
             integer_calls: std::collections::HashSet::new(),
             depth: 0,
@@ -730,7 +733,6 @@ impl<'s, 'a> Checker<'s, 'a> {
             inline_referenced: false,
             known_null: None,
             start_null: false,
-            inferred: false,
             lateinit: false,
         });
         id

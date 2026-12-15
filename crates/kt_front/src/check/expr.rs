@@ -3035,7 +3035,6 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                     self.locals[id as usize].lateinit = true;
                 }
-                self.locals[id as usize].inferred = property.ty.is_none();
                 // A `val` initialized with `null` is known to be `null` after its store: kotlinc folds a
                 // `== null` test of it (`val h: Holder? = null; h == null` is `iconst_1`). Derived from
                 // kotlinc output (`meta15r42`); the local itself is still stored.
@@ -4093,6 +4092,10 @@ impl<'s, 'a> Checker<'s, 'a> {
         let mut parameter_types = Vec::new();
         // The components of destructured parameters, bound at the start of the body.
         let mut destructured: Vec<Statement<'a>> = Vec::new();
+        // A lambda for a Java functional interface (`Predicate<Int> { it }`) has platform parameters: an undeclared
+        // parameter of a class type is `Int!` (lower bound `Int`, upper `Int?`), as kotlinc types it. Derived from
+        // kotlinc output (probe `a` of row 15u40e1aaa: `val y = it` keeps the wrapper).
+        let platform_sam = std::mem::take(&mut self.lambda_platform_sam);
         if lambda.has_arrow || !lambda.parameters.is_empty() {
             for (index, parameter) in lambda.parameters.iter().enumerate() {
                 let expected_type = expected_params.get(index).cloned().unwrap_or(Type::Error);
@@ -4101,7 +4104,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                         let ty = ty
                             .as_ref()
                             .map(|t| self.written_type(t))
-                            .unwrap_or(expected_type);
+                            .unwrap_or_else(|| {
+                                platform_lambda_parameter(expected_type, platform_sam)
+                            });
                         parameter_types.push(ty.clone());
                         parameters.push(self.declare_local(
                             name,
@@ -4164,13 +4169,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                 }
             }
         } else if expected_params.len() == 1 {
-            parameter_types.push(expected_params[0].clone());
-            parameters.push(self.declare_local(
-                "it",
-                expected_params[0].clone(),
-                LocalKind::Parameter,
-                lambda.line,
-            ));
+            let it_type = platform_lambda_parameter(expected_params[0].clone(), platform_sam);
+            parameter_types.push(it_type.clone());
+            parameters.push(self.declare_local("it", it_type, LocalKind::Parameter, lambda.line));
         }
         let saved_tower = self.tower.clone();
         if let Some(receiver) = &receiver {
@@ -5640,5 +5641,20 @@ fn leftmost_line(expr: &ast::Expr) -> u32 {
         ast::Expr::Call { callee, .. } => leftmost_line(callee),
         ast::Expr::Parenthesized(inner) => leftmost_line(inner),
         other => other.line(),
+    }
+}
+
+/// The type of an undeclared parameter of a lambda: `Int!` for a non-null class type of a Java SAM's lambda (its
+/// parameters are platform types), otherwise the expected type. Derived from kotlinc output (probe `a` of row
+/// 15u40e1aaa: `val y = it; foo(y)` checks the wrapper at the use).
+fn platform_lambda_parameter(expected: Type, platform_sam: bool) -> Type {
+    match expected {
+        Type::Class {
+            nullable: false, ..
+        } if platform_sam => Type::Flexible(
+            Box::new(expected.clone()),
+            Box::new(expected.with_nullable(true)),
+        ),
+        other => other,
     }
 }

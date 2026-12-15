@@ -2019,7 +2019,10 @@ impl Parser {
                     body,
                     line,
                 });
-                p.end_of_statement()?;
+                // Kotlin: compiler/psi/src/org/jetbrains/kotlin/parsing/KotlinExpressionParsing.java:parseWhen
+                // An entry needs no newline or `;` before the next entry: the loop goes on
+                // until `}`, with an optional `;` consumed (derived from kotlinc 2.4.21 output too).
+                p.skip_semicolons();
             }
             Ok(entries)
         })?;
