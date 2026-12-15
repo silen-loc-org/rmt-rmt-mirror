@@ -443,10 +443,14 @@ pub fn class<'a>(
                         && !property.is_lateinit
                 }));
         // A getter with no backing field that overrides a reference-typed getter keeps that type.
-        let descriptor = if has_field {
-            descriptor
+        let getter_type = if has_field {
+            generic_getter_descriptor(checked, property, descriptor.clone())
         } else {
-            overridden_getter_descriptor(checked, property, descriptor)?
+            overridden_getter_descriptor(
+                checked,
+                property,
+                generic_getter_descriptor(checked, property, descriptor.clone()),
+            )?
         };
         let is_const = code::is_const_property(property);
         let const_value = is_const
@@ -659,7 +663,7 @@ pub fn class<'a>(
             } else {
                 getter.clone()
             },
-            getter_descriptor: format!("(){descriptor}"),
+            getter_descriptor: format!("(){getter_type}"),
             // A `var` has a setter, unless it is private (then its field is written directly).
             setter_name: if property.is_var
                 && (!private
@@ -681,7 +685,8 @@ pub fn class<'a>(
                     || code::has_custom_setter(property)
                     || user_delegate(checked, &property.name).is_some())
             {
-                format!("({descriptor})V")
+                // The setter takes the field's type; a getter without a field keeps its own type.
+                format!("({})V", if has_field { &descriptor } else { &getter_type })
             } else {
                 String::new()
             },
@@ -723,7 +728,7 @@ pub fn class<'a>(
             || delegate.is_some())
             && !is_const
         {
-            getters.push((property.clone(), getter, descriptor));
+            getters.push((property.clone(), getter, getter_type.clone()));
         }
     }
 
@@ -3036,6 +3041,28 @@ fn setter_method(
     }
 }
 
+/// The getter's descriptor for a property that overrides a property of a type parameter (`override val value:
+/// Int` of `Map.Entry<String, Int>`, whose `V` is erased to `Object`): the getter returns the boxed type, and a
+/// bridge returns `Object` (derived from kotlinc output, probe `15u42a6b3b`, `E.getValue()Integer` with
+/// `getValue()Object` bridge; the same rule as `overrides_generic_primitive` for functions). The field keeps `own`.
+fn generic_getter_descriptor(
+    checked: &CheckedClass<'_>,
+    property: &kt_front::symbols::PropertySymbol<'_>,
+    own: String,
+) -> String {
+    let overrides_generic = checked
+        .property_overrides
+        .iter()
+        .any(|(own_property, overridden)| {
+            own_property.name == property.name && matches!(overridden.ty, Type::Param { .. })
+        });
+    if overrides_generic && own.len() == 1 {
+        crate::lambda::boxed(&own)
+    } else {
+        own
+    }
+}
+
 /// The descriptor of a getter with no backing field that overrides a getter whose erasure is a reference
 /// (`override val length get() = ...` of a `Long?` property): kotlinc keeps the overridden reference type,
 /// so the getter returns the boxed value and no bridge is needed. Other getters keep `own`.
@@ -3077,6 +3104,8 @@ fn getter_method<'a>(
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
+    // The field keeps the property's own type; the getter's may be the wrapper of a generic override.
+    let field_descriptor = code::descriptor(&property.ty)?;
     // A getter of an anonymous object reads the values it captures through its fields, as a method does.
     if let Some(fields) = captured {
         code.captured_fields = fields.captured.clone();
@@ -3102,7 +3131,7 @@ fn getter_method<'a>(
                 local,
                 owner: class.to_owned(),
                 name: property.name.clone(),
-                descriptor: descriptor.to_owned(),
+                descriptor: field_descriptor.clone(),
                 is_static: code::is_object_class(class),
                 companion_outer: companion_outer.map(str::to_owned),
             });
@@ -3122,7 +3151,7 @@ fn getter_method<'a>(
                 local,
                 owner: class.to_owned(),
                 name: property.name.clone(),
-                descriptor: descriptor.to_owned(),
+                descriptor: field_descriptor.clone(),
                 is_static: code::is_object_class(class),
                 companion_outer: companion_outer.map(str::to_owned),
             });
@@ -3152,7 +3181,7 @@ fn getter_method<'a>(
                     op::GETSTATIC,
                     class.to_owned(),
                     property.name.clone(),
-                    descriptor.to_owned(),
+                    field_descriptor.clone(),
                 ));
             } else {
                 code.insn(Insn::Var(op::ALOAD, 0));
@@ -3160,8 +3189,12 @@ fn getter_method<'a>(
                     op::GETFIELD,
                     class.to_owned(),
                     property.name.clone(),
-                    descriptor.to_owned(),
+                    field_descriptor.clone(),
                 ));
+            }
+            // A getter of a generic override returns the wrapper of its field's primitive (`generic_getter_descriptor`).
+            if field_descriptor != descriptor {
+                crate::lambda::box_value(&mut code, &field_descriptor);
             }
             // A `lateinit` getter checks its field for null (fixture `lateinit15r19m`).
             if property.is_lateinit {
@@ -11433,7 +11466,10 @@ fn property_override_bridges(
     methods: &mut Vec<MethodNode>,
 ) -> Result<(), String> {
     for (own, overridden) in &checked.property_overrides {
-        let target = format!("(){}", code::descriptor(&own.ty)?);
+        let target = format!(
+            "(){}",
+            generic_getter_descriptor(checked, own, code::descriptor(&own.ty)?)
+        );
         let erased = format!("(){}", code::descriptor(&overridden.ty)?);
         let method = code::getter_name(&own.name);
         if erased == target

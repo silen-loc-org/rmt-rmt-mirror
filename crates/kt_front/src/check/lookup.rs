@@ -1406,20 +1406,15 @@ pub fn collection_stubs<'a>(
     if own.is_empty() {
         return Ok(own);
     }
+    // Every superclass of the chain counts, library ones too: `class C<T> : AbstractList<T>()` gets no
+    // stub, because the stdlib `AbstractList` already has them in its class file.
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/CollectionStubMethodLowering.kt:computeStubsForSuperClasses
+    // (`superClassChain` of the immediate superclass; the stubs of each one are `alreadyPresent`).
     let mut inherited = Vec::new();
-    for supertype in &class.supertypes {
-        let Type::Class { id, .. } = supertype else {
-            continue;
-        };
-        let Some(superclass) = session.class(id)? else {
-            continue;
-        };
-        if superclass.kind == ClassKind::Interface
-            || !matches!(superclass.origin, Origin::Source { .. })
-        {
-            continue;
-        }
-        inherited.extend(own_collection_stubs(session, &superclass)?);
+    let mut superclass = direct_superclass(session, class)?;
+    while let Some(current) = superclass {
+        inherited.extend(own_collection_stubs(session, &current)?);
+        superclass = direct_superclass(session, &current)?;
     }
     Ok(own
         .into_iter()
@@ -1432,7 +1427,26 @@ pub fn collection_stubs<'a>(
         .collect())
 }
 
-/// The stubs a class gets from its own supertypes, before those of a source superclass are left out.
+/// The non-interface supertype of a class, if it has one.
+fn direct_superclass<'a>(
+    session: &Session<'a>,
+    class: &ClassSymbol<'a>,
+) -> Result<Option<Rc<ClassSymbol<'a>>>, String> {
+    for supertype in &class.supertypes {
+        let Type::Class { id, .. } = supertype else {
+            continue;
+        };
+        let Some(superclass) = session.class(id)? else {
+            continue;
+        };
+        if superclass.kind != ClassKind::Interface {
+            return Ok(Some(superclass));
+        }
+    }
+    Ok(None)
+}
+
+/// The stubs a class gets from its own supertypes, before those of a superclass are left out.
 fn own_collection_stubs<'a>(
     session: &Session<'a>,
     class: &ClassSymbol<'a>,

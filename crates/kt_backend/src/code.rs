@@ -16987,6 +16987,15 @@ fn get_property<'a>(
             ));
             return Ok(descriptor);
         }
+        // A source property that overrides a generic member with a primitive type has a getter that returns the
+        // wrapper: the read calls it with the boxed descriptor and unboxes the result (`boxed_getter`; derived from
+        // kotlinc output, probe `15u42a6b3b`: `invokevirtual E.getValue:()Integer; intValue`).
+        let boxed_getter = !private && facades.boxed_getter(&class.internal_name(), &symbol.name);
+        let getter_descriptor = if boxed_getter {
+            format!("(){}", crate::lambda::boxed(&descriptor))
+        } else {
+            format!("(){descriptor}")
+        };
         code.insn(Insn::Method(
             if private {
                 op::INVOKESPECIAL
@@ -16997,9 +17006,20 @@ fn get_property<'a>(
             },
             owner,
             name,
-            format!("(){descriptor}"),
+            getter_descriptor,
             interface && !private,
         ));
+        if boxed_getter && let Some((method, primitive)) = unboxing_method(&descriptor) {
+            let wrapper = crate::lambda::boxed(&descriptor);
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                wrapper[1..wrapper.len() - 1].to_owned(),
+                method.to_owned(),
+                format!("(){primitive}"),
+                false,
+            ));
+            return Ok(primitive.to_owned());
+        }
     }
     Ok(descriptor)
 }
@@ -17685,10 +17705,21 @@ pub fn arguments_with_lines<'a>(
     let mut moved = false;
     let jump_base = code.jump_stack.len();
     let after_inline = std::mem::take(&mut code.args_after_inline) && !function.flags.inline;
+    // The previous argument is an inline call, whose expansion ends before this one (`h(xs.sumOf { it }, 2)`).
+    let mut follows_inline = false;
     for (index, argument) in args.iter().enumerate() {
+        let after_inline_arg = std::mem::take(&mut follows_inline);
         match argument {
             Argument::Value(value) => {
                 let arg_line = expr_start_line(value);
+                // A constant argument after an inline call argument: kotlinc marks the call's line at it, the
+                // first instruction after the inline result is loaded (derived from kotlinc output, probe
+                // `e`: `h(xs.sumOf { it }, 2)` has `line 9: 209` at the `iconst_2`).
+                // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+                if after_inline_arg && call_line != 0 && matches!(value, Expr::Const { .. }) {
+                    let mapped = code.map_line(call_line);
+                    code.line_mark(mapped);
+                }
                 // After an inline receiver's expansion reset kotlinc's last line, the first argument
                 // whose expression marks its own line writes the call's line before it: a constant
                 // (`xs.apply { add(1) }.plus(2)`: `line 1: 27` at the `iconst_2`) or a local load
@@ -17729,6 +17760,12 @@ pub fn arguments_with_lines<'a>(
                 }
             }
             Argument::Default => {
+                // A default (`h$default`'s placeholder) after an inline call argument: the same mark as a constant.
+                // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+                if after_inline_arg && call_line != 0 {
+                    let mapped = code.map_line(call_line);
+                    code.line_mark(mapped);
+                }
                 if moved && call_line != 0 {
                     code.line(call_line);
                 }
@@ -17742,6 +17779,10 @@ pub fn arguments_with_lines<'a>(
                 }
             }
         }
+        // Only an inline call with a lambda argument (`xs.sumOf { it }`): `orEmpty()` after it writes no mark
+        // (`URLConnectionHttpClient`, `Status(code, msg.orEmpty())` with a default, has none in kotlinc).
+        follows_inline = matches!(argument, Argument::Value(Expr::Call { function, args, .. })
+            if function.flags.inline && args.iter().any(|a| matches!(a, Argument::Value(Expr::Lambda(_)))));
         let defaulted = push_argument(code, facades, function, index, argument)?;
         // A value argument stays on the stack under the next ones, at its parameter's type, so a `break` or
         // `continue` in a later argument pops it (derived from kotlinc output, sweep `d12`).
@@ -28919,6 +28960,13 @@ fn statement_after<'a>(
                     code.keep_platform_wrapper = matches!(value, Expr::GetLocal { .. })
                         && matches!(code.types.get(id), Some(Type::Flexible(..)))
                         && platform_wrapper_primitive(value).is_some();
+                    // A platform wrapper parameter stored in a primitive `Int` local is checked before its unboxing
+                    // (`aload_0; checkNotNull; aload_0; intValue; istore_1`), once per slot; a `val y = it` keeps the
+                    // wrapper and is not checked. Derived from kotlinc output, probe `a2` of row 15u40e1a.
+                    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:generateNonNullAssertion
+                    code.check_platform_load = code.types.get(id).is_some_and(|ty| {
+                        !matches!(ty, Type::Flexible(..)) && descriptor(ty).is_ok_and(|d| d == "I")
+                    }) && matches!(unwrap_smart_cast(value), Expr::GetLocal { id: read, .. } if code.platform_parameters.contains(read));
                     code.local_initializer = code.stored_expansion;
                     code.chain_inline_receiver = chain_on_inline(value);
                     code.return_value_at = std::ptr::from_ref::<Expr<'_>>(value) as usize;
@@ -28962,6 +29010,7 @@ fn statement_after<'a>(
                     code.chain_inline_receiver = false;
                     code.return_value_at = 0;
                     code.keep_platform_wrapper = false;
+                    code.check_platform_load = false;
                     code.stored_expansion = false;
                     code.stored_unit_call = false;
                     code.store_value = false;

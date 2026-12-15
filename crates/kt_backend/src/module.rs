@@ -231,6 +231,9 @@ pub struct Module<'a> {
     /// The source members that override a generic member and return a primitive: their JVM result is the wrapper
     /// (class, name, parameter descriptors). A call through the class names that descriptor.
     boxed_members: std::collections::HashSet<(String, String, String)>,
+    /// The source properties that override a generic member with a primitive type: their getter returns the wrapper
+    /// (class, property name). A read through the class calls the getter with the wrapper and unboxes it.
+    boxed_getters: std::collections::HashSet<(String, String)>,
     /// The internal names of the anonymous objects of the module.
     anonymous: std::collections::HashSet<String>,
     /// The internal names of the local classes declared in function bodies.
@@ -574,6 +577,24 @@ impl<'a> Module<'a> {
                     })
             })
             .collect();
+        // The properties that override a generic member with a primitive type: their getter returns the wrapper
+        // (`generic_getter_descriptor`).
+        let boxed_getters: std::collections::HashSet<(String, String)> = check
+            .classes
+            .iter()
+            .flatten()
+            .flat_map(|class| {
+                let id = class.symbol.id.internal_name();
+                class
+                    .property_overrides
+                    .iter()
+                    .filter(|(own, overridden)| {
+                        matches!(overridden.ty, Type::Param { .. })
+                            && crate::code::descriptor(&own.ty).is_ok_and(|d| d.len() == 1)
+                    })
+                    .map(move |(own, _)| (id.clone(), own.name.clone()))
+            })
+            .collect();
         // The no-parameter functions each class declares itself (`Countdown.next`), for a `for` over an `Iterator`.
         let own_nullary: std::collections::HashSet<(String, String)> = check
             .classes
@@ -848,6 +869,7 @@ impl<'a> Module<'a> {
             class_members,
             own_nullary,
             boxed_members,
+            boxed_getters,
             anonymous,
             declared_local: check.local_classes.clone(),
             enum_entry_bodies,
@@ -1280,6 +1302,12 @@ impl<'a> Module<'a> {
     pub fn boxed_member(&self, class: &str, name: &str, parameters: &str) -> bool {
         self.boxed_members
             .contains(&(class.to_owned(), name.to_owned(), parameters.to_owned()))
+    }
+
+    /// Whether a source class's property overrides a generic member with a primitive type, so its getter returns the wrapper.
+    pub fn boxed_getter(&self, class: &str, name: &str) -> bool {
+        self.boxed_getters
+            .contains(&(class.to_owned(), name.to_owned()))
     }
 
     /// Whether a source class declares a function of this name with no parameters itself (not inherited).
