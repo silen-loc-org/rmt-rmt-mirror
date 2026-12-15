@@ -328,6 +328,14 @@ pub struct Checker<'s, 'a> {
     /// The key of the receiver of the function checked last, when it is an extension.
     pub last_function_key: u32,
     pub anonymous_count: HashMap<String, u32>,
+    /// Local number of each lambda taken at check time, by lambda key (`scope_local_number`).
+    pub checked_lambda_numbers: HashMap<u32, u32>,
+    /// Local number of each lambda AST taken at its first check (`checked_lambda_numbers` by key).
+    pub lambda_numbers_by_ast: HashMap<usize, u32>,
+    /// Local number of each callable reference AST taken at its first check.
+    pub callable_numbers_by_ast: HashMap<usize, u32>,
+    /// The argument of each infix call's operand, copied once (`infix_arguments` in `expr.rs`).
+    pub infix_arguments: HashMap<usize, &'a [ast::Argument]>,
     /// Per-`(package/outer$name)` 0-based lambda ordinal counter assigned in source order
     /// (default parameters first, then function body).
     pub lambda_ordinals: HashMap<String, u32>,
@@ -644,6 +652,10 @@ impl<'s, 'a> Checker<'s, 'a> {
             in_anonymous_members: false,
             last_function_key: 0,
             anonymous_count: HashMap::new(),
+            checked_lambda_numbers: HashMap::new(),
+            lambda_numbers_by_ast: HashMap::new(),
+            callable_numbers_by_ast: HashMap::new(),
+            infix_arguments: HashMap::new(),
             lambda_ordinals: HashMap::new(),
             array_init_lambda: false,
             lambda_depth: 0,
@@ -921,7 +933,18 @@ impl<'s, 'a> Checker<'s, 'a> {
                         .cloned();
                     if let Some(symbol) = symbol {
                         bodies += 1;
-                        self.check_property(&symbol)?;
+                        // A top-level property's initializer is scoped by the file facade and the property, as its
+                        // objects and lambdas are named (`MainKt$lam$1$1`); derived from kotlinc output (probe `p11`).
+                        let saved_prop = self.property_scope.replace({
+                            let file = &self.session.module.files[self.file];
+                            (
+                                ClassId::new(file.package(), file.facade_simple_name()),
+                                symbol.name.clone(),
+                            )
+                        });
+                        let checked = self.check_property(&symbol);
+                        self.property_scope = saved_prop;
+                        checked?;
                         let initializer = self.last_initializer.take();
                         let getter = self.last_getter.take();
                         let getter_field = self.last_getter_field.take();
@@ -1656,6 +1679,9 @@ impl<'s, 'a> Checker<'s, 'a> {
         let saved_in_anonymous = std::mem::replace(&mut self.in_anonymous_members, true);
         let saved_lambda_depth = std::mem::replace(&mut self.lambda_depth, 0);
         let saved_branch_depth = std::mem::replace(&mut self.branch_depth, 0);
+        // The members of an anonymous object are named from the object (`MainKt$main$a$1$1$f$h$1$1`), not from
+        // the local or lambda the object is in (derived from kotlinc output, probe `p6`).
+        let saved_name_path = std::mem::take(&mut self.name_path);
         let owner = Owner::Class(id.clone());
         let origin = Origin::Source { file: self.file };
         let mut functions = Vec::new();
@@ -1964,6 +1990,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.lambda_depth = saved_lambda_depth;
         self.branch_depth = saved_branch_depth;
         self.in_anonymous_members = saved_in_anonymous;
+        self.name_path = saved_name_path;
         let passed = captures.into_iter().map(|(capture, _)| capture).collect();
         Ok((id, bodies, passed))
     }
@@ -2027,6 +2054,12 @@ impl<'s, 'a> Checker<'s, 'a> {
         if self.lambda_depth > 0 {
             return 0;
         }
+        self.scope_local_number()
+    }
+
+    /// The next 1-based local number in the scope and `name_path` of the code being checked, at any
+    /// lambda depth (a lambda in a lambda is numbered in the outer lambda's scope).
+    pub fn scope_local_number(&mut self) -> u32 {
         let Some((package, outer, name)) = self.scope_prefix() else {
             return 0;
         };
@@ -2115,6 +2148,67 @@ impl<'s, 'a> Checker<'s, 'a> {
         Some(current)
     }
 
+    /// The local number of the lambda with this AST node, taken at its first check or call (`lambda_numbers_by_ast`).
+    pub fn lambda_number(&mut self, ast_id: usize) -> u32 {
+        match self.lambda_numbers_by_ast.get(&ast_id) {
+            Some(number) => *number,
+            None => {
+                let number = self.scope_local_number();
+                self.lambda_numbers_by_ast.insert(ast_id, number);
+                number
+            }
+        }
+    }
+
+    /// Numbers a lambda or callable reference that is an argument, before the arguments are checked.
+    pub fn pre_number_argument(&mut self, value: &ast::Expr) {
+        match value {
+            ast::Expr::Lambda(lambda) => {
+                let lambda: &ast::Lambda = lambda;
+                self.lambda_number(lambda as *const ast::Lambda as usize);
+            }
+            ast::Expr::CallableReference { .. } => {
+                let number = match self
+                    .callable_numbers_by_ast
+                    .get(&(value as *const ast::Expr as usize))
+                {
+                    Some(number) => *number,
+                    None => {
+                        let number = self.scope_local_number();
+                        self.callable_numbers_by_ast
+                            .insert(value as *const ast::Expr as usize, number);
+                        number
+                    }
+                };
+                let _ = number;
+            }
+            _ => {}
+        }
+    }
+
+    /// Gives a checked callable reference its local number, taken at the first check of its AST node
+    /// (`scope_local_number`), as lambdas are numbered (`lambda_numbers_by_ast`).
+    pub fn number_callable_reference(&mut self, mut expr: Expr<'a>, ast_id: usize) -> Expr<'a> {
+        if let Expr::CallableReference {
+            local_number,
+            local_path,
+            ..
+        } = &mut expr
+        {
+            let number = match self.callable_numbers_by_ast.get(&ast_id) {
+                Some(number) => *number,
+                None => {
+                    let number = self.scope_local_number();
+                    self.callable_numbers_by_ast.insert(ast_id, number);
+                    number
+                }
+            };
+            *local_number = number;
+            *local_path = self.name_path.join("$");
+        }
+        expr
+    }
+
     /// Walks a finished checked expression in exact source order (left-to-right), assigning
     /// 1-based `local_number` and 0-based `lambda_ordinal` to top-level lambdas and callable
     /// references without being affected by speculative overload or multi-pass checking.
@@ -2125,7 +2219,10 @@ impl<'s, 'a> Checker<'s, 'a> {
         match expr {
             Expr::Lambda(rc) => {
                 if rc.local_number == 0 {
-                    let local_number = self.next_local_number();
+                    let local_number = match self.checked_lambda_numbers.get(&rc.key) {
+                        Some(number) => *number,
+                        None => self.next_local_number(),
+                    };
                     // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/ArrayConstructorLowering.kt:ArrayConstructorTransformer.visitConstructorCall
                     // The `init` of `IntArray(n) { .. }` is inlined into a loop, so it takes no ordinal
                     // (derived from kotlinc output: the `countWhere` lambdas after it are `$lambda$0`, row 15u44e).
@@ -2641,6 +2738,11 @@ impl<'s, 'a> Checker<'s, 'a> {
             self.last_initializer = Some(checked);
         }
         if let Some(delegate) = &declaration.delegate {
+            // A delegated property reserves the first number of its scope, so its delegate's lambdas start at `$2`
+            // (`$x$2$1` for `val x by lazy { .. }`). Derived from kotlinc output (fixture `tri15g6gu`).
+            if self.property_scope.is_some() {
+                self.reserve_local_number();
+            }
             // `Delegates.observable(null)` of a declared `var` takes its type argument from the property's type
             // (`String?`, not `Nothing?`): kotlinc infers it from the expected `ReadWriteProperty<*, T>` (row
             // 15r44a1a2e; `ReadWriteProperty<in T, V>`, `observable` returns `ReadWriteProperty<Any?, V>`).

@@ -2809,8 +2809,15 @@ fn build_lambda_class<'a>(
     // A class lambda's `invoke` overrides the generic `FunctionN.invoke`, so its primitive result is the
     // wrapper (`invoke(I)Integer`), and a `Unit` result is `void` (`invoke(I)V`). Derived from kotlinc
     // output (probes `k1`-`k7`, `c3`-`c5`); the upstream rule was not fetched.
+    // A Kotlin SAM's method with a primitive result that is not a type parameter keeps the primitive
+    // (`test-txdesME(String)Z`, derived from kotlinc output, probe `tag`), as its interface declares it.
+    let sam_primitive = lambda.sam.as_ref().is_some_and(|(_, sam)| {
+        sam.origin != kt_front::symbols::Origin::Java
+            && !crate::lambda::returns_type_parameter(&sam.return_type)
+    });
     let return_descriptor = match &ret {
         Type::Class { id, .. } if id.internal_name() == "kotlin/Unit" => "V".to_owned(),
+        _ if sam_primitive && lambda_return(&ret)?.len() == 1 => lambda_return(&ret)?,
         _ => boxed(&lambda_return(&ret)?),
     };
     let method_descriptor = format!("({}){return_descriptor}", descriptors.concat());
@@ -2998,9 +3005,17 @@ fn build_lambda_class<'a>(
     let mangled = crate::mangle::suffix(parameters.iter(), &ret);
     let value = mangled.is_some();
     if let Some(suffix) = &mangled {
-        // A SAM conversion's method is the SAM's name, mangled (`make-2lwTowY`, row 15u40c5a).
-        invoke.name = format!("{}-{suffix}", lambda_method(lambda));
+        // A SAM conversion's method is the SAM's name, mangled (`make-2lwTowY`, row 15u40c5a). A SAM whose own
+        // name is mangled already (`test-txdesME`, row 15u40e1b1) keeps it, and needs no bridge when its
+        // erasure is the method's (kotlinc writes one method there).
+        let sam_mangled = lambda_method(lambda).ends_with(&format!("-{suffix}"));
+        invoke.name = if sam_mangled && lambda.sam.is_some() {
+            lambda_method(lambda)
+        } else {
+            format!("{}-{suffix}", lambda_method(lambda))
+        };
         invoke.signature = None;
+        let same_method = lambda.sam.is_some() && sam_mangled && erased == method_descriptor;
         let unboxed: Vec<Option<String>> = parameters
             .iter()
             .map(|ty| match ty {
@@ -3015,6 +3030,7 @@ fn build_lambda_class<'a>(
         let invoke_name = invoke.name.clone();
         methods.push(invoke);
         match &lambda.sam {
+            _ if same_method => {}
             // A SAM conversion's bridge has the SAM's name and erased parameters (`make(I)Object`), and boxes its
             // value class result (`box-impl`), as the bridge of an override does (derived from kotlinc output, probe
             // `samref15u40c5a`).
@@ -3196,45 +3212,50 @@ fn build_lambda_class<'a>(
         // `out` position (`hasNothingInNonContravariantPosition`). A `Nothing` parameter is `in`, so its
         // signature is written (`Function1<*Ljava/lang/Integer;>`, derived from kotlinc output, probe `j2`).
         // Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/mapping/IrTypeMapper.kt:writeGenericType
-        signature: (public || value || !code::is_nothing(&ret))
-            .then(|| {
-                let supertype = match &lambda.sam {
-                    Some((owner, _)) => {
-                        sam_supertype(facades, &owner.internal_name(), &interface_name)
-                    }
-                    // A `Nothing` parameter is `in Nothing`, which kotlinc writes as `*` (derived from kotlinc
-                    // output, probe `j2`: `Function1<*Ljava/lang/Integer;>`).
-                    None if parameters.iter().any(code::is_nothing) => {
-                        // A type argument is a wrapper or a reference (`Int` is `Integer`).
-                        let argument = |ty: &Type| -> Result<String, String> {
-                            let text =
-                                code::generic_argument_descriptor(ty, &code.type_names, facades)?;
-                            Ok(if text.starts_with(['L', '[']) {
-                                text
-                            } else {
-                                boxed(&text)
-                            })
-                        };
-                        let mut text = format!("Ljava/lang/Object;L{interface_name}<");
-                        for parameter in &parameters {
-                            if code::is_nothing(parameter) {
-                                text.push('*');
-                            } else {
-                                text.push_str(&argument(parameter)?);
-                            }
+        // A SAM whose interface is not generic (`TagPred`) has no generic signature either: its class is
+        // `implements TagPred` alone (derived from kotlinc output, probe `tagpred`, row 15u40e1b1).
+        // Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/mapping/IrTypeMapper.kt:writeGenericType
+        signature: (public
+            || (value || !code::is_nothing(&ret))
+                && !lambda.sam.as_ref().is_some_and(|(owner, _)| {
+                    facades.class_type_scope(&owner.internal_name()).is_empty()
+                }))
+        .then(|| {
+            let supertype = match &lambda.sam {
+                Some((owner, _)) => sam_supertype(facades, &owner.internal_name(), &interface_name),
+                // A `Nothing` parameter is `in Nothing`, which kotlinc writes as `*` (derived from kotlinc
+                // output, probe `j2`: `Function1<*Ljava/lang/Integer;>`).
+                None if parameters.iter().any(code::is_nothing) => {
+                    // A type argument is a wrapper or a reference (`Int` is `Integer`).
+                    let argument = |ty: &Type| -> Result<String, String> {
+                        let text =
+                            code::generic_argument_descriptor(ty, &code.type_names, facades)?;
+                        Ok(if text.starts_with(['L', '[']) {
+                            text
+                        } else {
+                            boxed(&text)
+                        })
+                    };
+                    let mut text = format!("Ljava/lang/Object;L{interface_name}<");
+                    for parameter in &parameters {
+                        if code::is_nothing(parameter) {
+                            text.push('*');
+                        } else {
+                            text.push_str(&argument(parameter)?);
                         }
-                        text.push_str(&argument(&ret)?);
-                        text.push_str(">;");
-                        text
                     }
-                    None => format!(
-                        "Ljava/lang/Object;{}",
-                        code::supertype_generic(&lambda_ty, &code.type_names, Some(facades))?
-                    ),
-                };
-                Ok::<_, String>(supertype)
-            })
-            .transpose()?,
+                    text.push_str(&argument(&ret)?);
+                    text.push_str(">;");
+                    text
+                }
+                None => format!(
+                    "Ljava/lang/Object;{}",
+                    code::supertype_generic(&lambda_ty, &code.type_names, Some(facades))?
+                ),
+            };
+            Ok::<_, String>(supertype)
+        })
+        .transpose()?,
         super_name: Some("java/lang/Object".to_owned()),
         interfaces: vec![interface_name],
         source_file: Some(source_file.clone()),

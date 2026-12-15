@@ -1588,29 +1588,42 @@ pub fn java_collection_special_members<'a>(
         return Ok(Vec::new());
     };
     let mut map_args = None;
-    let mut mutable = false;
+    let mut collection_args = None;
+    // The built-in types the class has (`kotlin/collections/MutableList`): a member of a built-in
+    // type that the class does not have is not inherited (`LinkedHashMap` has no `contains`).
+    let mut present: Vec<String> = Vec::new();
     for (id, substitution) in hierarchy(session, superclass)? {
-        match id.internal_name().as_str() {
-            "kotlin/collections/Map" => {
-                if let Some(map) = session.class(&id)? {
-                    map_args = map
-                        .type_params
-                        .iter()
-                        .map(|p| substitution.get(p).cloned())
-                        .collect::<Option<Vec<TypeArg>>>();
-                }
-            }
-            "kotlin/collections/MutableMap" => mutable = true,
-            _ => {}
+        let name = id.internal_name();
+        present.push(name.clone());
+        let target = match name.as_str() {
+            "kotlin/collections/Map" => &mut map_args,
+            "kotlin/collections/Collection" => &mut collection_args,
+            _ => continue,
+        };
+        if let Some(owner) = session.class(&id)? {
+            *target = owner
+                .type_params
+                .iter()
+                .map(|p| substitution.get(p).cloned())
+                .collect::<Option<Vec<TypeArg>>>();
         }
     }
-    let Some(args) = map_args else {
+    if map_args.is_none() && collection_args.is_none() {
+        return Ok(Vec::new());
+    }
+    let class_of = |name: &str| crate::session::class_id_of_internal_name(name);
+    let (Some(map), Some(mutable_map), Some(collection), Some(mutable_collection)) = (
+        session.class(&class_of("kotlin/collections/Map"))?,
+        session.class(&class_of("kotlin/collections/MutableMap"))?,
+        session.class(&class_of("kotlin/collections/Collection"))?,
+        session.class(&class_of("kotlin/collections/MutableCollection"))?,
+    ) else {
         return Ok(Vec::new());
     };
-    let map_id = crate::session::class_id_of_internal_name("kotlin/collections/Map");
-    let mutable_id = crate::session::class_id_of_internal_name("kotlin/collections/MutableMap");
-    let (Some(map), Some(mutable_map)) = (session.class(&map_id)?, session.class(&mutable_id)?)
-    else {
+    let (Some(list), Some(mutable_list)) = (
+        session.class(&class_of("kotlin/collections/List"))?,
+        session.class(&class_of("kotlin/collections/MutableList"))?,
+    ) else {
         return Ok(Vec::new());
     };
     // (built-in class, name, arity or `None` for a property, Java name, Java descriptor)
@@ -1668,6 +1681,39 @@ pub fn java_collection_special_members<'a>(
             "entrySet",
             "()Ljava/util/Set;".to_owned(),
         ),
+        (
+            &collection,
+            "contains",
+            Some(1),
+            "contains",
+            format!("({OBJECT})Z"),
+        ),
+        (
+            &mutable_collection,
+            "remove",
+            Some(1),
+            "remove",
+            format!("({OBJECT})Z"),
+        ),
+        (&collection, "size", None, "size", "()I".to_owned()),
+        (&list, "indexOf", Some(1), "indexOf", format!("({OBJECT})I")),
+        (
+            &list,
+            "lastIndexOf",
+            Some(1),
+            "lastIndexOf",
+            format!("({OBJECT})I"),
+        ),
+        // `MutableList.removeAt` is the Java `remove(int)`: the bridge is named `removeAt`, the
+        // special bridge `remove` (`specialMethods`: `removeAt`, `needsGenericSignature`).
+        // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SpecialBridgeMethods.kt:specialMethods
+        (
+            &mutable_list,
+            "removeAt",
+            Some(1),
+            "remove",
+            format!("(I){OBJECT}"),
+        ),
     ];
     let members = ir_members(session, superclass, 0)?;
     let position = |name: &str, arity: Option<usize>| {
@@ -1687,9 +1733,20 @@ pub fn java_collection_special_members<'a>(
     let mut out = Vec::new();
     for (_, _, index) in order {
         let (owner, name, arity, java_name, java_descriptor) = &table[index];
-        if !mutable && owner.id == mutable_id {
+        let owner_name = owner.id.internal_name();
+        if !present.iter().any(|name| name == &owner_name) {
             continue;
         }
+        let owner_args = if owner_name.starts_with("kotlin/collections/Map")
+            || owner_name == "kotlin/collections/MutableMap"
+        {
+            &map_args
+        } else {
+            &collection_args
+        };
+        let Some(owner_args) = owner_args else {
+            continue;
+        };
         let declared = match arity {
             Some(arity) => class
                 .functions
@@ -1732,7 +1789,7 @@ pub fn java_collection_special_members<'a>(
             .type_params
             .iter()
             .copied()
-            .zip(args.iter().cloned())
+            .zip(owner_args.iter().cloned())
             .collect();
         let (function, property) = match arity {
             Some(arity) => match owner

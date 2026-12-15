@@ -578,7 +578,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                 receiver,
                 name,
                 line,
-            } => self.callable_reference(receiver.as_deref(), name, expected, *line)?,
+            } => {
+                // Numbered at its first check, in check order, with the lambdas (`fromHeader$1` for `.map(String::trim)`
+                // before `.map { .. }` in the same function, derived from kotlinc output, fixture `getorelse15s8m`).
+                let checked =
+                    self.callable_reference(receiver.as_deref(), name, expected, *line)?;
+                self.number_callable_reference(checked, expr as *const ast::Expr as usize)
+            }
             ast::Expr::ClassLiteral { receiver, line } => {
                 let mut reified = None;
                 let (class, bound) = match self.qualifier(receiver)? {
@@ -1447,6 +1453,22 @@ impl<'s, 'a> Checker<'s, 'a> {
         expected: Option<&Type>,
         line: u32,
     ) -> Result<Expr<'a>, String> {
+        // The leading arguments that are lambdas or callable references of a call by name take their local numbers in
+        // source order, before any argument is checked: a postponed lambda or an overload check would check them out
+        // of order (`Box({ .. }, Locale::toLanguageTag)` numbers the lambda `$1` and the reference `$2`, derived from
+        // kotlinc output, fixture `multiline15g6bj`). A receiver or a nested call before them is checked first, so
+        // they are not numbered here.
+        if matches!(callee, ast::Expr::Name { .. }) {
+            for argument in arguments {
+                if !matches!(
+                    argument.value,
+                    ast::Expr::Lambda(_) | ast::Expr::CallableReference { .. }
+                ) {
+                    break;
+                }
+                self.pre_number_argument(&argument.value);
+            }
+        }
         match callee {
             ast::Expr::Name { name, .. } => self.resolve_call(
                 name,
@@ -2090,14 +2112,27 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             infix => {
                 let left = self.expr(left, None)?;
-                let arguments: &'a [ast::Argument] = Box::leak(
-                    vec![ast::Argument {
-                        name: None,
-                        spread: false,
-                        value: right.clone(),
-                    }]
-                    .into_boxed_slice(),
-                );
+                // The operand is copied once per infix node, so a lambda in it keeps one AST address across the checks
+                // of the call (its local number is memoized by address, `lambda_numbers_by_ast`).
+                let arguments: &'a [ast::Argument] = match self
+                    .infix_arguments
+                    .get(&(right as *const ast::Expr as usize))
+                {
+                    Some(arguments) => arguments,
+                    None => {
+                        let arguments: &'a [ast::Argument] = Box::leak(
+                            vec![ast::Argument {
+                                name: None,
+                                spread: false,
+                                value: right.clone(),
+                            }]
+                            .into_boxed_slice(),
+                        );
+                        self.infix_arguments
+                            .insert(right as *const ast::Expr as usize, arguments);
+                        arguments
+                    }
+                };
                 self.resolve_call(
                     infix,
                     Explicit::Value {
@@ -2878,7 +2913,24 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 ),
                             );
                         }
-                        let checked = self.expr(delegate, None)?;
+                        // The delegate's lambdas start at `$2` in the local's scope: the first number is reserved for the
+                        // property reference (`$numbers$2$1` for `val numbers by lazy { .. }`, derived from kotlinc output,
+                        // fixture `localdelegate15u35a`). The post-pass reserves it the same way.
+                        self.name_path.push(property.name.clone());
+                        if self.lambda_depth == 0
+                            && let Some((package, outer, scope)) = self.scope_prefix()
+                        {
+                            let mut prefix = format!("{package}/{outer}${scope}");
+                            for part in &self.name_path {
+                                prefix.push('$');
+                                prefix.push_str(part);
+                            }
+                            let count = self.anonymous_count.entry(prefix).or_insert(0);
+                            *count = (*count).max(1);
+                        }
+                        let checked = self.expr(delegate, None);
+                        self.name_path.pop();
+                        let checked = checked?;
                         let value_type = self.delegate_value_type(&checked.ty(), property.line)?;
                         let value_type = declared.clone().unwrap_or(value_type);
                         let delegate_type = checked.ty();
@@ -4118,6 +4170,15 @@ impl<'s, 'a> Checker<'s, 'a> {
             expected: expected_body.clone(),
             returned: Vec::new(),
         });
+        // The lambda's local number is taken here, in check order, so an object in its body is named
+        // after it (`MainKt$main$a$1$1` for `val a = make { object : X {} }`). The post-pass reuses it.
+        // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/InventNamesForLocalClasses.kt:visitFunctionExpression
+        // A lambda checked again (an overload candidate) keeps the number of its first check.
+        let local_number = self.lambda_number(lambda as *const ast::Lambda as usize);
+        if local_number != 0 {
+            self.checked_lambda_numbers.insert(key, local_number);
+            self.name_path.push(local_number.to_string());
+        }
         self.lambda_depth += 1;
         let saved_lambda_base = std::mem::replace(&mut self.lambda_local_base, self.locals.len());
         let saved_branch_depth = std::mem::replace(&mut self.branch_depth, 0);
@@ -4125,6 +4186,9 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.branch_depth = saved_branch_depth;
         self.lambda_local_base = saved_lambda_base;
         self.lambda_depth -= 1;
+        if local_number != 0 {
+            self.name_path.pop();
+        }
         let mut body = block_result?;
         // An increment as the lambda's result is lowered for a local (row 15r44c) and for a property (row 15r44c8, probes
         // `c8`, `c9`): the backend keeps the value or discards it as kotlinc does.

@@ -245,6 +245,8 @@ pub struct Module<'a> {
     /// The enclosing `(owner, method)` of each anonymous or synthetic class, for `InnerClasses`
     /// sorting (`ClassCodegen.kt:generateInnerAndOuterClasses`).
     outers: RefCell<HashMap<String, (String, Option<String>)>>,
+    /// The lambda method (`f$lambda$1`) an anonymous class is created in, by class name.
+    lambda_outers: RefCell<HashMap<String, String>>,
     /// The functions in the order kotlinc first generates their method nodes: a function is
     /// generated when its own turn comes, or earlier when an inline call expands it first.
     generated: RefCell<Vec<usize>>,
@@ -852,6 +854,7 @@ impl<'a> Module<'a> {
             synthetic: RefCell::new(Vec::new()),
             creations: RefCell::new(HashMap::new()),
             outers: RefCell::new(HashMap::new()),
+            lambda_outers: RefCell::new(HashMap::new()),
             generated: RefCell::new(Vec::new()),
             enclosing_functions: RefCell::new(HashMap::new()),
             current_function: Cell::new(None),
@@ -1717,6 +1720,18 @@ impl<'a> Module<'a> {
     /// The recorded enclosing class and optional method of an anonymous or synthetic class.
     pub fn outer_of(&self, name: &str) -> Option<(String, Option<String>)> {
         self.outers.borrow().get(name).cloned()
+    }
+
+    /// Records the lambda method that an anonymous class is created in (`MainKt.h$lambda$1`), which is
+    /// the method its `InnerClasses` entry sorts by once lambdas are methods.
+    pub fn record_lambda_outer(&self, name: &str, method: &str) {
+        self.lambda_outers
+            .borrow_mut()
+            .insert(name.to_owned(), method.to_owned());
+    }
+
+    pub fn lambda_outer_of(&self, name: &str) -> Option<String> {
+        self.lambda_outers.borrow().get(name).cloned()
     }
 
     /// The synthetic classes recorded since the last call, in order.

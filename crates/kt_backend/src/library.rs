@@ -1615,6 +1615,46 @@ fn unbound_arguments(arguments: &[(String, Type)], declared: &[String]) -> Vec<(
         .collect()
 }
 
+/// The type parameters that a type mentions, with their names in the caller: a type argument of the
+/// copy's signature that is itself generic in the caller's type parameters (`Pair<T, Int>` in `countBy<T>`).
+fn caller_scope(
+    facades: &Module<'_>,
+    ty: &Type,
+) -> Result<Vec<(kt_front::types::TypeParamId, String)>, String> {
+    fn collect(
+        facades: &Module<'_>,
+        ty: &Type,
+        scope: &mut Vec<(kt_front::types::TypeParamId, String)>,
+    ) -> Result<(), String> {
+        match ty {
+            Type::Param { id, .. } => {
+                if !scope.iter().any(|(param, _)| param == id) {
+                    let name = facades
+                        .type_param_name(*id)
+                        .ok_or_else(|| format!("a type parameter of {ty:?} has no name"))?;
+                    scope.push((*id, name));
+                }
+            }
+            Type::Class { args, .. } => {
+                for argument in args {
+                    if let kt_front::types::TypeArg::Type(_, argument) = argument {
+                        collect(facades, argument, scope)?;
+                    }
+                }
+            }
+            Type::Flexible(lower, upper) => {
+                collect(facades, lower, scope)?;
+                collect(facades, upper, scope)?;
+            }
+            Type::Error => {}
+        }
+        Ok(())
+    }
+    let mut scope = Vec::new();
+    collect(facades, ty, &mut scope)?;
+    Ok(scope)
+}
+
 /// A generic signature with the type parameters of the call replaced by their types (`TT;` becomes
 /// `Ljava/lang/String;`), as kotlinc writes the signatures of a copy. A type parameter of another name
 /// keeps its name; a call's type argument that is not a plain class is refused (row 15u21).
@@ -1658,6 +1698,15 @@ fn substitute_signature(
                     let descriptor = match ty {
                         Type::Class { id, .. } if crate::code::is_any_value_class(ty) => {
                             format!("L{};", id.internal_name())
+                        }
+                        // A parameterized class keeps its type arguments with every declaration-site wildcard, even
+                        // a final one (`Lkotlin/Pair<+Ljava/lang/Integer;+Ljava/lang/String;>;`, derived from kotlinc
+                        // output, probe `p1`): the copy's signatures are written in the `Generic` mode, not the
+                        // parameter or return mode, which drop the wildcard of a final argument. The mode is
+                        // derived from kotlinc output; the rule is that of `generic_argument_descriptor`.
+                        Type::Class { args, .. } if !args.is_empty() => {
+                            let scope = caller_scope(facades, ty)?;
+                            crate::code::generic_argument_descriptor(ty, &scope, facades)?
                         }
                         _ => crate::lambda::boxed(&crate::code::descriptor(ty)?),
                     };

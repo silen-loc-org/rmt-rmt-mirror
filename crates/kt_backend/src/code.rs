@@ -9296,6 +9296,11 @@ fn expression_inner<'a>(
             ..
         } => {
             let name = class.internal_name();
+            // An object in a lambda body is sorted in `InnerClasses` by the lambda's method (`MainKt.h$lambda$1`).
+            // Derived from kotlinc output (probe `p11`, fixture `obj15u44e1`).
+            if code.is_lambda {
+                facades.record_lambda_outer(&name, &code.function_name);
+            }
             code.insn(Insn::Type(op::NEW, name.clone()));
             code.op(op::DUP);
             let mut descriptors = String::new();

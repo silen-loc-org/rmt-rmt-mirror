@@ -242,7 +242,7 @@ pub(crate) fn lambda_return(ty: &Type) -> Result<String, String> {
 }
 
 /// Whether a result type is a type parameter (possibly platform-typed): it is erased to its bound.
-fn returns_type_parameter(ty: &Type) -> bool {
+pub(crate) fn returns_type_parameter(ty: &Type) -> bool {
     match ty {
         Type::Param { .. } => true,
         Type::Flexible(lower, _) => matches!(lower.as_ref(), Type::Param { .. }),
@@ -916,6 +916,8 @@ fn lambda_with<'a>(
     // taking the box (`main$lambda$0(LPrice;)Z`, indy `(LPrice;)Z`; derived from kotlinc output, probe
     // `target/probe-15u40e1b/min`). A value class over a reference (`Tag(String)`) is kotlinc's class
     // implementing the SAM (`MainKt$main$1`, `test-txdesME`), not lowered yet, so it keeps the wrapper.
+    // A value class over a non-null reference (`Tag(String)`) is a `CONFLICT` too, so a Kotlin SAM takes the class
+    // below (`MainKt$main$1`, `test-txdesME`), not the wrapper (row 15u40e1b1).
     let value_class_input = lambda.sam.as_ref().is_some_and(|(_, sam)| {
         function_types(&lambda.ty).is_ok_and(|(inputs, _)| {
             inputs.iter().any(|input| {
@@ -923,9 +925,7 @@ fn lambda_with<'a>(
                     Type::Flexible(lower, _) => lower.as_ref(),
                     other => other,
                 };
-                code::is_any_value_class(input)
-                    && (sam.origin == kt_front::symbols::Origin::Java
-                        || code::primitive_value_class_box(input).is_none())
+                code::is_any_value_class(input) && sam.origin == kt_front::symbols::Origin::Java
             })
         })
     });
@@ -1071,14 +1071,23 @@ fn lambda_with<'a>(
     // A SAM conversion of a generic `fun interface` whose result is a value class over a reference is a class
     // too (row 15u40c5a; derived from kotlinc output, probes `samref15u40c5a`, capturing and nested in an inline
     // lambda: byte-identical). A primitive underlying (`Qty`) stays the indy with the box in its method (row 15u40c5).
-    let value_sam_result = lambda
-        .sam
-        .as_ref()
-        .is_some_and(|(_, sam)| returns_type_parameter(&sam.return_type))
-        && code::is_module_value_class(&ret)
+    // A Kotlin SAM with a value class over a reference as its own result (`fun interface Mk { fun make(): Tag }`) is
+    // one too: an inline class over a non-null reference is a `CONFLICT` as a return type (row 15u40e1b1).
+    let value_sam_result = lambda.sam.as_ref().is_some_and(|(_, sam)| {
+        returns_type_parameter(&sam.return_type) || sam.origin != kt_front::symbols::Origin::Java
+    }) && code::is_module_value_class(&ret)
         && code::primitive_value_class_box(&ret).is_none()
         && code::is_value_class_type(&ret);
-    if value_sam_result {
+    // A Kotlin SAM whose parameter is a value class over a non-null reference is a class too: the mangled method
+    // (`test-txdesME(String)Z`) and a bridge that unboxes the argument (`checkcast Tag; unbox-impl`). Derived from
+    // kotlinc output, probes `target/probe-15u40e1b1/tag` and `tagpred`; upstream: `getTypeAdaptationConstraint`
+    // (CONFLICT for an inline class over a non-null reference), so `LambdaMetafactory` cannot adapt it.
+    let value_sam_input = lambda
+        .sam
+        .as_ref()
+        .is_some_and(|(_, sam)| sam.origin != kt_front::symbols::Origin::Java)
+        && params.iter().any(value_conflict);
+    if value_sam_result || value_sam_input {
         return crate::reference::sam_value_class_instance(code, facades, lambda, number, ordinal);
     }
     let outer_this = outer_this_capture(code, lambda);

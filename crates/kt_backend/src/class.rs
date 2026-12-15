@@ -11525,6 +11525,9 @@ struct SpecialDefault {
     /// (`isMutableList`, `isMutableSet`, ...), not `instanceof` (`contains(Object)` of
     /// `Holder : List<MutableList<out Any>>`).
     mutable_check: Option<&'static str>,
+    /// The check accepts `null` first (`x == null || x is Int`): `MutableCollection.remove` of a boxed
+    /// primitive element; `contains` and `indexOf` check with `instanceof` alone.
+    null_accepted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -11559,6 +11562,9 @@ fn special_generic_default(function: &FunctionSymbol<'_>) -> Option<i32> {
             "contains",
         ) => Some(op::ICONST_0),
         ("kotlin/collections/List", "indexOf" | "lastIndexOf") => Some(op::ICONST_M1),
+        // `MutableCollection.remove(element)` answers `false` (`Collection.remove` is not special).
+        // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SpecialBridgeMethods.kt:specialMethodsWithDefaults
+        ("kotlin/collections/MutableCollection", "remove") => Some(op::ICONST_0),
         _ => None,
     }
 }
@@ -11601,6 +11607,18 @@ fn map_property_method(name: &str) -> Option<&'static str> {
 // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/BridgeLowering.kt:createBridges
 // (`addSpecialBridge`, the unsubstituted special bridge before the substituted one;
 // `parameterTypeCheck`), flags derived from kotlinc output.
+/// The boxed classes of the primitive types: their special-bridge checks accept `null`.
+const BOXED_PRIMITIVES: [&str; 8] = [
+    "java/lang/Integer",
+    "java/lang/Long",
+    "java/lang/Short",
+    "java/lang/Byte",
+    "java/lang/Character",
+    "java/lang/Boolean",
+    "java/lang/Float",
+    "java/lang/Double",
+];
+
 fn special_bridges(
     class: &str,
     line: u32,
@@ -11661,6 +11679,21 @@ fn special_bridges(
                         "(Ljava/lang/Object;)Z".to_owned(),
                         false,
                     ));
+                } else if default.null_accepted && BOXED_PRIMITIVES.contains(&internal) {
+                    // A boxed primitive element (`ArrayList<Int>`) accepted by `remove(element)` is
+                    // `x == null || x is Int` (`dup; ifnonnull; pop; iconst_1; goto; instanceof`).
+                    // Derived from kotlinc output (`probe-15u42a6b` I): `contains`, `indexOf` and
+                    // `String` `remove` check with `instanceof` alone.
+                    let instance = code.new_label();
+                    let decided = code.new_label();
+                    code.op(op::DUP);
+                    code.insn(Insn::Jump(op::IFNONNULL, instance));
+                    code.op(op::POP);
+                    code.op(op::ICONST_1);
+                    code.insn(Insn::Jump(op::GOTO, decided));
+                    code.mark(instance);
+                    code.insn(Insn::Type(op::INSTANCEOF, internal.to_owned()));
+                    code.mark(decided);
                 } else {
                     code.insn(Insn::Type(op::INSTANCEOF, internal.to_owned()));
                 }
@@ -11793,6 +11826,10 @@ fn java_collection_bridges(
         // The special bridges of a property get the substituted signature; the bridge that calls the
         // superclass's getter gets the erased one (see the property arm).
         let mut special_signature: Option<String> = None;
+        let renamed = member
+            .function
+            .as_ref()
+            .is_some_and(|function| function.name != member.java_name);
         let (name, descriptor, signature, kotlin_names, default, unsubstituted) =
             match (&member.function, &member.property) {
                 (Some(function), _) => {
@@ -11803,14 +11840,25 @@ fn java_collection_bridges(
                     let names: Vec<String> = symbol.params.iter().map(|p| p.name.clone()).collect();
                     // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SpecialBridgeMethods.kt
                     // (`specialMethodsWithDefaults`)
+                    // `MutableCollection.remove(element)` answers `false`, `Map.remove(key)` `null`.
+                    let collection_default = special_generic_default(function);
                     let (value, checked_count, unsubstituted) =
                         match (function.name.as_str(), function.params.len()) {
+                            ("remove", 1) if collection_default.is_some() => (
+                                SpecialValue::Constant(collection_default.unwrap_or(op::ICONST_0)),
+                                1,
+                                false,
+                            ),
                             ("get" | "remove", 1) => {
                                 (SpecialValue::Constant(op::ACONST_NULL), 1, true)
                             }
                             ("getOrDefault", 2) => (SpecialValue::SecondArgument, 1, true),
                             ("remove", 2) => (SpecialValue::Constant(op::ICONST_0), 2, false),
-                            _ => (SpecialValue::Constant(op::ICONST_0), 1, false),
+                            _ => (
+                                SpecialValue::Constant(collection_default.unwrap_or(op::ICONST_0)),
+                                1,
+                                false,
+                            ),
                         };
                     let unsubstituted = unsubstituted.then(|| {
                         format!(
@@ -11822,13 +11870,17 @@ fn java_collection_bridges(
                         value,
                         checked: checked_count,
                         mutable_check: None,
+                        null_accepted: function.name == "remove" && collection_default.is_some(),
                     };
+                    // The Kotlin name: `removeAt` is the bridge of the Java `remove(int)`, and has no
+                    // checked argument (no special default). Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SpecialBridgeMethods.kt:specialMethods
+                    let default = (function.name != "removeAt").then_some(default);
                     (
-                        member.java_name.clone(),
+                        function.name.clone(),
                         descriptor,
                         signature,
                         names,
-                        Some(default),
+                        default,
                         unsubstituted,
                     )
                 }
@@ -11915,7 +11967,11 @@ fn java_collection_bridges(
                 Vec::new(),
                 Vec::new(),
             );
-            bridge.signature.clone_from(&signature);
+            // A renamed member (`removeAt`, the bridge of `remove(int)`) has no generic signature here: the
+            // special bridge carries it (kotlinc output, `probe-15u42a6b` L).
+            if !renamed {
+                bridge.signature.clone_from(&signature);
+            }
             out.push(bridge);
             (name.clone(), descriptor.clone())
         };
@@ -11931,6 +11987,10 @@ fn java_collection_bridges(
         if member.property.is_some() {
             for bridge in &mut bridges {
                 bridge.signature.clone_from(&special_signature);
+            }
+        } else if renamed {
+            for bridge in &mut bridges {
+                bridge.signature.clone_from(&signature);
             }
         }
         out.extend(bridges);
@@ -11978,6 +12038,7 @@ fn abstract_list_bridges(
                     value: SpecialValue::Constant(opcode),
                     checked: 1,
                     mutable_check,
+                    null_accepted: false,
                 };
                 let mut parameters = descriptor_parameters(&descriptor);
                 OBJECT_DESCRIPTOR.clone_into(&mut parameters[0]);
@@ -13128,6 +13189,7 @@ fn delegation_members(
                             value: SpecialValue::Constant(default),
                             checked: 1,
                             mutable_check: None,
+                            null_accepted: false,
                         }),
                     )?);
                     continue;

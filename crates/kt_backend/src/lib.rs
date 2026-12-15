@@ -1079,6 +1079,12 @@ fn inner_class_sort_key(
         shared.outer_of(&entry.name)
     };
     if let Some((owner, method)) = outer {
+        if let Some(lambda) = shared.lambda_outer_of(&entry.name) {
+            return format!(
+                "{}.{lambda}.<no name provided>",
+                owner_fq_sort_key(&owner, shared)
+            );
+        }
         let owner_fq = owner_fq_sort_key(&owner, shared);
         let method_name = method.as_deref().unwrap_or("<clinit>");
         format!("{owner_fq}.{method_name}.<no name provided>")
