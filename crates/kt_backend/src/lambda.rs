@@ -962,6 +962,34 @@ fn lambda_with<'a>(
         } else {
             None
         };
+        // The function value takes a value class over a reference as its underlying value (`Tag(String)` is a `String`),
+        // so the wrapper unboxes such an input (`Some((class, nullable))`); other inputs are passed as before.
+        let unboxed: Vec<Option<(String, bool)>> = function_types(&lambda.ty)
+            .map(|(inputs, _)| {
+                inputs
+                    .iter()
+                    .map(|ty| match ty {
+                        // A Java SAM's parameter is a platform type (`Flexible`): its lower bound is the value class.
+                        Type::Flexible(lower, _) => match lower.as_ref() {
+                            Type::Class { id, nullable, .. }
+                                if code::module_value_class_underlying(&id.internal_name())
+                                    .is_some_and(|d| d.starts_with('L')) =>
+                            {
+                                Some((id.internal_name(), *nullable))
+                            }
+                            _ => None,
+                        },
+                        Type::Class { id, nullable, .. }
+                            if code::module_value_class_underlying(&id.internal_name())
+                                .is_some_and(|d| d.starts_with('L')) =>
+                        {
+                            Some((id.internal_name(), *nullable))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         return sam_wrapper(
             code,
             facades,
@@ -970,6 +998,7 @@ fn lambda_with<'a>(
             &function,
             result.as_deref(),
             lambda.line,
+            &unboxed,
         );
     }
     // Every lambda of a body takes the next ordinal of the body, as its class (if it is one) is named by it.
@@ -1480,6 +1509,7 @@ fn lambda_with<'a>(
 /// function (`$tmp0`) and the interface method's parameters (`p0`, ..), calls `invoke`, and returns
 /// its value as the interface method's result; an `invokedynamic` makes the interface value of it.
 // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/indy/LambdaMetafactoryArguments.kt
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sam_wrapper<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -1488,6 +1518,7 @@ pub(crate) fn sam_wrapper<'a>(
     function: &str,
     result: Option<&str>,
     line: u32,
+    unboxed: &[Option<(String, bool)>],
 ) -> Result<String, String> {
     let ordinal = code.next_lambda_index(facades);
     code.function_value_wrappers += 1;
@@ -1522,8 +1553,43 @@ pub(crate) fn sam_wrapper<'a>(
         body.line(line);
     }
     body.insn(Insn::Var(op::ALOAD, i32::from(function_slot)));
-    for (slot, parameter) in &slots {
+    for (index, (slot, parameter)) in slots.iter().enumerate() {
         body.load(parameter, *slot);
+        // A value class over a reference is unboxed before the call: the function value's implementation takes the
+        // underlying `String`, so the box would fail its `checkcast String`. A nullable one is unboxed null-safely
+        // (`checkcast Tag; dup; ifnull; unbox-impl; goto; pop; aconst_null`), as the bridges of round 160 do (derived
+        // from kotlinc output, probe `target/probe-15u35g2bcab`: `Tag.unbox-impl` in the bridge `compare(Object, Object)`).
+        if let Some(Some((class, nullable))) = unboxed.get(index) {
+            let underlying = code::module_value_class_underlying(class).unwrap_or_default();
+            body.insn(Insn::Type(op::CHECKCAST, class.clone()));
+            if *nullable {
+                let null = body.new_label();
+                let end = body.new_label();
+                body.op(op::DUP);
+                body.insn(Insn::Jump(op::IFNULL, null));
+                body.insn(Insn::Method(
+                    op::INVOKEVIRTUAL,
+                    class.clone(),
+                    "unbox-impl".to_owned(),
+                    format!("(){underlying}"),
+                    false,
+                ));
+                body.insn(Insn::Jump(op::GOTO, end));
+                body.mark(null);
+                body.op(op::POP);
+                body.op(op::ACONST_NULL);
+                body.mark(end);
+            } else {
+                body.insn(Insn::Method(
+                    op::INVOKEVIRTUAL,
+                    class.clone(),
+                    "unbox-impl".to_owned(),
+                    format!("(){underlying}"),
+                    false,
+                ));
+            }
+            continue;
+        }
         if !parameter.starts_with(['L', '[']) {
             box_value(&mut body, parameter);
         }
@@ -1677,6 +1743,7 @@ pub(crate) fn reference_via_function<'a>(
         &function,
         boxed_result.as_deref(),
         line,
+        &[],
     )
 }
 

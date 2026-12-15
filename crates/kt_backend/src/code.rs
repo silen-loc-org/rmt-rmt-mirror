@@ -839,7 +839,7 @@ pub struct Code<'a> {
     pub(crate) branch_quiet: bool,
     /// Set by `if_statement` for a postfix increment that is the `else` branch of an `if` statement: kotlinc keeps its
     /// old value (`iload; pop`) instead of discarding it, read by `branch` (derived from kotlinc output, probe `p1`, row 15u41jabba).
-    pub(crate) else_branch_value: bool,
+    pub(crate) kept_branch_value: bool,
     /// Set by `when_expression` for the `else` branch, or the last check that falls into the end: a bare safe inline
     /// call there keeps its null-path `nop`, as no `goto` follows it (derived from kotlinc output, probe `p1`, row 15u41jabb).
     pub(crate) branch_last: bool,
@@ -9387,6 +9387,23 @@ fn expression_inner<'a>(
         // (`v ?: "n"` of `Any`) is boxed on the non-null path before the join (row 15u40f2).
         Expr::Elvis { left, right, ty, .. } if elvis_boxes_left(left, right, ty) => {
             elvis_boxed_left(code, facades, left, right, ty)
+        }
+        Expr::Elvis { left, .. }
+            if matches!(left.as_ref(), Expr::GetProperty { property, dispatch: Some(receiver), safe: true, .. }
+                if raw_reference_read(property, receiver)) =>
+        {
+            // `x?.raw ?: y` of a nullable value class over a reference: the raw read is the receiver itself (`null`
+            // stays `null`), so the elvis tests the receiver once, with no null test of the safe access before it.
+            // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt
+            // (derived from kotlinc output, probe `g` of row 15u35g2bd: `dup; ifnonnull; pop; ldc`, one test).
+            let mut rewritten = expr.clone();
+            if let Expr::Elvis { left, .. } = &mut rewritten
+                && let Expr::GetProperty { dispatch: Some(receiver), .. } = left.as_ref()
+            {
+                let receiver = receiver.as_ref().clone();
+                **left = receiver;
+            }
+            expression_inner(code, facades, &rewritten)
         }
         Expr::Elvis { left, right, .. } => {
             // `left ?: right`: the left value stays when it is not null, else it is popped and the
@@ -26818,8 +26835,22 @@ fn if_statement<'a>(
     code.if_branch = otherwise.is_some() && matches!(then, Expr::Block { .. });
     // A bare safe inline call as the `then` of an `if` with `else`: the `goto` that follows it makes its null path
     // `pop; goto`, with no `nop` (`quiet_tail`). Derived from kotlinc output, probe `p1` of row 15u41jabb (fixture `pullsink15u41jabba`).
+    // A block `then` whose last statement is that safe inline call is quiet too (derived from kotlinc output, probe `p1` of
+    // row 15u41jabbaa: `{ l.removeFirstOrNull()?.let { } } else n++` has no `nop` on the null path).
     code.branch_quiet = otherwise.is_some()
-        && matches!(then, Expr::Call { safe: true, function, .. } if function.flags.inline);
+        && match then {
+            Expr::Block { statements, .. } => matches!(
+                statements.last(),
+                Some(Statement::Expr(Expr::Call { safe: true, function, .. })) if function.flags.inline
+            ),
+            other => {
+                matches!(other, Expr::Call { safe: true, function, .. } if function.flags.inline)
+            }
+        };
+    // A postfix increment branch of an `if` with `else` keeps its old value (`iload; pop`) when the two branches' types differ
+    // (derived from kotlinc output, probes `p1`, `p2` of row 15u41jabbaa: `if (c) n++ else m++` has no `pop`).
+    code.kept_branch_value =
+        otherwise.is_some_and(|o| increment_branch(then) && if_branch_types_differ(then, o));
     branch(code, facades, then)?;
     code.if_branch = false;
     lateinit_then_done(code, &mut split, then);
@@ -26832,7 +26863,8 @@ fn if_statement<'a>(
             code.mark(else_label);
             branch_line(code, otherwise, Some(then_inline_call(then)));
             code.if_branch = matches!(otherwise, Expr::Block { .. });
-            code.else_branch_value = matches!(otherwise, Expr::IncDec { .. });
+            code.kept_branch_value =
+                increment_branch(otherwise) && if_branch_types_differ(then, otherwise);
             branch(code, facades, otherwise)?;
             code.if_branch = false;
             lateinit_join(code, split, is_nothing(&otherwise.ty()));
@@ -26844,6 +26876,23 @@ fn if_statement<'a>(
         }
     }
     Ok(())
+}
+
+/// Whether a branch is a postfix increment, or a block whose last statement is one.
+fn increment_branch(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Block { statements, .. } => matches!(
+            statements.last(),
+            Some(Statement::Expr(Expr::IncDec { .. }))
+        ),
+        other => matches!(other, Expr::IncDec { .. }),
+    }
+}
+
+/// Whether the two branches of an `if` with `else` have different types: an increment branch keeps its old value only then
+/// (derived from kotlinc output, probes `p1`, `p2` of row 15u41jabbaa).
+fn if_branch_types_differ(then: &Expr<'_>, otherwise: &Expr<'_>) -> bool {
+    descriptor(&then.ty()).ok() != descriptor(&otherwise.ty()).ok()
 }
 
 /// Whether a branch of an `if` statement ends with an inline call: the marker kotlinc writes after the
@@ -27104,7 +27153,7 @@ fn condition_value<'a>(
 }
 
 fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Result<(), String> {
-    let kept_value = std::mem::take(&mut code.else_branch_value);
+    let kept_value = std::mem::take(&mut code.kept_branch_value);
     match expr {
         Expr::Block { statements, .. } => {
             // Only a primitive value (`out.add(v)`: `Z`, `c + 1`: `I`) discarded in an `if` with `else` ends the scope before its
@@ -27134,6 +27183,16 @@ fn branch<'a>(code: &mut Code<'a>, facades: &Module<'a>, expr: &Expr<'a>) -> Res
                     code.quiet_tail = true;
                     let lowered = statement(code, facades, last);
                     code.quiet_tail = false;
+                    lowered?;
+                }
+                // The last statement of a branch whose value is kept is an increment: it is loaded and popped by the branch
+                // (`value_popped_bodies` as for a discarded `when`; derived from kotlinc output, probes `p1`, `p2`).
+                Some((last @ Statement::Expr(value @ Expr::IncDec { .. }), rest)) if kept_value => {
+                    block_statements(code, facades, rest)?;
+                    code.value_popped_bodies
+                        .push(std::ptr::from_ref(value) as usize);
+                    let lowered = statement(code, facades, last);
+                    code.value_popped_bodies.pop();
                     lowered?;
                 }
                 _ => block_statements(code, facades, statements)?,
@@ -36826,6 +36885,21 @@ fn raw_underlying_read(property: &kt_front::fir::PropertyTarget<'_>, receiver: &
         && is_module_value_class(&receiver.ty())
         && value_class_underlying(class)
             .is_some_and(|underlying| !underlying.starts_with('L') && !underlying.starts_with('['))
+}
+
+/// Whether a safe read is the underlying property of a value class over a reference (`it?.raw` of `Email?`
+/// over `String`), a plain receiver and not a chain link: its value is the receiver's own (`null` stays `null`).
+fn raw_reference_read(property: &kt_front::fir::PropertyTarget<'_>, receiver: &Expr<'_>) -> bool {
+    let kt_front::fir::PropertyTarget::Property(symbol) = property else {
+        return false;
+    };
+    let Owner::Class(class) = &symbol.owner else {
+        return false;
+    };
+    symbol.constructor_parameter.is_some()
+        && !is_chain_link(receiver)
+        && matches!(receiver.ty(), Type::Class { id, .. } if id == *class)
+        && value_class_underlying(class).is_some_and(|underlying| underlying.starts_with('L'))
 }
 
 fn safe_access_link<'a>(

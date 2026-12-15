@@ -1649,7 +1649,11 @@ fn reference_value_of<'a>(
 /// The type of a function type's parameter or result in its generic signature: a value class is its
 /// class, any other type is its wrapper.
 fn reference_type(ty: &Type) -> Result<String, String> {
-    if let (true, Type::Class { id, .. }) = (code::is_value_class_type(ty), ty) {
+    // A nullable value class is its class too (`Function1<Email, Email>` for `(Email?) -> Email?`; derived from kotlinc
+    // output, fixture `fnbridge15u35g2bdb`).
+    if let Type::Class { id, .. } = ty
+        && code::value_class_underlying(id).is_some()
+    {
         return Ok(format!("L{};", id.internal_name()));
     }
     Ok(boxed(&code::descriptor(ty)?))
@@ -1977,6 +1981,13 @@ fn reference_class<'a>(
                 nullable: false,
                 ..
             } if code::value_class_underlying(id).is_some() => Some(id.internal_name()),
+            // A nullable value class over a reference is unboxed null-safely by the bridge (row 15u35g2bdb, same as the
+            // lambda path, row 15u35g2bd; derived from kotlinc output: `checkcast Email; dup; ifnull; unbox-impl`).
+            Type::Class {
+                id, nullable: true, ..
+            } if code::value_class_underlying(id).is_some_and(|d| d.starts_with('L')) => {
+                Some(format!("?{}", id.internal_name()))
+            }
             _ => None,
         });
     }
@@ -1990,6 +2001,11 @@ fn reference_class<'a>(
     };
     let raw_result = value_constructor.is_some()
         || (member_return != "V" && code::is_value_class_type(&class.function.return_type));
+    // A nullable value class over a reference result is boxed null-safely by the bridge (row 15u35g2bdb; derived from
+    // kotlinc output, fixture `fnbridge15u35g2bdb`: `dup; ifnull; box-impl; goto; pop; aconst_null`).
+    let nullable_reference_result = member_return != "V"
+        && matches!(&class.function.return_type, Type::Class { id, nullable: true, .. }
+            if code::value_class_underlying(id).is_some_and(|d| d.starts_with('L')));
     // When the member's erased return is `Object` (e.g. `CredentialsProvider<Credentials>::invoke`),
     // and the function type expects a concrete reference class (`Credentials`), `invoke` returns
     // that class with a `checkcast`, and the generic `Object invoke(...)` is a bridge to it.
@@ -2061,7 +2077,7 @@ fn reference_class<'a>(
             invoke_needs_signature = true;
             code::supertype_argument_generic(class.result_type, class.type_names, facades)?
         }
-        None if raw_result => reference_type(raw_type)?,
+        None if raw_result || nullable_reference_result => reference_type(raw_type)?,
         None if invoked_return == "V" => "Lkotlin/Unit;".to_owned(),
         None => invoked_return.clone(),
     };
@@ -2497,7 +2513,7 @@ fn reference_class<'a>(
                 .map(|(parameter, _)| parameter.clone())
                 .collect::<Vec<_>>(),
             &unboxed,
-            raw_result.then_some(raw_type),
+            (raw_result || nullable_reference_result).then_some(raw_type),
         )?)
     };
 
