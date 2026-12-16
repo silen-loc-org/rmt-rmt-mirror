@@ -3836,6 +3836,13 @@ pub fn lower_function<'a>(
     }
     let end = code.new_label();
     code.mark(end);
+    // The getters of local delegated properties come first in `code.lambdas` (row 15u35a2): a member's are noted
+    // so the class writes them before its lambdas.
+    if let Some(class) = instance {
+        for getter in &code.lambdas[..code.delegate_getters] {
+            facades.note_delegate_getter(class, &getter.name);
+        }
+    }
     let mut lambdas = local_methods;
     lambdas.append(&mut code.lambdas);
     // The lambdas of the local functions follow those of the default values, which the `$default`

@@ -3078,12 +3078,20 @@ impl<'s, 'a> Checker<'s, 'a> {
                             LocalKind::Val,
                             property.line,
                         );
-                        self.local_delegates.push(crate::check::LocalDelegate {
-                            name: property.name.clone(),
-                            ty: value_type.clone(),
-                            user: user.is_some() || map,
-                            mutable: property.mutable,
-                        });
+                        // A member function's local delegates are in its class's metadata, not the file facade's
+                        // (row 15u35a2: the class's `class_local_variable` is not written yet).
+                        let member = matches!(
+                            self.enclosing.as_ref().map(|enclosing| &enclosing.owner),
+                            Some(crate::symbols::Owner::Class(_))
+                        );
+                        if !member {
+                            self.local_delegates.push(crate::check::LocalDelegate {
+                                name: property.name.clone(),
+                                ty: value_type.clone(),
+                                user: user.is_some() || map,
+                                mutable: property.mutable,
+                            });
+                        }
                         self.delegate_pending = Some(crate::check::DelegatePending {
                             getter,
                             delegate: delegate_id,

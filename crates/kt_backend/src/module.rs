@@ -299,6 +299,9 @@ pub struct Module<'a> {
     /// The lambdas of a function's local functions, which kotlinc writes after the lambdas of the
     /// function's default values: held until the `$default` method is lowered.
     trailing_lambdas: RefCell<HashMap<usize, Vec<kt_asm::tree::MethodNode>>>,
+    /// The getters of local delegated properties of member functions, by `(class, method name)`: kotlinc writes
+    /// them before every lambda of the class (row 15u35a2).
+    delegate_getters: RefCell<HashSet<(String, String)>>,
     /// The outer class and the field that holds the instance, of each companion object of the module.
     companions: HashMap<String, (String, String)>,
     /// Compile-time constant values of `const val` properties in the module, keyed by `(owner, name)`.
@@ -901,6 +904,7 @@ impl<'a> Module<'a> {
             in_lambda_method: Cell::new(false),
             local_functions: RefCell::new(HashMap::new()),
             trailing_lambdas: RefCell::new(HashMap::new()),
+            delegate_getters: RefCell::new(HashSet::new()),
             companions: check
                 .classes
                 .iter()
@@ -1897,6 +1901,20 @@ impl<'a> Module<'a> {
     /// Holds the lambdas of a function's local functions until its `$default` method is lowered.
     pub fn hold_trailing_lambdas(&self, key: usize, lambdas: Vec<kt_asm::tree::MethodNode>) {
         self.trailing_lambdas.borrow_mut().insert(key, lambdas);
+    }
+
+    /// Notes that the method `name` of `class` is the getter of a local delegated property (row 15u35a2).
+    pub fn note_delegate_getter(&self, class: &str, name: &str) {
+        self.delegate_getters
+            .borrow_mut()
+            .insert((class.to_owned(), name.to_owned()));
+    }
+
+    /// Whether `name` of `class` is a getter noted by `note_delegate_getter`.
+    pub fn is_delegate_getter(&self, class: &str, name: &str) -> bool {
+        self.delegate_getters
+            .borrow()
+            .contains(&(class.to_owned(), name.to_owned()))
     }
 
     /// The lambdas held for a function by `hold_trailing_lambdas`.

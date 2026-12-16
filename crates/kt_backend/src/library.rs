@@ -5791,10 +5791,36 @@ fn expand_call<'a>(
             }
         }
         let unit_result = matches!(&lambda.return_type, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit");
+        // A `println` argument is identical only for an `Int` or `Char` receiver with an `Int` result and a body whose
+        // last value is not a branch or a short-circuit (probes `target/probe-15u22c7/k`: `Long`, `Double`, `Boolean`,
+        // `String` results and an `if` body differ). Derived from kotlinc output.
+        fn last_value<'a, 'b>(expr: &'a Expr<'b>) -> &'a Expr<'b> {
+            match expr {
+                Expr::Block { statements, .. } => match statements.last() {
+                    Some(Statement::Expr(value)) => last_value(value),
+                    _ => expr,
+                },
+                _ => expr,
+            }
+        }
+        let println_int = println_argument
+            && matches!(receiver, Some(r) if matches!(code::descriptor(&r.ty()).as_deref(), Ok("I" | "C")))
+            && code::descriptor(&lambda.return_type).as_deref() == Ok("I")
+            && !matches!(
+                last_value(&lambda.body),
+                Expr::If { .. }
+                    | Expr::When { .. }
+                    | Expr::And { .. }
+                    | Expr::Or { .. }
+                    | Expr::Elvis { .. }
+            );
         let identical = if call_discarded {
+            // A bare `this` as a statement stays refused: kotlinc's receiver slot depends on later code (a later
+            // slot use keeps slot 1 taken), so `a.run { this }` before a statement with a slot differs (fixture probes
+            // `t1`, `s1`, `h/p3`, `h/p4`: identical alone, not before a `println` temporary or a later slot).
             !ends_with_this(&lambda.body)
         } else {
-            local_initializer && !unit_result
+            (local_initializer || returned_expansion || println_int) && !unit_result
         };
         if !identical {
             return Err(

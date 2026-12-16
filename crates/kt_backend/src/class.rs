@@ -1590,6 +1590,11 @@ pub fn class<'a>(
     } else {
         None
     };
+    // The getters of local delegated properties come before the lambdas of the class (row 15u35a2).
+    let (getters, lambdas): (Vec<_>, Vec<_>) = lambdas
+        .into_iter()
+        .partition(|method| facades.is_delegate_getter(&name, &method.name));
+    methods.extend(getters);
     methods.extend(lambdas);
     let sealed_marker = if sealed || mangled_constructor {
         Some(sealed_marker_constructor(

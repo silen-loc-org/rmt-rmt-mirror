@@ -19858,6 +19858,14 @@ pub(crate) fn vararg_array<'a>(
                 crate::lambda::boxed(&wanted)
             }
         }
+    } else if matches!(element, Type::Param { .. })
+        && let Some(param @ Type::Param { .. }) = inferred
+        && let Some(ReifiedOperand::Bound(argument)) = reified_operand(code, facades, param)
+    {
+        // An `arrayOf(x)` of a reified `T` inlined with `T = String` is `anewarray String` (derived from kotlinc
+        // output, fixture `arraynest15u1b1a`: the inner `arrayOf(x)` of the inlined `nest<String>`).
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:processNewArray
+        crate::lambda::boxed(&descriptor(&argument)?)
     } else if matches!(element, Type::Param { .. }) {
         match elements.first() {
             Some((_, first)) => {
@@ -19984,6 +19992,17 @@ pub(crate) fn vararg_array<'a>(
         None => code.temporary(&array),
     };
     code.push_int(i32::try_from(elements.len()).expect("too many arguments"));
+    // A reference array of a reified type parameter (`arrayOf(x)` with `x: T` in the function itself) is marked before
+    // its `anewarray`, as the empty one is: `iconst_1; iconst_0; ldc "T"; reifiedOperationMarker; anewarray Object`
+    // (derived from kotlinc output, fixture `arraynest15u1b1a`, the inner `arrayOf(x)` of `nest`).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:processNewArray
+    if create.is_none()
+        && element_descriptor == OBJECT_DESCRIPTOR
+        && let Some(param @ Type::Param { .. }) = inferred
+        && let Some(ReifiedOperand::Marker(name)) = reified_operand(code, facades, param)
+    {
+        emit_reified_marker(code, 0, &name);
+    }
     new_array(code);
     code.store(&array, slot);
     for (index, (_, value)) in elements.iter().enumerate() {
@@ -23839,14 +23858,19 @@ fn println<'a>(
                 | Expr::Call { .. }
         )
     };
+    // A primitive receiver of `run` is always stored (its lambda's `this` slot), a local too (probe `h/p2`: `istore_1`
+    // result, then the receiver copy at slot 2).
+    let primitive_run_first = |function: &FunctionSymbol<'_>, first: &Expr| {
+        function.name == "run" && descriptor(&first.ty()).is_ok_and(|d| !d.starts_with(['L', '[']))
+    };
     let result_first = matches!(value, Expr::Call { function, dispatch, extension, args, .. }
     if function.flags.inline
         && matches!((&function.return_type, &function.receiver),
             (Type::Param { id: returned, .. }, receiver)
                 if !matches!(receiver, Some(Type::Param { id, .. }) if id == returned))
         && match extension.as_deref().or(dispatch.as_deref()) {
-            Some(first) => stored_first(first),
-            None => matches!(args.first(), Some(Argument::Value(first)) if stored_first(first)),
+            Some(first) => stored_first(first) || primitive_run_first(function, first),
+            None => matches!(args.first(), Some(Argument::Value(first)) if stored_first(first) || primitive_run_first(function, first)),
         })
         && descriptor(&value.ty()).is_ok_and(|d| d == "I" || d == "J");
     // A `Long` result takes one slot here too, not two (kotlinc's `lstore_0` before the receiver's `istore_1`; `letalso15u46bcaaba`).
@@ -23875,8 +23899,12 @@ fn println<'a>(
     code.inline_object_sink = is_inline_value(facades, value) && is_module_value_class(&value.ty());
     // An inline `let`-like call on a local read in place (`println(b?.let { a + it })`): its receiver keeps the gap that
     // `expand_call` reserves for a local's initializer (`in_place_let_receiver`). Derived from kotlinc output, sweep `a03`.
+    // A primitive receiver of `run` (`println(5.run { this + 1 })`, probe `h/p1`) is a constant too: the flag only reaches
+    // the `run` refusal in `library::expand_call` for it.
     code.println_argument_call = matches!(value, Expr::Call { function, extension, dispatch, .. }
-        if function.flags.inline && matches!(extension.as_deref().or(dispatch.as_deref()), Some(Expr::GetLocal { .. })));
+        if function.flags.inline && matches!(extension.as_deref().or(dispatch.as_deref()), Some(Expr::GetLocal { .. }))
+            || function.name == "run" && extension.as_deref().or(dispatch.as_deref()).is_some_and(|first| descriptor(&first.ty()).is_ok_and(|d| !d.starts_with(['L', '['])))
+    );
     code.println_inline_call =
         matches!(value, Expr::Call { function, .. } if function.flags.inline);
     let pushed = expression(code, facades, value);
@@ -40805,7 +40833,9 @@ fn array_init<'a, 'b>(
                     && !code.shared_locals.contains(id)
                     && !code.var_locals.contains(id)
         ) && matches!(function.owner, Owner::Class(_))
-            && function.visibility == kt_front::symbols::Visibility::Public
+            && (function.visibility == kt_front::symbols::Visibility::Public
+                || (function.visibility == kt_front::symbols::Visibility::Private
+                    && matches!(&function.owner, Owner::Class(class) if class.internal_name() == code.owner)))
             && matches!(function.origin, Origin::Source { .. })
             && !function.flags.inline
             && function.type_params.is_empty()
@@ -40844,9 +40874,30 @@ fn array_init<'a, 'b>(
         {
             Ok(ArrayInit::Bound(Rc::clone(function), receiver.clone(), false))
         }
+        // `this::f` of a private member of the class being lowered: `aload_0; iload; invokespecial f` (derived from
+        // kotlinc output, probe `c2`), read in place like a stable local receiver.
+        Argument::Value(Expr::CallableReference {
+            target: kt_front::fir::CallableTarget::Function(function),
+            bound: Some(receiver),
+            sam: None,
+            ..
+        }) if matches!(&**receiver, Expr::This { ty: Type::Class { nullable: false, .. }, .. })
+            && matches!(function.owner, Owner::Class(_))
+            && (function.visibility == kt_front::symbols::Visibility::Public
+                || (function.visibility == kt_front::symbols::Visibility::Private
+                    && matches!(&function.owner, Owner::Class(class) if class.internal_name() == code.owner)))
+            && matches!(function.origin, Origin::Source { .. })
+            && !function.flags.inline
+            && function.type_params.is_empty()
+            && function.receiver.is_none()
+            && function.params.len() == 1
+            && descriptor(&function.params[0].ty)? == "I" =>
+        {
+            Ok(ArrayInit::Bound(Rc::clone(function), receiver.clone(), true))
+        }
         // A bound reference whose receiver is a captured or nullable local, or whose member is not a plain one.
         Argument::Value(Expr::CallableReference { bound: Some(_), .. }) => Err(
-            "an array constructor with a bound reference is not lowered yet (row 15u1a3a)".to_owned(),
+            "an array constructor with a bound reference is not lowered yet (row 15u1a3b)".to_owned(),
         ),
         // A `var` function value is copied to a temporary once, before the loop, as kotlinc does (derived from kotlinc
         // output, `Array(3, f)` with `var f = ::sq`: `aload_0; astore 4` after the array is created). A captured
@@ -40906,30 +40957,59 @@ fn reified_array(
     if !mentions_type_parameter(ty) {
         return Ok((array, None));
     }
-    let Type::Class { args, .. } = ty else {
+    let Some((param, depth)) = reified_leaf(ty) else {
         return Err(format!(
             "an array of {array} is not lowered yet (row 15u1b1)"
         ));
     };
-    let param = args.iter().find_map(|argument| match argument {
-        TypeArg::Type(_, param @ Type::Param { .. }) => Some(param),
-        _ => None,
-    });
-    match param.and_then(|param| reified_operand(code, facades, param)) {
+    match reified_operand(code, facades, param) {
+        // The marker names the element: `Array<Array<T>>` is `anewarray [Object` with `ldc "[T"` (the element is
+        // `Array<T>`, one `[` in front of `T`), and `Array<T>` is `ldc "T"`. The erased descriptor keeps `depth`
+        // `[` in front of `Object`.
         Some(ReifiedOperand::Marker(name)) => {
-            array = "[Ljava/lang/Object;".to_owned();
+            if nullable && depth > 1 {
+                return Err(format!(
+                    "an arrayOfNulls of an array of {array} is not lowered yet (row 15u1b1ab)"
+                ));
+            }
+            array = format!("{}Ljava/lang/Object;", "[".repeat(depth));
             Ok((
                 array,
-                Some(if nullable { format!("{name}?") } else { name }),
+                Some(format!(
+                    "{}{name}{}",
+                    "[".repeat(depth.saturating_sub(1)),
+                    if nullable { "?" } else { "" }
+                )),
             ))
         }
+        // Inlined, the array is `depth` `[` in front of the boxed class of the type argument.
         Some(ReifiedOperand::Bound(argument)) => {
-            array = format!("[{}", crate::lambda::boxed(&descriptor(&argument)?));
+            array = format!(
+                "{}{}",
+                "[".repeat(depth),
+                crate::lambda::boxed(&descriptor(&argument)?)
+            );
             Ok((array, None))
         }
         None => Err(format!(
             "an array of {array} with a type parameter that is not reified, or nested in another type, is not lowered yet (row 15u1b1)"
         )),
+    }
+}
+
+/// The type parameter at the bottom of an array type, and the number of arrays around it (`Array<Array<T>>` is
+/// `(T, 2)` and `Array<T>` is `(T, 1)`). `None` for an array of anything else.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:processNewArray
+fn reified_leaf(ty: &Type) -> Option<(&Type, usize)> {
+    match ty {
+        Type::Param { .. } => Some((ty, 0)),
+        Type::Class { id, args, .. } if id.internal_name() == "kotlin/Array" => {
+            let [TypeArg::Type(_, inner)] = args.as_slice() else {
+                return None;
+            };
+            reified_leaf(inner).map(|(param, depth)| (param, depth + 1))
+        }
+        _ => None,
     }
 }
 

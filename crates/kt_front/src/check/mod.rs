@@ -783,7 +783,12 @@ impl<'s, 'a> Checker<'s, 'a> {
             Some(enclosing) => (enclosing.owner.clone(), enclosing.name.clone()),
             None => (Owner::Local(0), String::new()),
         };
-        let supported = matches!(owner, Owner::Package { .. })
+        // A member function's getter is a private static method of its class, named after the function
+        // (`K.f$lambda$1(Lazy)I` for `class K { fun f() { val n by lazy { 42 } } }`, derived from kotlinc output,
+        // probe `p1`). A user or `Map` delegate there needs the class's `$$delegatedProperties` (not lowered yet).
+        let member_lazy =
+            matches!(owner, Owner::Class(_)) && pending.user.is_none() && pending.map.is_none();
+        let supported = (matches!(owner, Owner::Package { .. }) || member_lazy)
             && ordinal.is_some()
             && self.property_scope.is_none()
             && self.lambda_depth == 0;
