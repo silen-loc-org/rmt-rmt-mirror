@@ -3018,6 +3018,7 @@ fn custom_setter_method<'a>(
         companion_outer: companion_outer.map(str::to_owned),
     });
     let pushed = code::expression(&mut code, facades, &setter.body)?;
+    let pushed = code::setter_body_value(&mut code, pushed);
     if pushed != "V" {
         return Err(format!(
             "{}: the custom setter's block does not return Unit",

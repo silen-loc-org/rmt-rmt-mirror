@@ -1107,6 +1107,7 @@ fn custom_property_setter<'a>(
         companion_outer: None,
     });
     let pushed = code::expression(&mut code, facades, &setter.body)?;
+    let pushed = code::setter_body_value(&mut code, pushed);
     if pushed != "V" {
         return Err(format!(
             "{}: the custom setter's block does not return Unit",

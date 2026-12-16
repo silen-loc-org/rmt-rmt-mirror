@@ -2548,6 +2548,19 @@ impl<'a> Code<'a> {
                                 && matches!(self.insns[before - 1], Insn::Op(op::DUP));
                         }
                         Insn::Var(op::ALOAD, _) => end = before,
+                        // A new object stored once (an inlined `map`'s destination, `new ArrayList; ..; <init>;
+                        // checkcast Collection; astore`) is never null, as a constructor's value is (derived from
+                        // kotlinc output, probe `pick` of row 15u37e3: `checkcast List; nop; goto end`, no test).
+                        Insn::Method(op::INVOKESPECIAL, _, name, _, _) if name == "<init>" => {
+                            return true;
+                        }
+                        Insn::Type(op::CHECKCAST, _) => {
+                            let Some(made) = self.insns[..before].iter().rposition(real) else {
+                                return false;
+                            };
+                            return matches!(&self.insns[made],
+                                Insn::Method(op::INVOKESPECIAL, _, name, _, _) if name == "<init>");
+                        }
                         _ => return false,
                     }
                 }
@@ -6293,10 +6306,14 @@ fn expression_lowered<'a>(
     expression_value(code, facades, expr)
 }
 
-/// The atomic shapes that are not lowered yet, with their row: the value of an inline `fetchAndUpdate` or
-/// `updateAndFetch` of an `Int` or `Long` atomic is unboxed from an `Object` it never has (VerifyError, a panic in
-/// `frame.rs` for `Long`), and the `AtomicArray(size) { .. }` factory is `reified`, so it is not inlined.
-fn unsupported_atomic_call(function: &FunctionSymbol<'_>) -> Option<&'static str> {
+/// The atomic shapes that are not lowered yet, with their row: a value-returning inline `fetchAndUpdate` or
+/// `updateAndFetch` whose transform is a function value rather than a lambda literal (row 15u3c1a: kotlinc's
+/// copy adds no line entry where rmt does), and the `AtomicArray(size) { .. }` factory is `reified`, so it is not
+/// inlined (row 15u3c2).
+fn unsupported_atomic_call(
+    function: &FunctionSymbol<'_>,
+    args: &[Argument<'_>],
+) -> Option<&'static str> {
     let Owner::Package { package, .. } = &function.owner else {
         return None;
     };
@@ -6306,16 +6323,13 @@ fn unsupported_atomic_call(function: &FunctionSymbol<'_>) -> Option<&'static str
     match (function.name.as_str(), &function.receiver) {
         (
             "fetchAndUpdate" | "updateAndFetch" | "fetchAndUpdateAt" | "updateAndFetchAt",
-            Some(Type::Class { id, .. }),
+            Some(Type::Class { .. }),
         ) if matches!(
-            id.internal_name().as_str(),
-            "kotlin/concurrent/atomics/AtomicInt"
-                | "kotlin/concurrent/atomics/AtomicLong"
-                | "kotlin/concurrent/atomics/AtomicIntArray"
-                | "kotlin/concurrent/atomics/AtomicLongArray"
+            args.last(),
+            Some(Argument::Value(transform)) if !matches!(transform, Expr::Lambda(_))
         ) =>
         {
-            Some("15u3c1")
+            Some("15u3c1a")
         }
         ("AtomicArray" | "AtomicIntArray" | "AtomicLongArray", None) => Some("15u3c2"),
         _ => None,
@@ -6371,8 +6385,8 @@ fn expression_value<'a>(
     // (derived from kotlinc output, fixture `printlnwide15u22c`).
     let erased_here =
         std::mem::take(&mut code.erased_argument) && matches!(expr, Expr::Call { .. });
-    if let Expr::Call { function, .. } = expr
-        && let Some(row) = unsupported_atomic_call(function)
+    if let Expr::Call { function, args, .. } = expr
+        && let Some(row) = unsupported_atomic_call(function, args)
     {
         return Err(format!(
             "`{}` of an atomic is not lowered yet (roadmap row {row})",
@@ -32052,6 +32066,16 @@ pub fn block_end_line<'a>(code: &mut Code<'a>, body: &Expr<'a>) {
 /// return is on that line again, an entry of its own (kotlinc, fixture `setexpr15r19k`). A `{ }` block
 /// on one line gets no entry of its own: the return shares the line (derived from kotlinc output,
 /// fixture `accsemi15u29`, `set(v) { field = v }` after `get() = field;`).
+/// The value a setter body leaves: an expression setter whose value is the `Unit` object (`set(v) = Unit`) emits no
+/// `Unit.INSTANCE` push, so its value is `V` (derived from kotlinc output, probe `p29a`: `setX(int)` is a bare `return`).
+pub fn setter_body_value(code: &mut Code<'_>, pushed: String) -> String {
+    if pushed == "Lkotlin/Unit;" && code.drop_last_unit_push() {
+        "V".to_owned()
+    } else {
+        pushed
+    }
+}
+
 pub fn setter_end_line<'a>(code: &mut Code<'a>, body: &Expr<'a>, expression: bool) {
     if let Expr::Block { line, end_line, .. } = body
         && line == end_line
