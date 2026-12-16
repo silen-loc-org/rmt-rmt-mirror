@@ -205,8 +205,21 @@ pub fn class<'a>(
     // `handler$lambda$0`, `second$lambda$0`).
     let mut lambda_groups: LambdaGroups = Vec::new();
     // The `$$delegatedProperties` array of the `Delegates` properties is the first field (derived from kotlinc
-    // output, probe `d1`).
-    if properties.iter().any(interface_delegate) {
+    // output, probe `d1`). A user delegate of a local `var` or `val` shares it (row 15u35a1).
+    let local_user = local_delegates.iter().any(|local| local.user);
+    if local_user && properties.iter().any(interface_delegate) {
+        return Err(
+            "a file with a top-level `Delegates` property and a local user delegate is not lowered yet (row 15u35a1b)"
+                .to_owned(),
+        );
+    }
+    if local_user && local_delegates.iter().any(|local| !local.user) {
+        return Err(
+            "a file with a local `lazy` delegate and a local user delegate is not lowered yet (row 15u35a1b)"
+                .to_owned(),
+        );
+    }
+    if properties.iter().any(interface_delegate) || local_user {
         fields.push(FieldNode {
             access: op::ACC_STATIC | op::ACC_FINAL | op::ACC_SYNTHETIC,
             name: DELEGATED_PROPERTIES.to_owned(),
@@ -463,8 +476,9 @@ pub fn class<'a>(
     if properties.iter().any(|property| {
         (!code::is_const_property(&property.symbol) && property.initializer.is_some())
             || property.delegate.is_some()
-    }) {
-        let (method, groups) = property_initializer(facade, properties, facades)?;
+    }) || local_user
+    {
+        let (method, groups) = property_initializer(facade, properties, local_delegates, facades)?;
         lambda_groups.extend(groups);
         initializer = Some(method);
     }
@@ -649,6 +663,7 @@ pub fn class<'a>(
             |local| -> Result<kt_metadata::LocalDelegatedSignature, String> {
                 let ty = &local.ty;
                 Ok(kt_metadata::LocalDelegatedSignature {
+                    mutable: local.mutable,
                     name: local.name.clone(),
                     ty: kt_metadata::ValueParameter {
                         noinline: false,
@@ -853,6 +868,58 @@ fn emit_delegated_properties(
         code.insn(Insn::Method(
             op::INVOKESPECIAL,
             "kotlin/jvm/internal/MutablePropertyReference0Impl".to_owned(),
+            "<init>".to_owned(),
+            "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V".to_owned(),
+            false,
+        ));
+        code.op(op::AASTORE);
+    }
+    code.insn(Insn::Var(op::ALOAD, 0));
+    code.insn(Insn::Field(
+        op::PUTSTATIC,
+        facade.to_owned(),
+        DELEGATED_PROPERTIES.to_owned(),
+        DELEGATED_PROPERTIES_DESC.to_owned(),
+    ));
+}
+
+/// The `$$delegatedProperties` array of the file's local user delegates, built first in the static initializer:
+/// a `PropertyReference0Impl` (a `val`) or `MutablePropertyReference0Impl` (a `var`) for each, in declaration
+/// order, flags `1`, named after the local with the signature `<v#N>`, where `N` is the local's index among the
+/// file's local delegated properties (derived from kotlinc output, probe `w`: `a` `<v#0>`, `b` `<v#1>`, `c` `<v#2>`).
+fn emit_local_delegated_properties(
+    code: &mut Code<'_>,
+    facade: &str,
+    locals: &[kt_front::check::LocalDelegate],
+) {
+    let users: Vec<(usize, &kt_front::check::LocalDelegate)> = locals
+        .iter()
+        .enumerate()
+        .filter(|(_, local)| local.user)
+        .collect();
+    code.push_int(users.len() as i32);
+    code.insn(Insn::Type(
+        op::ANEWARRAY,
+        "kotlin/reflect/KProperty".to_owned(),
+    ));
+    code.insn(Insn::Var(op::ASTORE, 0));
+    for (index, (position, local)) in users.iter().enumerate() {
+        let class = if local.mutable {
+            "kotlin/jvm/internal/MutablePropertyReference0Impl"
+        } else {
+            "kotlin/jvm/internal/PropertyReference0Impl"
+        };
+        code.insn(Insn::Var(op::ALOAD, 0));
+        code.push_int(index as i32);
+        code.insn(Insn::Type(op::NEW, class.to_owned()));
+        code.op(op::DUP);
+        code.insn(Insn::Ldc(Constant::Class(facade.to_owned())));
+        code.insn(Insn::Ldc(Constant::String(local.name.clone())));
+        code.insn(Insn::Ldc(Constant::String(format!("<v#{position}>"))));
+        code.push_int(1);
+        code.insn(Insn::Method(
+            op::INVOKESPECIAL,
+            class.to_owned(),
             "<init>".to_owned(),
             "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V".to_owned(),
             false,
@@ -1380,6 +1447,7 @@ type LambdaGroups = Vec<((u32, u32), Vec<MethodNode>)>;
 fn property_initializer<'a>(
     facade: &str,
     properties: &[CheckedProperty<'a>],
+    local_delegates: &[kt_front::check::LocalDelegate],
     facades: &Module<'a>,
 ) -> Result<(MethodNode, LambdaGroups), String> {
     let mut code = Code::default();
@@ -1392,6 +1460,9 @@ fn property_initializer<'a>(
     code.mark(start);
     if properties.iter().any(interface_delegate) {
         emit_delegated_properties(&mut code, facade, properties);
+    }
+    if local_delegates.iter().any(|local| local.user) {
+        emit_local_delegated_properties(&mut code, facade, local_delegates);
     }
     if let Some(file) = properties
         .iter()

@@ -479,6 +479,14 @@ pub enum Expr<'a> {
     },
 }
 
+/// The `getValue` or `setValue` of a user delegate of a local delegated property, with the index of the
+/// property in the file facade's `$$delegatedProperties` (row 15u35a1).
+#[derive(Clone)]
+pub struct LocalAccessor<'a> {
+    pub accessor: Rc<FunctionSymbol<'a>>,
+    pub index: usize,
+}
+
 #[derive(Clone)]
 pub enum Statement<'a> {
     Expr(Expr<'a>),
@@ -498,6 +506,16 @@ pub enum Statement<'a> {
     DelegatedGetter {
         function: Rc<FunctionSymbol<'a>>,
         line: u32,
+        /// The delegate's `getValue` of a user class (`var n by D()`), called with the property reference
+        /// (row 15u35a1); `None` for `lazy`, whose getter calls the `Lazy`'s `getValue`.
+        user: Option<LocalAccessor<'a>>,
+    },
+    /// The setter of a local delegated `var` (row 15u35a1): a private static method that takes the delegate
+    /// and the value, and calls the delegate's `setValue` with the property reference.
+    DelegatedSetter {
+        function: Rc<FunctionSymbol<'a>>,
+        line: u32,
+        user: LocalAccessor<'a>,
     },
     /// `val (a, b) = value`: the temporary holding the value and the `componentN` calls on it.
     Destructuring {

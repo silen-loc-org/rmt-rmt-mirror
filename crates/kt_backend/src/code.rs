@@ -6308,8 +6308,9 @@ fn expression_lowered<'a>(
 
 /// The atomic shapes that are not lowered yet, with their row: a value-returning inline `fetchAndUpdate` or
 /// `updateAndFetch` whose transform is a function value rather than a lambda literal (row 15u3c1a: kotlinc's
-/// copy adds no line entry where rmt does), and the `AtomicArray(size) { .. }` factory is `reified`, so it is not
-/// inlined (row 15u3c2).
+/// copy adds no line entry where rmt does). The `AtomicIntArray`, `AtomicLongArray` and `AtomicArray` factories with
+/// an init lambda (row 15u3c2) are not refused: they are `inline` in the stdlib's `AtomicArraysKt`, and their bodies
+/// are copied from its class file like any library inline function, as kotlinc does (probes `p1`..`p3`).
 fn unsupported_atomic_call(
     function: &FunctionSymbol<'_>,
     args: &[Argument<'_>],
@@ -6331,7 +6332,6 @@ fn unsupported_atomic_call(
         {
             Some("15u3c1a")
         }
-        ("AtomicArray" | "AtomicIntArray" | "AtomicLongArray", None) => Some("15u3c2"),
         _ => None,
     }
 }
@@ -30645,8 +30645,24 @@ fn statement_after<'a>(
         }
         // The getter of a local delegated property is a method of the facade, written before the lambdas
         // (kotlinc's method order: `main$lambda$1` before `main$lambda$0`, derived from kotlinc output, row 15u35a).
-        Statement::DelegatedGetter { function, line } => {
-            let method = crate::lambda::delegate_getter(code, facades, function, *line)?;
+        Statement::DelegatedGetter {
+            function,
+            line,
+            user,
+        } => {
+            let method =
+                crate::lambda::delegate_getter(code, facades, function, *line, user.as_ref())?;
+            code.lambdas.insert(code.delegate_getters, method);
+            code.delegate_getters += 1;
+            Ok(())
+        }
+        // The setter of a local delegated `var` follows its getter (row 15u35a1).
+        Statement::DelegatedSetter {
+            function,
+            line,
+            user,
+        } => {
+            let method = crate::lambda::delegate_setter(code, function, *line, user)?;
             code.lambdas.insert(code.delegate_getters, method);
             code.delegate_getters += 1;
             Ok(())
@@ -31706,6 +31722,32 @@ fn statement_after<'a>(
             line,
             ..
         } => {
+            // `for ((i, v) in (a..b).withIndex())` over an `Int` progression: the progression's loop with the index.
+            if let Expr::Call {
+                function,
+                extension: Some(receiver),
+                ..
+            } = iterable
+                && function.name == "withIndex"
+                && let Some(progression) = progression(code, facades, receiver).ok().flatten()
+                && with_index_progression_shape(
+                    iterable,
+                    &progression,
+                    destructured,
+                    *discard,
+                    facades,
+                )
+            {
+                return with_index_progression_loop(
+                    code,
+                    facades,
+                    *loop_key,
+                    &progression,
+                    destructured,
+                    body,
+                    *line,
+                );
+            }
             let Some(progression) = progression(code, facades, iterable)? else {
                 return element_loop(
                     code,
@@ -35068,6 +35110,160 @@ fn with_index_loop<'a>(
         code.op(op::POP);
     }
     branch(code, facades, body)?;
+    code.insn(Insn::Jump(op::GOTO, head));
+    code.mark(finish);
+    code.close_scope(scope, finish);
+    Ok(())
+}
+
+/// The receiver of `withIndex()` in a `for ((i, v) in (a..b).withIndex())`: an `Int` progression, `..` or `until`,
+/// with a constant last (not `Int.MAX_VALUE` for `..`, which `canOverflow`) and destructured components. `None` for other
+/// iterables, which keep their own loop (or refusal).
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/WithIndexHandler.kt:matchIterable
+fn with_index_progression_shape(
+    iterable: &Expr<'_>,
+    progression: &Progression<'_, '_>,
+    destructured: &[(LocalId, Expr<'_>)],
+    discard: bool,
+    facades: &Module<'_>,
+) -> bool {
+    let Expr::Call {
+        function,
+        extension: Some(_),
+        args,
+        ..
+    } = iterable
+    else {
+        return false;
+    };
+    let from_collections = matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.collections");
+    if function.name != "withIndex" || !from_collections || !args.is_empty() || discard {
+        return false;
+    }
+    let Bound::Expr(last) = &progression.last else {
+        return false;
+    };
+    let Some(last) = constant_int_in(last, Some(facades)) else {
+        return false;
+    };
+    progression.elem == "I"
+        && progression.value.is_none()
+        && progression.first.is_some()
+        && match progression.kind {
+            Kind::Up => last != i32::MAX,
+            Kind::Until => true,
+            Kind::Down => last != i32::MIN,
+            _ => false,
+        }
+        && !destructured.is_empty()
+}
+
+/// `for ((i, v) in (a..b).withIndex())` over an `Int` progression with a constant last, as kotlinc lowers it: the
+/// progression's counter is the induction variable (a temporary, slot 0), the index a second temporary from 0 (slot 1).
+/// At the start of each iteration `i` is a copy of the index (slot 2), the index steps with `iload; iconst_1; iadd;
+/// istore`, and `v` is a copy of the counter (slot 3). The counter steps with `iinc` at the end. Derived from kotlinc
+/// output (probe `range` at `target/probe-15u11a3/range.kt`, `(3..5)` and `(3 until 6)`: `iconst_3; istore_0;
+/// iconst_0; istore_1; iload_0; bipush 6; if_icmpge`). A `_` component is not lowered yet (row 15u11a3a).
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/WithIndexLoopHeader.kt:initializeIteration
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/ProgressionLoopHeader.kt:ProgressionLoopHeader.buildLoop
+#[allow(clippy::too_many_arguments)]
+fn with_index_progression_loop<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    loop_key: u32,
+    progression: &Progression<'_, 'a>,
+    destructured: &[(LocalId, Expr<'a>)],
+    body: &Expr<'a>,
+    line: u32,
+) -> Result<(), String> {
+    let mut index_component = None;
+    let mut element_component = None;
+    for (id, call) in destructured {
+        let Expr::Call { function, .. } = call else {
+            return Err(
+                "this destructuring of a withIndex loop is not lowered yet (row 15u11a)".to_owned(),
+            );
+        };
+        match function.name.as_str() {
+            "component1" => index_component = Some(*id),
+            "component2" => element_component = Some(*id),
+            _ => {
+                return Err(
+                    "this destructuring of a withIndex loop is not lowered yet (row 15u11a)"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    let (Some(index_id), Some(element_id)) = (index_component, element_component) else {
+        return Err(
+            "a destructured withIndex loop over a progression with a `_` component is not lowered yet (row 15u11a3a)"
+                .to_owned(),
+        );
+    };
+    let Bound::Expr(last) = &progression.last else {
+        unreachable!("a constant last is checked by with_index_progression_shape")
+    };
+    let last = constant_int_in(last, Some(facades))
+        .expect("a constant last is checked by with_index_progression_shape");
+    // `downTo` tests `last - 1 >= counter` at the head (`iconst_2; iload_0; if_icmpge`), the others `counter >= bound`.
+    let (bound, step) = match progression.kind {
+        Kind::Up => (last + 1, 1),
+        Kind::Until => (last, 1),
+        _ => (last - 1, -1),
+    };
+    let Some(first) = progression.first else {
+        unreachable!("a first is checked by with_index_progression_shape")
+    };
+    code.line(line);
+    let scope = code.open_scope();
+    if expression(code, facades, first)? != "I" {
+        return Err(
+            "a for loop over a progression of another type is not lowered yet (row 15r45c1)"
+                .to_owned(),
+        );
+    }
+    let counter = code.temporary("I");
+    code.store("I", counter);
+    let index = code.temporary("I");
+    code.push_int(0);
+    code.store("I", index);
+    let finish = code.new_label();
+    let increment = code.new_label();
+    let head = code.here();
+    code.set_loop(loop_key, increment, finish);
+    if step > 0 {
+        code.load("I", counter);
+        code.push_int(bound);
+    } else {
+        code.push_int(bound);
+        code.load("I", counter);
+    }
+    compare_and_jump(code, "I", op::IF_ICMPGE, finish);
+    let inner = code.open_scope();
+    // `val i = index`, then `index++`.
+    code.load("I", index);
+    let slot = code.next_slot();
+    code.store("I", slot);
+    let start = code.here();
+    code.declare(index_id, "I", start, false);
+    code.load("I", index);
+    code.push_int(1);
+    code.op(op::IADD);
+    code.store("I", index);
+    // `val v = counter`.
+    code.load("I", counter);
+    let slot = code.next_slot();
+    code.store("I", slot);
+    let start = code.here();
+    code.declare(element_id, "I", start, false);
+    branch(code, facades, body)?;
+    let end = code.new_label();
+    code.mark(end);
+    code.close_scope(inner, end);
+    code.mark(increment);
+    code.line_mark_again(line);
+    step_counter(code, "I", counter, step);
     code.insn(Insn::Jump(op::GOTO, head));
     code.mark(finish);
     code.close_scope(scope, finish);

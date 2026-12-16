@@ -2884,7 +2884,19 @@ impl<'s, 'a> Checker<'s, 'a> {
                 statements.push(Statement::DelegatedGetter {
                     function,
                     line: pending.line,
+                    user: pending.user.clone(),
                 });
+                // The setter of a local `var` follows its getter (row 15u35a1).
+                if let Some(set) = pending.set.clone() {
+                    let function = self.delegate_setter(&pending);
+                    self.delegated_setters
+                        .insert(pending.getter, (function.clone(), pending.delegate));
+                    statements.push(Statement::DelegatedSetter {
+                        function,
+                        line: pending.line,
+                        user: set,
+                    });
+                }
             }
         }
         self.flow.pop();
@@ -2910,6 +2922,7 @@ impl<'s, 'a> Checker<'s, 'a> {
     /// Drops the getters of the locals a restored local list no longer holds, whose ids are reused (row 15u35a).
     fn forget_getters_after(&mut self, kept: usize) {
         self.delegated_getters.retain(|id, _| (*id as usize) < kept);
+        self.delegated_setters.retain(|id, _| (*id as usize) < kept);
     }
 
     /// A local delegated property is only written in a block, after its declaration (row 15u35a3).
@@ -2951,15 +2964,6 @@ impl<'s, 'a> Checker<'s, 'a> {
                         // declaration (`Statement::DelegatedGetter`, `delegate_getter`). Derived from kotlinc
                         // output (probes `a`, `c`, `d1`: `numbers$delegate` in slot 0, `main$lambda$1` reads it).
                         // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LocalDelegatedPropertiesLowering.kt
-                        if property.mutable {
-                            self.error(
-                                property.line,
-                                format!(
-                                    "a local delegated `var` `{}` is not lowered yet (row 15u35a1)",
-                                    property.name
-                                ),
-                            );
-                        }
                         if self.lambda_depth > 0 {
                             self.error(
                                 property.line,
@@ -2987,8 +2991,53 @@ impl<'s, 'a> Checker<'s, 'a> {
                         let checked = self.expr(delegate, None);
                         self.name_path.pop();
                         let checked = checked?;
-                        let value_type = self.delegate_value_type(&checked.ty(), property.line)?;
+                        // A user class delegate (`var n by D()`) is read through its `getValue` and written through its
+                        // `setValue`, with the property reference in `$$delegatedProperties` (row 15u35a1). Derived
+                        // from kotlinc output, probe `v` and `w`. `lazy` keeps its `Lazy` (`accessors` is `None`).
+                        let (value_type, accessors) = self.member_delegate(
+                            &checked.ty(),
+                            property.mutable,
+                            property.line,
+                            false,
+                        )?;
                         let value_type = declared.clone().unwrap_or(value_type);
+                        let index = self
+                            .local_delegates
+                            .iter()
+                            .filter(|local| local.user)
+                            .count();
+                        let (user, set) = match accessors {
+                            None => {
+                                if property.mutable && !matches!(value_type, Type::Error) {
+                                    self.error(
+                                        property.line,
+                                        format!(
+                                            "a local delegated `var` `{}` with `lazy` is not lowered yet (row 15u35a1)",
+                                            property.name
+                                        ),
+                                    );
+                                }
+                                (None, None)
+                            }
+                            Some(accessors) if accessors.map || accessors.interface => {
+                                self.error(
+                                    property.line,
+                                    format!(
+                                        "a local delegated property `{}` with a `Map` or `kotlin.properties` delegate is not lowered yet (row 15u35a1a)",
+                                        property.name
+                                    ),
+                                );
+                                (None, None)
+                            }
+                            Some(accessors) => (
+                                accessors
+                                    .get
+                                    .map(|accessor| crate::fir::LocalAccessor { accessor, index }),
+                                accessors
+                                    .set
+                                    .map(|accessor| crate::fir::LocalAccessor { accessor, index }),
+                            ),
+                        };
                         let delegate_type = checked.ty();
                         let delegate_id = self.push_local(
                             &format!("{}$delegate", property.name),
@@ -3005,6 +3054,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                         self.local_delegates.push(crate::check::LocalDelegate {
                             name: property.name.clone(),
                             ty: value_type.clone(),
+                            user: user.is_some(),
+                            mutable: property.mutable,
                         });
                         self.delegate_pending = Some(crate::check::DelegatePending {
                             getter,
@@ -3012,6 +3063,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                             name: property.name.clone(),
                             value: value_type,
                             line: property.line,
+                            user,
+                            set,
                         });
                         return Ok(Statement::Local {
                             id: delegate_id,
@@ -3979,6 +4032,29 @@ impl<'s, 'a> Checker<'s, 'a> {
                         // A `String?` local assigned a non-null `String` is smart cast to `String` until it is assigned
                         // again (`t = t ?: "z"`, then `println(t)`; derived from kotlinc output, sweep `s15u12c`).
                         self.set_flow(FlowKey::Local(id), Type::string());
+                    }
+                    // A local delegated `var` is written through its setter, called with the hidden delegate
+                    // (`main$lambda$1(n$delegate, 5)`, row 15u35a1).
+                    if let Some((function, delegate)) = self.delegated_setters.get(&id).cloned() {
+                        return Ok(Expr::Call {
+                            function,
+                            dispatch: None,
+                            extension: None,
+                            type_args: Vec::new(),
+                            args: vec![
+                                Argument::Value(Expr::GetLocal {
+                                    id: delegate,
+                                    ty: self.local_type(delegate),
+                                    line: *line,
+                                }),
+                                Argument::Value(value),
+                            ],
+                            safe: false,
+                            in_operator: false,
+                            ty: Type::unit(),
+                            line: *line,
+                            end_line: *line,
+                        });
                     }
                     return Ok(Expr::SetLocal {
                         id,

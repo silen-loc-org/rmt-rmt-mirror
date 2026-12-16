@@ -90,6 +90,8 @@ const LOCAL_DELEGATED_PROPERTY_FLAGS: i32 = 512 | (5 << 1) | (1 << 15);
 
 /// A local delegated property of a file (`val numbers by lazy { .. }`): its name and the type its getter returns.
 pub struct LocalDelegatedSignature {
+    /// A `var`: its flags have `isVar` (256) and `hasSetter` (1024), as kotlinc writes them (probe `w`: `33290` for a `val`, `34570` for a `var`).
+    pub mutable: bool,
     pub name: String,
     pub ty: ValueParameter,
 }
@@ -1312,7 +1314,12 @@ pub fn encode_file_facade(
             FIELD_PROPERTY_RETURN_TYPE,
             value_type_message(&mut strings, &local.ty),
         );
-        property.int32(FIELD_PROPERTY_FLAGS, LOCAL_DELEGATED_PROPERTY_FLAGS);
+        let flags = if local.mutable {
+            LOCAL_DELEGATED_PROPERTY_FLAGS | 256 | 1024
+        } else {
+            LOCAL_DELEGATED_PROPERTY_FLAGS
+        };
+        property.int32(FIELD_PROPERTY_FLAGS, flags);
         package.message(FIELD_PACKAGE_LOCAL_DELEGATED_PROPERTY, property);
     }
     if inline_any || dnn_any {

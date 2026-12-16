@@ -28,7 +28,7 @@ use crate::captures::{
     Captures, refuse_shared_member_writes, refuse_shared_writes, refuse_shared_writes_accessor,
     refuse_shared_writes_expr,
 };
-use crate::fir::{self, Body, Capture, Expr, Local, LocalId, LocalKind, ThisTarget};
+use crate::fir::{self, Body, Capture, Expr, Local, LocalAccessor, LocalId, LocalKind, ThisTarget};
 use crate::module::class_name;
 use crate::names::ClassId;
 use crate::session::{Session, TypeContext};
@@ -285,10 +285,15 @@ pub fn companion_of(session: &Session<'_>, id: &ClassId) -> Option<ClassId> {
 pub struct LocalDelegate {
     pub name: String,
     pub ty: Type,
+    /// The delegate is a user class (`by D()`), read through its `getValue` with the property reference in
+    /// `$$delegatedProperties` (row 15u35a1), not through the `Lazy` of `lazy`.
+    pub user: bool,
+    /// A `var`: its setter is written too, and its reference is a `MutablePropertyReference0Impl`.
+    pub mutable: bool,
 }
 
 /// A local delegated property (`val numbers by lazy { .. }`) whose getter is written after its declaration.
-pub struct DelegatePending {
+pub struct DelegatePending<'a> {
     /// The property's local, which reads call the getter.
     pub getter: LocalId,
     /// The hidden `name$delegate` local that holds the `Lazy`.
@@ -296,6 +301,10 @@ pub struct DelegatePending {
     pub name: String,
     pub value: Type,
     pub line: u32,
+    /// The user delegate's `getValue` (row 15u35a1); `None` for `lazy`.
+    pub user: Option<LocalAccessor<'a>>,
+    /// The user delegate's `setValue` of a `var` (row 15u35a1).
+    pub set: Option<LocalAccessor<'a>>,
 }
 
 pub struct Checker<'s, 'a> {
@@ -361,11 +370,14 @@ pub struct Checker<'s, 'a> {
     /// The getters of the local delegated properties checked so far, by the property's local: the getter
     /// function and the hidden `name$delegate` local it reads (row 15u35a).
     pub delegated_getters: HashMap<LocalId, (Rc<FunctionSymbol<'a>>, LocalId)>,
+    /// The setters of the local delegated `var`s checked so far, by the `var`'s local: the setter function and
+    /// the hidden `name$delegate` local it passes (row 15u35a1).
+    pub delegated_setters: HashMap<LocalId, (Rc<FunctionSymbol<'a>>, LocalId)>,
     /// The local delegated properties checked so far, in order (their metadata, row 15u35a4).
     pub local_delegates: Vec<LocalDelegate>,
     /// A local delegated property whose declaration was just checked: the block that holds it writes its
     /// getter after it (`Statement::DelegatedGetter`).
-    pub delegate_pending: Option<DelegatePending>,
+    pub delegate_pending: Option<DelegatePending<'a>>,
     /// The captures of each local function checked so far, by the checker's key.
     pub local_captures: HashMap<u32, Vec<Capture>>,
     /// The local classes checked so far, by id: the locals of the function that their members read
@@ -672,6 +684,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             member_scope: None,
             numbering_in_lambda: 0,
             delegated_getters: HashMap::new(),
+            delegated_setters: HashMap::new(),
             local_delegates: Vec::new(),
             delegate_pending: None,
             local_captures: HashMap::new(),
@@ -746,7 +759,22 @@ impl<'s, 'a> Checker<'s, 'a> {
     /// The getter of the local delegated property `pending`, a static method of the file facade named
     /// after the enclosing function and the next lambda ordinal (`main$lambda$1`, after the `lazy` lambda
     /// `main$lambda$0`; derived from kotlinc output, row 15u35a). Its parameter is the `Lazy`.
-    pub fn delegate_getter(&mut self, pending: &DelegatePending) -> Rc<FunctionSymbol<'a>> {
+    pub fn delegate_getter(&mut self, pending: &DelegatePending<'a>) -> Rc<FunctionSymbol<'a>> {
+        self.delegate_function(pending, false)
+    }
+
+    /// The setter of the local delegated `var` `pending` (row 15u35a1): the next lambda ordinal after its getter
+    /// (`main$lambda$2` after `main$lambda$1`, derived from kotlinc output, probe `w`). Its parameters are the
+    /// delegate and the value (`<set-?>`), and it returns nothing.
+    pub fn delegate_setter(&mut self, pending: &DelegatePending<'a>) -> Rc<FunctionSymbol<'a>> {
+        self.delegate_function(pending, true)
+    }
+
+    fn delegate_function(
+        &mut self,
+        pending: &DelegatePending<'a>,
+        setter: bool,
+    ) -> Rc<FunctionSymbol<'a>> {
         let ordinal = self.next_lambda_ordinal();
         let (owner, enclosing) = match &self.enclosing {
             Some(enclosing) => (enclosing.owner.clone(), enclosing.name.clone()),
@@ -766,20 +794,33 @@ impl<'s, 'a> Checker<'s, 'a> {
             );
         }
         let delegate_ty = self.locals[pending.delegate as usize].ty.clone();
+        let parameter = |name: String, ty: Type| crate::symbols::ValueParam {
+            name,
+            ty,
+            vararg_element: None,
+            has_default: false,
+            crossinline: false,
+            noinline: false,
+        };
+        let mut params = vec![parameter(
+            format!("${}$delegate", pending.name),
+            delegate_ty,
+        )];
+        // The setter takes the value after the delegate, named `<set-?>` as kotlinc names a setter's parameter.
+        if setter {
+            params.push(parameter("<set-?>".to_owned(), pending.value.clone()));
+        }
         Rc::new(FunctionSymbol {
             name: format!("{enclosing}$lambda${}", ordinal.unwrap_or(0)),
             owner,
             type_params: Vec::new(),
             receiver: None,
-            params: vec![crate::symbols::ValueParam {
-                name: format!("${}$delegate", pending.name),
-                ty: delegate_ty,
-                vararg_element: None,
-                has_default: false,
-                crossinline: false,
-                noinline: false,
-            }],
-            return_type: pending.value.clone(),
+            params,
+            return_type: if setter {
+                Type::unit()
+            } else {
+                pending.value.clone()
+            },
             visibility: crate::symbols::Visibility::Private,
             modality: crate::symbols::Modality::Final,
             flags: crate::symbols::FunctionFlags {

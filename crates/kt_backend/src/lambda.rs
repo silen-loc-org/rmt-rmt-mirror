@@ -7,7 +7,7 @@ use crate::module::Module;
 use kt_asm::opcodes as op;
 use kt_asm::symbols::{Constant, Handle};
 use kt_asm::tree::{Insn, MethodNode};
-use kt_front::fir::{Argument, Capture, Expr, Lambda, Statement};
+use kt_front::fir::{Argument, Capture, Expr, Lambda, LocalAccessor, Statement};
 use kt_front::symbols::{FunctionSymbol, Origin, Owner, Visibility};
 use kt_front::types::{Type, TypeArg};
 
@@ -821,6 +821,7 @@ pub fn delegate_getter<'a>(
     facades: &Module<'a>,
     function: &FunctionSymbol<'a>,
     line: u32,
+    user: Option<&LocalAccessor<'a>>,
 ) -> Result<MethodNode, String> {
     let mut body = Code::default();
     body.owner = code.owner.clone();
@@ -832,7 +833,16 @@ pub fn delegate_getter<'a>(
     body.anonymous_parameter(&parameter.name, &lazy, start);
     body.line(line);
     body.insn(Insn::Var(op::ALOAD, 0));
-    crate::class::delegate_value(&mut body, line, &descriptor, None);
+    match user {
+        // A user delegate's `getValue(null, $$delegatedProperties[index])` (row 15u35a1), derived from kotlinc output
+        // (probe `v`: `main$lambda$0(D)I` calls `D.getValue` with `aconst_null` and the `aaload` of the array).
+        Some(user) => {
+            user_delegate_load(&mut body, &code.owner, user);
+            user_delegate_invoke(&mut body, &lazy, user)?;
+            body.return_value(&descriptor);
+        }
+        None => crate::class::delegate_value(&mut body, line, &descriptor, None),
+    }
     let end = body.new_label();
     body.mark(end);
     let generic =
@@ -850,6 +860,86 @@ pub fn delegate_getter<'a>(
         name: function.name.clone(),
         descriptor: format!("({lazy}){descriptor}"),
         signature,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(body.finish(end)),
+    })
+}
+
+/// Pushes the arguments of a user delegate's accessor after the delegate: `null` as `thisRef`, then
+/// `$$delegatedProperties[index]` (`getstatic`, `iconst`, `aaload`). The caller loads the value of a `setValue`
+/// and then calls `user_delegate_invoke`.
+fn user_delegate_load(body: &mut Code<'_>, facade: &str, user: &LocalAccessor<'_>) {
+    body.op(op::ACONST_NULL);
+    body.insn(Insn::Field(
+        op::GETSTATIC,
+        facade.to_owned(),
+        "$$delegatedProperties".to_owned(),
+        "[Lkotlin/reflect/KProperty;".to_owned(),
+    ));
+    body.push_int(user.index as i32);
+    body.op(op::AALOAD);
+}
+
+/// The accessor's `invokevirtual` on the delegate's class (`delegate`, a descriptor), with the erased descriptor
+/// of the accessor (`(Ljava/lang/Object;Lkotlin/reflect/KProperty;)I` for `getValue`).
+fn user_delegate_invoke(
+    body: &mut Code<'_>,
+    delegate: &str,
+    user: &LocalAccessor<'_>,
+) -> Result<(), String> {
+    let mut parameters = String::new();
+    for parameter in &user.accessor.params {
+        parameters.push_str(&code::descriptor(&parameter.ty)?);
+    }
+    let returned = code::descriptor(&user.accessor.return_type)?;
+    body.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        delegate[1..delegate.len() - 1].to_owned(),
+        user.accessor.name.clone(),
+        format!("({parameters}){returned}"),
+        false,
+    ));
+    Ok(())
+}
+
+/// The setter of a local delegated `var` (row 15u35a1): a private static method of the facade that takes the
+/// hidden `name$delegate` and the value (`<set-?>`), and calls the user delegate's `setValue` with
+/// `$$delegatedProperties[index]` as the property (derived from kotlinc output, probe `v`: `main$lambda$1(D, I)V`).
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LocalDelegatedPropertiesLowering.kt
+pub fn delegate_setter<'a>(
+    code: &mut Code<'a>,
+    function: &FunctionSymbol<'a>,
+    line: u32,
+    user: &LocalAccessor<'a>,
+) -> Result<MethodNode, String> {
+    let mut body = Code::default();
+    body.owner = code.owner.clone();
+    let start = body.new_label();
+    body.mark(start);
+    let delegate = &function.params[0];
+    let delegate_descriptor = code::descriptor(&delegate.ty)?;
+    let value = &function.params[1];
+    let value_descriptor = code::descriptor(&value.ty)?;
+    body.anonymous_parameter(&delegate.name, &delegate_descriptor, start);
+    let slot = body.anonymous_parameter(&value.name, &value_descriptor, start);
+    body.line(line);
+    body.insn(Insn::Var(op::ALOAD, 0));
+    user_delegate_load(&mut body, &code.owner, user);
+    body.load(&value_descriptor, slot);
+    user_delegate_invoke(&mut body, &delegate_descriptor, user)?;
+    body.return_value("V");
+    let end = body.new_label();
+    body.mark(end);
+    Ok(MethodNode {
+        access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+        name: function.name.clone(),
+        descriptor: format!("({delegate_descriptor}{value_descriptor})V"),
+        signature: None,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
