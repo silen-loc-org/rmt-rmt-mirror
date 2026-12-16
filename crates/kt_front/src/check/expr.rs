@@ -5018,6 +5018,67 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                 }
             }
+            // A constructor of an inner class of the receiver's class is a reference bound to the receiver
+            // (`o::In` for `Outer(2)::In`): the receiver is its outer instance. Derived from kotlinc output
+            // (fixture `inner15u20h`: `MainKt$main$g$1` is a bound `FunctionReferenceImpl`).
+            if candidates.is_empty()
+                && let Some(outer) = bound.as_deref().cloned()
+                && let Some(constructor) = self
+                    .inner_constructors(&outer, name)?
+                    .into_iter()
+                    .map(|candidate| candidate.function)
+                    .find(|c| match &expected_parts {
+                        Some((_, params, _)) => c.params.len() == params.len(),
+                        None => true,
+                    })
+            {
+                let Some(outer_id) = outer.ty().class_id().cloned() else {
+                    unreachable!("an inner class has an outer class");
+                };
+                let inner_id = outer_id.nested(name);
+                let class_type = match self.session.class(&inner_id)? {
+                    Some(class) => Type::class(
+                        inner_id.clone(),
+                        class
+                            .type_params
+                            .iter()
+                            .map(|p| TypeArg::Type(Variance::Invariant, Type::param(*p)))
+                            .collect(),
+                    ),
+                    None => Type::simple(inner_id.clone()),
+                };
+                let mut substitution = HashMap::new();
+                if let Some((_, expected_params, expected_return)) = &expected_parts {
+                    bind_type_parameters(&class_type, expected_return, &mut substitution);
+                    for (parameter, expected) in constructor.params.iter().zip(expected_params) {
+                        bind_type_parameters(&parameter.ty, expected, &mut substitution);
+                    }
+                }
+                let mut args: Vec<TypeArg> = constructor
+                    .params
+                    .iter()
+                    .map(|p| TypeArg::Type(Variance::Invariant, substitute(&p.ty, &substitution)))
+                    .collect();
+                let arity = args.len();
+                args.push(TypeArg::Type(
+                    Variance::Invariant,
+                    substitute(&class_type, &substitution),
+                ));
+                let ty = Type::class(
+                    ClassId::new("kotlin.reflect", format!("KFunction{arity}")),
+                    args,
+                );
+                return Ok(Expr::CallableReference {
+                    target: crate::fir::CallableTarget::Constructor(constructor),
+                    bound: Some(Box::new(outer)),
+                    ty,
+                    line,
+                    local_number: 0,
+                    local_path: String::new(),
+                    sam: None,
+                    via_function: false,
+                });
+            }
         } else {
             for scope in self.scopes.iter().rev() {
                 if let Some(found) = scope.functions.get(name) {
@@ -5103,6 +5164,37 @@ impl<'s, 'a> Checker<'s, 'a> {
                     })
                     .cloned();
                 if let Some(constructor) = constructor {
+                    // An inner class's constructor is bound to the implicit receiver of its outer class (`::In`
+                    // inside `Outer` is `this::In`). Derived from kotlinc output (fixture `inner15u20h`: the
+                    // reference in `Outer` gives `this` as the outer instance, as the sweep program `s15u20h` runs).
+                    let bound_outer = if class.is_inner {
+                        let outer_relative = id
+                            .relative
+                            .rsplit_once('.')
+                            .map(|(outer, _)| outer.to_owned())
+                            .unwrap_or_default();
+                        let outer_id = ClassId::new(id.package.clone(), outer_relative);
+                        let receiver = self
+                            .implicit_receivers()
+                            .into_iter()
+                            .map(|(_, receiver)| receiver)
+                            .find(|receiver| receiver.ty.class_id() == Some(&outer_id));
+                        match receiver {
+                            Some(receiver) => Some(Box::new(self.receiver_expr(&receiver, line))),
+                            None => {
+                                self.error(
+                                    line,
+                                    format!(
+                                        "`{name}`: an inner class needs an instance of `{}` (row 15u20h)",
+                                        outer_id.relative
+                                    ),
+                                );
+                                return Ok(Checker::error_expr(line));
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let used = wanted.unwrap_or(constructor.params.len());
                     // The class's type parameters are those of the expected function type, where
                     // it has them (`xs.let(::PriorityList)` with `xs: List<Weighted<T>>` is a
@@ -5134,7 +5226,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     );
                     return Ok(Expr::CallableReference {
                         target: crate::fir::CallableTarget::Constructor(constructor),
-                        bound: None,
+                        bound: bound_outer,
                         ty,
                         line,
                         local_number: 0,

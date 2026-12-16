@@ -299,7 +299,7 @@ impl<'s, 'a> Checker<'s, 'a> {
 
     /// The constructors of the inner class `name` of the outer instance `outer`, as candidates that
     /// take `outer` (`Outer(4).In()`).
-    fn inner_constructors(
+    pub(super) fn inner_constructors(
         &mut self,
         outer: &Expr<'a>,
         name: &str,

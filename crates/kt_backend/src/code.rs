@@ -8593,8 +8593,9 @@ fn expression_inner<'a>(
             let class = class_internal_name(target)?;
             // A mutable collection is tested with `TypeIntrinsics.isMutableX` and cast to its erased `java/util` type
             // (derived from kotlinc output, probe `target/probe-15u42a6b3baabaaaa/p1`: `x as? MutableList<Int>` on a
-            // parameter is `isMutableList; ifeq; aload; checkcast java/util/List; goto; aconst_null`; the Kotlin source
-            // was not consulted). The cast is left out when the operand already has the erased type (a `List` value).
+            // parameter is `isMutableList; ifeq; aload; checkcast java/util/List; goto; aconst_null`). The cast is left
+            // out when the operand already has the erased type (a `List` value).
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/intrinsics/TypeIntrinsics.kt:instanceOf
             let kotlin_class = match target {
                 Type::Class { id, .. } => Some(id.internal_name()),
                 _ => None,
@@ -8622,14 +8623,34 @@ fn expression_inner<'a>(
                     format!("({OBJECT_DESCRIPTOR})Z"),
                     false,
                 )),
-                None => code.insn(Insn::Type(op::INSTANCEOF, class.clone())),
+                // A function type is tested with its arity: `iconst_<arity>; TypeIntrinsics.isFunctionOfArity`.
+                // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/intrinsics/TypeIntrinsics.kt:instanceOf
+                None => match function_type_arity(target) {
+                    Some(arity) => {
+                        code.push_int(arity);
+                        code.insn(Insn::Method(
+                            op::INVOKESTATIC,
+                            "kotlin/jvm/internal/TypeIntrinsics".to_owned(),
+                            "isFunctionOfArity".to_owned(),
+                            format!("({OBJECT_DESCRIPTOR}I)Z"),
+                            false,
+                        ));
+                    }
+                    _ => code.insn(Insn::Type(op::INSTANCEOF, class.clone())),
+                },
             }
             code.insn(Insn::Jump(op::IFEQ, null));
             push_safe_operand(code, facades, operand, &temporary)?;
             let erased = mutable.map(|(_, erased)| format!("L{erased};"));
-            let operand_is_erased = erased
-                .as_ref()
-                .is_some_and(|erased| descriptor(&operand.ty()).is_ok_and(|d| d == *erased));
+            // A function type operand that is declared as the same function type gets no `checkcast` (derived from kotlinc
+            // output, probe `c3` `g1`: `f as? F` with `f: F` is `isFunctionOfArity; ifeq; aload_0; goto`). A smart cast
+            // does not count: the declared type is read.
+            let declared_function = function_type_arity(target).is_some()
+                && descriptor(&unwrap_smart_cast(operand).ty()).is_ok_and(|d| d == format!("L{class};"));
+            let operand_is_erased = declared_function
+                || erased
+                    .as_ref()
+                    .is_some_and(|erased| descriptor(&operand.ty()).is_ok_and(|d| d == *erased));
             if !operand_is_erased {
                 let cast = mutable.map_or(class, |(_, erased)| erased.to_owned());
                 code.insn(Insn::Type(op::CHECKCAST, cast));
@@ -8679,8 +8700,11 @@ fn expression_inner<'a>(
             expression(code, facades, operand)?;
             // A non-null cast of a nullable or platform-typed value checks it first, as the generic cast does
             // (derived from kotlinc output, sweep `c09`: `aload; ldc "null cannot be cast to non-null type
-            // kotlin.collections.MutableList<kotlin.Int>"; checkNotNull; aload; asMutableList`; the Kotlin source was
-            // not consulted). A local read in place is loaded again after the check, any other value is duplicated.
+            // kotlin.collections.MutableList<kotlin.Int>"; checkNotNull; aload; asMutableList`). A local read in place
+            // is loaded again after the check, any other value is duplicated.
+            // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/TypeOperatorLowering.kt:lowerCast
+            // (the null check), compiler/backend/src/org/jetbrains/kotlin/codegen/intrinsics/TypeIntrinsics.kt:checkcast
+            // (`asMutableList`)
             let operand_nullable = !matches!(operand.as_ref(), Expr::GetLocal { .. } | Expr::This { .. })
                 || matches!(operand.ty(), Type::Flexible(..))
                 || is_nullable(&operand.ty());
@@ -8962,7 +8986,22 @@ fn expression_inner<'a>(
                     code.insn(Insn::Var(op::ALOAD, slot));
                 }
             }
-            if pushed != wanted {
+            // A cast to a function type is first checked for its arity, even of a value already of that type:
+            // `iconst_<arity>; TypeIntrinsics.beforeCheckcastToFunctionOfArity; checkcast FunctionN` (an `as?` is
+            // tested by `instanceOf` first and then cast plainly, `safe`).
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/intrinsics/TypeIntrinsics.kt:checkcast
+            let function_arity = function_type_arity(target);
+            if pushed != wanted || function_arity.is_some() {
+                if let Some(arity) = function_arity {
+                    code.push_int(arity);
+                    code.insn(Insn::Method(
+                        op::INVOKESTATIC,
+                        "kotlin/jvm/internal/TypeIntrinsics".to_owned(),
+                        "beforeCheckcastToFunctionOfArity".to_owned(),
+                        format!("({OBJECT_DESCRIPTOR}I){OBJECT_DESCRIPTOR}"),
+                        false,
+                    ));
+                }
                 // An array's internal name is its descriptor (`[Ljava/lang/Object;`).
                 let internal = if wanted.starts_with('[') {
                     wanted.clone()
@@ -9355,6 +9394,31 @@ fn expression_inner<'a>(
             code.reference_number = (*local_number != 0).then_some(*local_number);
             code.reference_path = local_path.clone();
             let res = crate::reference::reference_instance(code, facades, function, ty, *line);
+            code.reference_number = None;
+            code.reference_path.clear();
+            res
+        }
+        // A constructor of an inner class bound to its outer instance (`Outer(2)::In`), a synthetic class
+        // whose `invoke` makes the object with the bound receiver (row 15u20h).
+        Expr::CallableReference {
+            target: kt_front::fir::CallableTarget::Constructor(constructor),
+            bound: Some(receiver),
+            ty,
+            line,
+            local_number,
+            local_path,
+                ..
+        } => {
+            code.reference_number = (*local_number != 0).then_some(*local_number);
+            code.reference_path = local_path.clone();
+            let res = crate::reference::bound_constructor_reference_instance(
+                code,
+                facades,
+                constructor,
+                ty,
+                receiver,
+                *line,
+            );
             code.reference_number = None;
             code.reference_path.clear();
             res
@@ -26718,6 +26782,17 @@ fn boxed_platform_elvis(expr: &Expr<'_>) -> bool {
         && descriptor(&expr.ty()).is_ok_and(|wanted| !wanted.starts_with('L') && wanted != "V")
 }
 
+/// The arity `N` of a standard function type `FunctionN` (`(Double, Double) -> Double` is `2`).
+fn function_type_arity(ty: &Type) -> Option<i32> {
+    if !crate::lambda::is_function_type(ty) {
+        return None;
+    }
+    let Type::Class { id, .. } = ty else {
+        return None;
+    };
+    id.relative.strip_prefix("Function")?.parse::<i32>().ok()
+}
+
 fn class_internal_name(ty: &Type) -> Result<String, String> {
     // A primitive type is tested as its wrapper: `x is Int` is `instanceof java/lang/Integer` (derived
     // from kotlinc output: `when (x) { is Int -> .. }` over an `Any` in fixture isprim15u9).
@@ -31221,6 +31296,21 @@ fn statement_after<'a>(
                     code.check_platform_load = code.types.get(id).is_some_and(|ty| {
                         !matches!(ty, Type::Flexible(..)) && descriptor(ty).is_ok_and(|d| d == "I")
                     }) && matches!(unwrap_smart_cast(value), Expr::GetLocal { id: read, .. } if code.platform_parameters.contains(read));
+                    // A primitive `apply`/`with` stored in a reference local (`val r: Any = 7.apply { }`) is boxed
+                    // twice by this lowering (a VerifyError or a wrong box); not lowered (row 15u22c6c).
+                    if let Expr::Call { function, .. } = value
+                        && function.flags.inline
+                        && matches!(function.name.as_str(), "apply" | "with")
+                        && code.types.get(id).is_some_and(|declared| {
+                            descriptor(declared).is_ok_and(|d| d.starts_with('L'))
+                        })
+                        && descriptor(&value.ty()).is_ok_and(|d| !d.starts_with(['L', '[']))
+                    {
+                        return Err(format!(
+                            "a primitive `{}` stored in a reference local is not lowered yet (row 15u22c6c)",
+                            function.name
+                        ));
+                    }
                     code.local_initializer = code.stored_expansion;
                     code.chain_inline_receiver = chain_on_inline(value);
                     code.return_value_at = std::ptr::from_ref::<Expr<'_>>(value) as usize;
@@ -35143,19 +35233,49 @@ fn with_index_progression_shape(
     let Bound::Expr(last) = &progression.last else {
         return false;
     };
-    let Some(last) = constant_int_in(last, Some(facades)) else {
+    let Some(first) = progression.first else {
         return false;
     };
-    progression.elem == "I"
-        && progression.value.is_none()
-        && progression.first.is_some()
-        && match progression.kind {
+    if progression.elem != "I" || progression.value.is_some() || destructured.is_empty() {
+        return false;
+    }
+    match constant_int_in(last, Some(facades)) {
+        Some(last) => match progression.kind {
             Kind::Up => last != i32::MAX,
             Kind::Until => true,
             Kind::Down => last != i32::MIN,
+            // `first..last step c` and `first downTo last step c`: the last element is `getProgressionLastElement`,
+            // which cannot overflow, so any constant last is accepted. A first is read again, as in `progression_loop`,
+            // so it is a constant or a local.
+            Kind::Step(by) => by != 0 && stable_bound(facades, first),
             _ => false,
+        },
+        // `first..last` with `last` a local plus a constant (`n..n + 2`, probe `nc`): the last is stored in a temporary
+        // after the counter. Derived from kotlinc output. A local `last` (`n..m`) is ordered differently (refused).
+        None => {
+            progression.kind == Kind::Up
+                && stable_bound(facades, first)
+                && local_plus_constant(facades, last)
         }
-        && !destructured.is_empty()
+    }
+}
+
+/// `local + c` on an `Int` local with a constant `c`: the shape of a non-constant last that `with_index_progression_loop`
+/// stores in a temporary (`n..n + 2`).
+fn local_plus_constant(facades: &Module<'_>, expr: &Expr<'_>) -> bool {
+    let Expr::Call {
+        function,
+        dispatch: Some(receiver),
+        args,
+        ..
+    } = expr
+    else {
+        return false;
+    };
+    matches!(&function.owner, Owner::Class(class) if class.internal_name() == "kotlin/Int")
+        && function.name == "plus"
+        && matches!(receiver.as_ref(), Expr::GetLocal { .. })
+        && matches!(args.as_slice(), [Argument::Value(amount)] if constant_int_in(amount, Some(facades)).is_some())
 }
 
 /// `for ((i, v) in (a..b).withIndex())` over an `Int` progression with a constant last, as kotlinc lowers it: the
@@ -35201,16 +35321,19 @@ fn with_index_progression_loop<'a>(
                 .to_owned(),
         );
     };
-    let Bound::Expr(last) = &progression.last else {
-        unreachable!("a constant last is checked by with_index_progression_shape")
+    let Bound::Expr(last_expr) = &progression.last else {
+        unreachable!("a last is checked by with_index_progression_shape")
     };
-    let last = constant_int_in(last, Some(facades))
-        .expect("a constant last is checked by with_index_progression_shape");
+    // A non-constant last (`n..n + 2`) is the stepped form with step 1: its value is stored in a temporary.
+    let constant_last = constant_int_in(last_expr, Some(facades));
     // `downTo` tests `last - 1 >= counter` at the head (`iconst_2; iload_0; if_icmpge`), the others `counter >= bound`.
-    let (bound, step) = match progression.kind {
-        Kind::Up => (last + 1, 1),
-        Kind::Until => (last, 1),
-        _ => (last - 1, -1),
+    let (bound, step) = match (progression.kind, constant_last) {
+        (Kind::Up, Some(last)) => (last + 1, 1),
+        (Kind::Until, Some(last)) => (last, 1),
+        (Kind::Step(by), Some(last)) => (last, by),
+        (Kind::Down, Some(last)) => (last - 1, -1),
+        (Kind::Up, None) => (0, 1),
+        _ => unreachable!("a last is checked by with_index_progression_shape"),
     };
     let Some(first) = progression.first else {
         unreachable!("a first is checked by with_index_progression_shape")
@@ -35225,6 +35348,40 @@ fn with_index_progression_loop<'a>(
     }
     let counter = code.temporary("I");
     code.store("I", counter);
+    // A `step` progression's bound is `getProgressionLastElement(first, last, step)` in a temporary (slot 1). The first
+    // is evaluated again, as `progression_loop` does (probe `step.kt`: `iconst_1; bipush 9; iconst_3; invokestatic;
+    // istore_1`).
+    // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/StepHandler.kt:StepHandler
+    let stepped_bound = match (progression.kind, constant_last) {
+        (Kind::Step(by), Some(last)) => {
+            expression(code, facades, first)?;
+            code.push_int(last);
+            code.push_int(by);
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/internal/ProgressionUtilKt".to_owned(),
+                "getProgressionLastElement".to_owned(),
+                "(III)I".to_owned(),
+                false,
+            ));
+            let slot = code.temporary("I");
+            code.store("I", slot);
+            Some(slot)
+        }
+        (Kind::Up, None) => {
+            // `n..n + 2`: the last is evaluated after the counter and stored (probe `nc`: `iload_0; iconst_2; iadd; istore_2`).
+            if expression(code, facades, last_expr)? != "I" {
+                return Err(
+                    "a for loop over a progression of another type is not lowered yet (row 15r45c1)"
+                        .to_owned(),
+                );
+            }
+            let slot = code.temporary("I");
+            code.store("I", slot);
+            Some(slot)
+        }
+        _ => None,
+    };
     let index = code.temporary("I");
     code.push_int(0);
     code.store("I", index);
@@ -35232,14 +35389,27 @@ fn with_index_progression_loop<'a>(
     let increment = code.new_label();
     let head = code.here();
     code.set_loop(loop_key, increment, finish);
-    if step > 0 {
+    if let Some(bound_slot) = stepped_bound {
+        // `counter > bound` for an ascending step, `bound > counter` for `downTo` (`progression_loop`).
+        if step > 0 {
+            code.load("I", counter);
+            code.load("I", bound_slot);
+        } else {
+            code.load("I", bound_slot);
+            code.load("I", counter);
+        }
+        compare_and_jump(code, "I", op::IF_ICMPGT, finish);
+    } else if step > 0 {
         code.load("I", counter);
         code.push_int(bound);
+        compare_and_jump(code, "I", op::IF_ICMPGE, finish);
     } else {
         code.push_int(bound);
         code.load("I", counter);
+        compare_and_jump(code, "I", op::IF_ICMPGE, finish);
     }
-    compare_and_jump(code, "I", op::IF_ICMPGE, finish);
+    // A stepped loop goes back to the body after the head test (`progression_loop`), the others to the head.
+    let body_start = code.here();
     let inner = code.open_scope();
     // `val i = index`, then `index++`.
     code.load("I", index);
@@ -35251,20 +35421,35 @@ fn with_index_progression_loop<'a>(
     code.push_int(1);
     code.op(op::IADD);
     code.store("I", index);
-    // `val v = counter`.
+    // `val v = counter`. The stepped loop's exit test reads `v` (`iload 4; iload_1; if_icmpeq`), so its slot is kept.
     code.load("I", counter);
-    let slot = code.next_slot();
-    code.store("I", slot);
+    let element_slot = code.next_slot();
+    code.store("I", element_slot);
     let start = code.here();
     code.declare(element_id, "I", start, false);
     branch(code, facades, body)?;
     let end = code.new_label();
     code.mark(end);
-    code.close_scope(inner, end);
+    if stepped_bound.is_some() {
+        // The stepped loop's exit test reads `v`, so `v` stays in scope to the loop's end; `i` ends with the body.
+        // Derived from kotlinc output (LocalVariableTable of `windxstep15u11a3b`: `i` ends at the increment, `v` at the finish).
+        code.close_scope_split(inner, end, finish, &[i32::from(element_slot)]);
+    } else {
+        code.close_scope(inner, end);
+    }
     code.mark(increment);
     code.line_mark_again(line);
-    step_counter(code, "I", counter, step);
-    code.insn(Insn::Jump(op::GOTO, head));
+    if let Some(bound_slot) = stepped_bound {
+        // `v == bound` exits before the step (`progression_loop`), then the back jump skips the head test.
+        code.load("I", element_slot);
+        code.load("I", bound_slot);
+        compare_and_jump(code, "I", op::IF_ICMPEQ, finish);
+        step_counter(code, "I", counter, step);
+        code.insn(Insn::Jump(op::GOTO, body_start));
+    } else {
+        step_counter(code, "I", counter, step);
+        code.insn(Insn::Jump(op::GOTO, head));
+    }
     code.mark(finish);
     code.close_scope(scope, finish);
     Ok(())

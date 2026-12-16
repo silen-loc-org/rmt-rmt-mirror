@@ -5782,6 +5782,46 @@ fn expand_call<'a>(
             );
         }
     }
+    // A primitive receiver of `with` is lowered for a constant or an arithmetic argument (probes `target/probe-15u22c6/g3`:
+    // identical). A plain local or parameter as the argument differs only in the line table: kotlinc's line of the
+    // inlined parameter's store is the store, not the load (row 15u22c6b). Other arguments are not measured.
+    let with_plain_argument = function.name == "with"
+        && matches!(passed.first(), Some(Passed::Value(value))
+            if code::descriptor(&value.ty()).is_ok_and(|d| !d.starts_with(['L', '['])))
+        && !matches!(passed.first(), Some(Passed::Value(value))
+            if matches!(value, Expr::Const { .. })
+                || matches!(value, Expr::Call { function: op, .. }
+                    if matches!(op.name.as_str(), "plus" | "minus" | "times" | "div" | "rem")));
+    if with_plain_argument {
+        return Err(
+            "a primitive argument of `with` other than a constant or arithmetic is not lowered yet (row 15u22c6b)".to_owned(),
+        );
+    }
+    // A `Long` or `Double` argument of `with` keeps its second slot after the call: the next inline call's marker
+    // is one slot further than kotlinc's (probes `target/probe-15u22c6/bis3`, `m1`-`m3`; `let` does not). Not lowered
+    // (row 15u22c6d).
+    if function.name == "with"
+        && matches!(passed.first(), Some(Passed::Value(value))
+            if matches!(code::descriptor(&value.ty()).as_deref(), Ok("J" | "D")))
+    {
+        return Err(
+            "a `Long` or `Double` primitive argument of `with` is not lowered yet (row 15u22c6d)"
+                .to_owned(),
+        );
+    }
+    // `apply` on a `Long` or `Double` receiver: as a statement kotlinc boxes the receiver and reads it back for the
+    // discarded result (`lload; pop2` after the body), and in any position the wide receiver's slot is not freed for the
+    // next inline call (`println(2.5.apply { })` then `y.apply { }`: a stack error). Not lowered (row 15u22c6a).
+    // `Int` and `Char` receivers are identical in every position (probe grid `target/probe-15u22c6/g2`).
+    if function.name == "apply"
+        && function.flags.inline
+        && matches!(receiver, Some(r) if matches!(code::descriptor(&r.ty()).as_deref(), Ok("J" | "D")))
+    {
+        return Err(
+            "a `Long` or `Double` primitive receiver of `apply` is not lowered yet (row 15u22c6a)"
+                .to_owned(),
+        );
+    }
     // Stored unboxed (not in place), a `Long` or `Double` receiver takes two slots where the library's
     // `Object` takes one (`v.let { it + 1 }` on a `Long`: the marker follows `it` in slots 2 and 3).
     let wide_let_receiver = primitive_let_receiver
@@ -10441,7 +10481,7 @@ fn inline_lambda_body<'a>(
     // `primitive_let_receiver`); other inline functions with a primitive receiver are refused (row 15u22c6).
     if descriptors.iter().any(|d| !d.starts_with('L'))
         && lambda.receiver.is_some()
-        && callee != "run"
+        && !matches!(callee, "run" | "with" | "apply")
     {
         return Err(
             "a primitive receiver of an inlined lambda is not lowered yet (row 15u22c6)".to_owned(),

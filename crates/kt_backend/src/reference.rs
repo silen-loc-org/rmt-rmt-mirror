@@ -1206,6 +1206,19 @@ pub fn constructor_reference_instance<'a>(
     reference_value_of(code, facades, constructor, ty, line, None, true)
 }
 
+/// The value of a reference to a constructor of an inner class bound to its outer instance
+/// (`Outer(2)::In`): the synthetic class keeps the outer instance in its `receiver` field.
+pub fn bound_constructor_reference_instance<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    constructor: &Rc<FunctionSymbol<'a>>,
+    ty: &Type,
+    receiver: &kt_front::fir::Expr<'a>,
+    line: u32,
+) -> Result<String, String> {
+    reference_value_of(code, facades, constructor, ty, line, Some(receiver), true)
+}
+
 fn reference_value<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -1365,7 +1378,11 @@ fn reference_value_of<'a>(
             // `CredentialsProvider : () -> T?`) targets the receiver's class, unless the member
             // is private to its declaring class.
             let target = match bound {
-                Some(receiver) if function.visibility != kt_front::symbols::Visibility::Private => {
+                // A constructor is made of its own class, whatever its bound receiver is.
+                Some(receiver)
+                    if !constructor
+                        && function.visibility != kt_front::symbols::Visibility::Private =>
+                {
                     match receiver.ty() {
                         Type::Class { id, .. } => id,
                         _ => declaring.clone(),
@@ -1385,6 +1402,19 @@ fn reference_value_of<'a>(
     let member_descriptor = match &local {
         Some((_, _, descriptor)) => descriptor.clone(),
         None => code::function_descriptor(function)?,
+    };
+    // An inner class's constructor takes its outer instance first (`<init>(LOuter;I)V`), as the reference
+    // names it. Derived from kotlinc output (fixture `bound15u20h`: `FunctionReferenceImpl.<init>` gets
+    // `"<init>(LOuter;I)V"`).
+    let member_descriptor = match &function.owner {
+        Owner::Class(id) if constructor && facades.is_inner(&id.internal_name()) => {
+            format!(
+                "(L{};{}",
+                code::outer_class_name(id)?,
+                &member_descriptor[1..]
+            )
+        }
+        _ => member_descriptor,
     };
     // A constructor's JVM descriptor returns `void`, whatever the type of the object it makes.
     let member_descriptor = if constructor {
@@ -2241,10 +2271,17 @@ fn reference_class<'a>(
                 ));
             }
         }
+        // A bound constructor of an inner class: its outer instance is read into a temporary before the `new`
+        // (derived from kotlinc output, fixture `bound15u20h`: `aload_0; getfield; checkcast Outer; astore_2;
+        // new In; dup; aload_2; iload_1; invokespecial In.<init>(LOuter;I)V`).
+        let inner_bound = class.bound
+            && class.constructor
+            && value_constructor.is_none()
+            && matches!(&function.owner, Owner::Class(id) if facades.is_inner(&id.internal_name()));
         if !class.bound {
             invoke.line(class.line);
         }
-        if class.constructor && value_constructor.is_none() {
+        if class.constructor && value_constructor.is_none() && !inner_bound {
             invoke.insn(Insn::Type(op::NEW, class.owner.to_owned()));
             invoke.op(op::DUP);
         }
@@ -2276,11 +2313,23 @@ fn reference_class<'a>(
                     (Owner::Package { .. }, Some(Type::Class { id, .. })) => {
                         code::jvm_name(&id.internal_name())
                     }
+                    // A bound inner constructor's receiver is its outer instance.
+                    (Owner::Class(id), None) if class.constructor => code::outer_class_name(id)?,
                     _ => class.owner.to_owned(),
                 };
-                invoke.insn(Insn::Type(op::CHECKCAST, receiver_class));
+                invoke.insn(Insn::Type(op::CHECKCAST, receiver_class.clone()));
+                if inner_bound {
+                    let slot = invoke.temporary(&format!("L{receiver_class};"));
+                    invoke.insn(Insn::Var(op::ASTORE, i32::from(slot)));
+                    invoke.line(class.line);
+                    invoke.insn(Insn::Type(op::NEW, class.owner.to_owned()));
+                    invoke.op(op::DUP);
+                    invoke.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+                }
             }
-            invoke.line(class.line);
+            if !inner_bound {
+                invoke.line(class.line);
+            }
         }
         // A local function's captured values are read from the fields, before the parameters (`aload_0;
         // getfield $cache`, derived from kotlinc output, probe `a`).
