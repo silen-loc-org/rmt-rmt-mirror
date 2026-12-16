@@ -1352,7 +1352,12 @@ fn reference_value_of<'a>(
     };
     // The function type takes the receiver, then the first parameters, unless the reference is bound
     // to its receiver; the rest must have defaults.
-    let provided = if bound.is_some() || constructor || is_static {
+    // An unbound inner constructor takes its outer instance as its first parameter, as an unbound member
+    // does, so it passes one parameter fewer than the function type has (fixture `inner15u20h`).
+    let inner_unbound = constructor
+        && bound.is_none()
+        && matches!(&function.owner, Owner::Class(id) if facades.is_inner(&id.internal_name()));
+    let provided = if bound.is_some() || (constructor && !inner_unbound) || is_static {
         params.len()
     } else {
         params.len().saturating_sub(1)
@@ -1952,8 +1957,19 @@ fn reference_class<'a>(
         None
     };
     // The parameters of `invoke`: the receiver, then the parameters that the function type passes.
-    let mut parameters = if class.bound || class.constructor || class.is_static {
+    // An unbound inner constructor takes its outer instance first, as `invoke(LOuter;I)` (fixture `inner15u20h`:
+    // `aload_1; ldc "p0"; checkNotNullParameter`, then `new In; dup; aload_1; iload_2; invokespecial`).
+    let inner_unbound = class.constructor
+        && !class.bound
+        && matches!(&function.owner, Owner::Class(id) if facades.is_inner(&id.internal_name()));
+    let mut parameters = if class.bound || (class.constructor && !inner_unbound) || class.is_static
+    {
         Vec::new()
+    } else if inner_unbound {
+        let Owner::Class(id) = &function.owner else {
+            unreachable!("an inner constructor is a class member");
+        };
+        vec![(format!("L{};", code::outer_class_name(id)?), true)]
     } else if let Some(underlying) = &value_receiver {
         vec![(underlying.clone(), false)]
     } else if let Some((_, prim_desc)) = primitive_receiver {
@@ -1966,7 +1982,8 @@ fn reference_class<'a>(
         .enumerate()
         .map(|(index, _)| (index == 0 && value_receiver.is_some()).then(|| class.owner.to_owned()))
         .collect();
-    let skipped = usize::from(!class.bound && !class.constructor && !class.is_static);
+    let skipped =
+        usize::from(inner_unbound || (!class.bound && !class.constructor && !class.is_static));
     // A body's parameters are the function type's, the receiver among them.
     if let Some(lambda) = class.body {
         let (types, _) = function_types(&lambda.ty)?;

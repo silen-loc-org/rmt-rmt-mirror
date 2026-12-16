@@ -469,13 +469,15 @@ pub enum Expr<'a> {
         /// passed to the constructor after the captured values, in order.
         super_params: Vec<(LocalId, Type)>,
     },
-    /// `x++`, `--x`: the variable or property, the `inc`/`dec` function, and whether it is a prefix.
+    /// `x++`, `--x`: the variable or property, the `inc`/`dec` function, and whether it is a prefix. A local
+    /// delegated `var` (`var x by D()`) has a getter call as its target, and `setter` is its setter (row 15u35a1c).
     IncDec {
         target: Box<Expr<'a>>,
         function: Rc<FunctionSymbol<'a>>,
         prefix: bool,
         ty: Type,
         line: u32,
+        setter: Option<Rc<FunctionSymbol<'a>>>,
     },
 }
 

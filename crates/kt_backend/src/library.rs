@@ -5752,6 +5752,14 @@ fn expand_call<'a>(
             "a primitive `also` as the receiver of `let` in this position is not lowered yet (row 15u36o2c1)".to_owned(),
         );
     }
+    // `apply` on a `Long` or `Double` receiver: the receiver is stored unboxed in its wide slot, as `let` and `also`
+    // store theirs (derived from kotlinc output, probes `t19`, `t21`: a later `Int` local reuses the slot of a boxed
+    // receiver, and the box removal then fails). The body's receiver copy is then loaded as `lload`/`dload`.
+    let receiver_is_long =
+        matches!(receiver, Some(r) if code::descriptor(&r.ty()).as_deref() == Ok("J"));
+    let wide_apply_receiver = function.name == "apply"
+        && function.flags.inline
+        && matches!(receiver, Some(r) if matches!(code::descriptor(&r.ty()).as_deref(), Ok("J" | "D")));
     // A `run` on a primitive lowered in place (the receiver goes into the lambda's slot). Byte-identical with
     // kotlinc only in a statement or a `val` initializer, measured on a grid of receiver x body x position
     // (row 15u22c5): a `Unit` result in a `val` differs, and so does a bare `this` as a statement, which kotlinc
@@ -5809,22 +5817,9 @@ fn expand_call<'a>(
                 .to_owned(),
         );
     }
-    // `apply` on a `Long` or `Double` receiver: as a statement kotlinc boxes the receiver and reads it back for the
-    // discarded result (`lload; pop2` after the body), and in any position the wide receiver's slot is not freed for the
-    // next inline call (`println(2.5.apply { })` then `y.apply { }`: a stack error). Not lowered (row 15u22c6a).
-    // `Int` and `Char` receivers are identical in every position (probe grid `target/probe-15u22c6/g2`).
-    if function.name == "apply"
-        && function.flags.inline
-        && matches!(receiver, Some(r) if matches!(code::descriptor(&r.ty()).as_deref(), Ok("J" | "D")))
-    {
-        return Err(
-            "a `Long` or `Double` primitive receiver of `apply` is not lowered yet (row 15u22c6a)"
-                .to_owned(),
-        );
-    }
     // Stored unboxed (not in place), a `Long` or `Double` receiver takes two slots where the library's
     // `Object` takes one (`v.let { it + 1 }` on a `Long`: the marker follows `it` in slots 2 and 3).
-    let wide_let_receiver = primitive_let_receiver
+    let wide_let_receiver = (primitive_let_receiver || wide_apply_receiver)
         && !in_place
         && matches!(passed.last(), Some(Passed::Lambda(lambda))
             if lambda::function_types(&lambda.ty)
@@ -6556,7 +6551,10 @@ fn expand_call<'a>(
                 // The primitive receiver of an inline `let` is not boxed: it goes straight into the
                 // lambda's parameter (kotlinc's `x.let { it * 2 }` on an `Int` is `iload_0; istore_1`;
                 // derived from kotlinc output).
-                if primitive_let_receiver && index == 0 && !pushed.starts_with(['L', '[']) {
+                if (primitive_let_receiver || wide_apply_receiver)
+                    && index == 0
+                    && !pushed.starts_with(['L', '['])
+                {
                     pushed
                 } else if erasure == OBJECT
                     && (index > 0 || receiver.is_none() && function.name != "with")
@@ -7377,8 +7375,7 @@ fn expand_call<'a>(
     // A primitive `also` keeps its receiver in its primitive slot: the body's loads of the receiver (the `it` copy,
     // and the value it returns) are `iload`/`lload`, as kotlinc writes them (derived from kotlinc output, fixtures
     // `also15u36o2a` and `also15u36o2b`; no inline source read yet).
-    if function.name == "also"
-        && primitive_let_receiver
+    if ((function.name == "also" && primitive_let_receiver) || wide_apply_receiver)
         && let Some(Passed::Value(value)) = passed.first()
         && !index0_receiver_is_platform_wrapper(function, value)
         && let Ok(prim) = code::descriptor(&value.ty())
@@ -8629,7 +8626,7 @@ fn expand_call<'a>(
                 } else if ((op::ILOAD..=op::ALOAD).contains(opcode)
                     && skip_loads.remove(&(*slot as u32)))
                     || unit_result_dropped
-                    || discarded_result
+                    || (discarded_result && !(discarded_unit_receiver && wide_apply_receiver))
                     || boxed_result_loaded
                 {
                 } else if (op::ILOAD..=op::ALOAD).contains(opcode)
@@ -9358,7 +9355,19 @@ fn expand_call<'a>(
     {
         // A wide result is not a pure push: kotlinc keeps the load and pops it (`lload_0; pop2`, a `Long` or `Double`
         // receiver, derived from kotlinc output: `5L.also { println(it) }` as a statement).
-        if matches!(code.insns()[index], Insn::Var(op::LLOAD | op::DLOAD, _)) {
+        // `apply` on a `Long` or `Double` receiver returns the receiver's slot the same way (`lload_2; pop2`, probe
+        // `target/probe-15u22c6a/s1`: the receiver copy is in slot 2, the lambda's receiver in slot 4).
+        if let Insn::Var(_, slot) = code.insns()[index]
+            && wide_apply_receiver
+        {
+            let load = if receiver_is_long {
+                op::LLOAD
+            } else {
+                op::DLOAD
+            };
+            code.replace_insn(index, Insn::Var(load, slot));
+            code.op(op::POP2);
+        } else if matches!(code.insns()[index], Insn::Var(op::LLOAD | op::DLOAD, _)) {
             code.op(op::POP2);
         } else {
             code.replace_insn(index, Insn::Op(op::NOP));

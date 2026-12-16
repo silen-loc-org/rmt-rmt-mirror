@@ -1875,13 +1875,27 @@ impl<'s, 'a> Checker<'s, 'a> {
                 self.set_flow(key, ty.clone());
             }
         }
+        let setter = self.delegated_setter_of(&target);
         Ok(Expr::IncDec {
             target: Box::new(target),
             function,
             prefix,
             ty,
             line,
+            setter,
         })
+    }
+
+    /// The setter of the local delegated `var` whose getter call is `target` (row 15u35a1c), `None` for any other target.
+    fn delegated_setter_of(&self, target: &Expr<'a>) -> Option<Rc<FunctionSymbol<'a>>> {
+        let Expr::Call { function, .. } = target else {
+            return None;
+        };
+        let (id, _) = self
+            .delegated_getters
+            .iter()
+            .find(|(_, (getter, _))| Rc::ptr_eq(getter, function))?;
+        self.delegated_setters.get(id).map(|(set, _)| set.clone())
     }
 
     fn binary(
@@ -4915,6 +4929,74 @@ impl<'s, 'a> Checker<'s, 'a> {
                         line,
                     }));
                 }
+            }
+            // A constructor of an inner class of a class qualifier, unbound (`Outer::In` with an expected
+            // `Outer.(Int) -> Outer.In`): the outer instance is the first parameter of the reference, so it
+            // is a `KFunction2<Outer, Int, Outer.In>`. Derived from kotlinc output (fixture `inner15u20h`:
+            // `MainKt$main$f$1` is an unbound `FunctionReferenceImpl` whose `invoke(LOuter;I)` makes the `In`).
+            // The outer instance is the first of the function type's parameters, whether it is an extension
+            // (`Outer.(Int) -> ..`) or a plain `(Outer, Int) -> ..` (fixture `inner15u20h`, `g` in probe `s15u20ha`).
+            let unbound_parameters: Option<Vec<Type>> =
+                expected_parts.as_ref().map(|(receiver, params, _)| {
+                    receiver.iter().chain(params.iter()).cloned().collect()
+                });
+            if candidates.is_empty()
+                && bound.is_none()
+                && let Some(outer_id) = class_qualifier.clone()
+                && let Some(all_params) = &unbound_parameters
+                && let Some((_, _, expected_return)) = &expected_parts
+                && let Some(inner) = self.session.class(&outer_id.nested(name))?
+                && inner.is_inner
+                && let Some(constructor) = inner
+                    .constructors
+                    .iter()
+                    .filter(|c| !c.hidden_library_member())
+                    .find(|c| c.params.len() + 1 == all_params.len())
+                    .cloned()
+            {
+                let expected_receiver = &all_params[0];
+                let expected_params = &all_params[1..];
+                let inner_id = inner.id.clone();
+                let class_type = Type::class(
+                    inner_id.clone(),
+                    inner
+                        .type_params
+                        .iter()
+                        .map(|p| TypeArg::Type(Variance::Invariant, Type::param(*p)))
+                        .collect(),
+                );
+                let mut substitution = HashMap::new();
+                bind_type_parameters(&class_type, expected_return, &mut substitution);
+                for (parameter, expected) in constructor.params.iter().zip(expected_params) {
+                    bind_type_parameters(&parameter.ty, expected, &mut substitution);
+                }
+                let mut args: Vec<TypeArg> = vec![TypeArg::Type(
+                    Variance::Invariant,
+                    substitute(expected_receiver, &substitution),
+                )];
+                args.extend(
+                    constructor.params.iter().map(|p| {
+                        TypeArg::Type(Variance::Invariant, substitute(&p.ty, &substitution))
+                    }),
+                );
+                args.push(TypeArg::Type(
+                    Variance::Invariant,
+                    substitute(&class_type, &substitution),
+                ));
+                let ty = Type::class(
+                    ClassId::new("kotlin.reflect", format!("KFunction{}", args.len() - 1)),
+                    args,
+                );
+                return Ok(Expr::CallableReference {
+                    target: crate::fir::CallableTarget::Constructor(constructor),
+                    bound: None,
+                    ty,
+                    line,
+                    local_number: 0,
+                    local_path: String::new(),
+                    sam: None,
+                    via_function: false,
+                });
             }
             if candidates.is_empty()
                 && let Some(member) = lookup::member_properties(self.session, ty, name)?

@@ -11653,10 +11653,24 @@ fn expression_inner<'a>(
             function,
             prefix,
             line,
+            setter,
             ..
         } => {
             let discarded = std::mem::take(&mut code.statement_increment);
             let tail = std::mem::take(&mut code.inline_tail_increment);
+            if let (Some(setter), Expr::Call { .. }) = (setter, &**target) {
+                return increment_delegated_local(
+                    code,
+                    facades,
+                    target,
+                    setter,
+                    &function.name,
+                    *prefix,
+                    discarded,
+                    tail,
+                    *line,
+                );
+            }
             if let Expr::GetLocal { id, .. } = &**target {
                 if let Some(result) = increment_object_local(code, *id, function, *prefix, discarded, tail) {
                     return result;
@@ -16040,6 +16054,100 @@ fn set_package_property<'a>(
     Ok(())
 }
 
+/// `x++`, `++x`, `x--`, `--x` on a local delegated `var` with a user delegate (`var x by D()`, row 15u35a1c). The target
+/// is the getter call `main$lambda$N(D)` and `setter` is `main$lambda$M(D, V)`; both take the hidden delegate. Derived
+/// from kotlinc output (probe `p2`, optimized): a postfix is `getter; istore T; D; iload T; +d; setter` and its value is
+/// `iload T`, kept only as a value; a prefix is `D; D; getter; +d; setter; D; getter`, and a statement pops that final
+/// read. A tail increment of a discarded inline lambda is not measured, so refused (row 15u35a1ca).
+#[allow(clippy::too_many_arguments)]
+fn increment_delegated_local<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    target: &Expr<'a>,
+    setter: &FunctionSymbol<'a>,
+    function: &str,
+    prefix: bool,
+    discarded: bool,
+    tail: bool,
+    line: u32,
+) -> Result<String, String> {
+    let Expr::Call { args, .. } = target else {
+        return Err(format!(
+            "line {line}: increment of this delegated local is not lowered yet (row 15u35a1c)"
+        ));
+    };
+    let [Argument::Value(delegate)] = args.as_slice() else {
+        return Err(format!(
+            "line {line}: increment of this delegated local is not lowered yet (row 15u35a1c)"
+        ));
+    };
+    if tail && !prefix {
+        return Err(format!(
+            "line {line}: increment of a delegated local ending a discarded inline lambda is not lowered yet (row 15u35a1ca)"
+        ));
+    }
+    // The setter is a private static method of the file facade (`Origin::Source`), which the reading function is in.
+    let Origin::Source { file } = setter.origin else {
+        return Err(format!(
+            "line {line}: increment of this delegated local is not lowered yet (row 15u35a1c)"
+        ));
+    };
+    let owner = facades
+        .get(file)
+        .ok_or_else(|| format!("{}: the file of the setter is unknown", setter.name))?
+        .clone();
+    if owner != code.owner {
+        return Err(format!(
+            "line {line}: increment of a delegated local from another facade is not lowered yet (row 15u35a1ca)"
+        ));
+    }
+    let name = setter.name.clone();
+    let setter_descriptor = function_descriptor(setter)?;
+    let value = descriptor(&target.ty())?;
+    let delta: i32 = if function == "inc" { 1 } else { -1 };
+    let saved = code.save_slots();
+    if prefix {
+        expression(code, facades, delegate)?;
+        expression(code, facades, target)?;
+        add_increment(code, &value, delta);
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            owner.clone(),
+            name.clone(),
+            setter_descriptor.clone(),
+            false,
+        ));
+        expression(code, facades, target)?;
+        if discarded {
+            code.op(op::POP);
+            code.free_temporaries(saved);
+            return Ok("V".to_owned());
+        }
+        code.free_temporaries(saved);
+        return Ok(value);
+    }
+    expression(code, facades, target)?;
+    let temporary = code.temporary(&value);
+    code.store(&value, temporary);
+    expression(code, facades, delegate)?;
+    code.load(&value, temporary);
+    add_increment(code, &value, delta);
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        owner,
+        name,
+        setter_descriptor,
+        false,
+    ));
+    if discarded {
+        code.free_temporaries(saved);
+        return Ok("V".to_owned());
+    }
+    code.load(&value, temporary);
+    code.free_temporaries(saved);
+    Ok(value)
+}
+
 /// `x++`, `++x`, `x--`, `--x` on a property (rows 15r19q3, 15r44a). Derived from kotlinc output (fixtures
 /// `accorder15r19q3`, `propinc15r44a`; scratch probes `mem`, `inst`, `objc`, `pubtop`, `cself`, `open`).
 /// A member is read and written through its field inside its own class (`getfield`, `putfield`) and
@@ -16064,6 +16172,12 @@ fn increment_property<'a>(
         ..
     } = target
     else {
+        // A getter call here is a local delegated `var` the setter of which is missing (row 15u35a1c).
+        if let Expr::Call { .. } = target {
+            return Err(format!(
+                "line {line}: increment of a delegated property in this form is not lowered yet (row 15u35a1ca)"
+            ));
+        }
         return Err(format!(
             "line {line}: increment of a Java or library property is not lowered yet (row 15r44a1b)"
         ));

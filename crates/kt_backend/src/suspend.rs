@@ -847,6 +847,7 @@ fn counter_step(statement: &Expr<'_>, id: &LocalId) -> Option<(i32, u32)> {
             prefix: false,
             ty,
             line,
+            ..
         } => {
             let is_int = matches!(ty, Type::Class { id, .. } if id.internal_name() == INT);
             let reads = matches!(target.as_ref(), Expr::GetLocal { id: read, .. } if read == id);
