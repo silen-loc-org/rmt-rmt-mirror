@@ -2990,15 +2990,6 @@ impl<'s, 'a> Checker<'s, 'a> {
                         // declaration (`Statement::DelegatedGetter`, `delegate_getter`). Derived from kotlinc
                         // output (probes `a`, `c`, `d1`: `numbers$delegate` in slot 0, `main$lambda$1` reads it).
                         // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LocalDelegatedPropertiesLowering.kt
-                        if self.lambda_depth > 0 {
-                            self.error(
-                                property.line,
-                                format!(
-                                    "a local delegated property `{}` in a lambda is not lowered yet (row 15u35a2)",
-                                    property.name
-                                ),
-                            );
-                        }
                         // The delegate's lambdas start at `$2` in the local's scope: the first number is reserved for the
                         // property reference (`$numbers$2$1` for `val numbers by lazy { .. }`, derived from kotlinc output,
                         // fixture `localdelegate15u35a`). The post-pass reserves it the same way.

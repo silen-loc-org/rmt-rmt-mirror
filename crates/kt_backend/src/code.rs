@@ -7490,6 +7490,11 @@ fn expression_inner<'a>(
                 // unboxed through `Number` before the instruction, as kotlinc has it (row 15r35aq7c).
                 let left_pushed = expression(code, facades, receiver)?;
                 unbox_operator_left(code, receiver, left_pushed, "D")?;
+                // The line is written again before the right operand after an inline left operand, as in `long_operation`.
+                if expr.line() != 0 && expands_inline(receiver) {
+                    let mapped = code.map_line(expr.line());
+                    code.line_mark(mapped);
+                }
                 // The left operand is on the stack under the argument: an inline call in the argument spills it
                 // (`a + xs.maxOf { it.toDouble() }`, fixture `spillop15u41a5`, as `long_operation`).
                 code.operands.push("D".to_owned());
@@ -14391,6 +14396,14 @@ fn long_operation<'a>(
     };
     if unbox_platform_operand(code, pushed, receiver, "J", false)? != "J" {
         return Err("a Long operator over a boxed Long is not lowered yet".to_owned());
+    }
+    // The operator's line is written again before the right operand when the left operand expanded inline, as
+    // `int_operation` does: `run { x * 2L } + 1L` has `line 1` at `lconst_1` (derived from kotlinc output, probe
+    // `h` of row 15u3c1c). Written before the literal path below, which pushes no line of its own.
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumber
+    if line != 0 && expands_inline(receiver) {
+        let mapped = code.map_line(line);
+        code.line_mark(mapped);
     }
     // A shift distance stays an `int`.
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/BinaryOp.kt:toCallable
@@ -23634,7 +23647,7 @@ fn call_static<'a>(
     code.insn(Insn::Method(
         op::INVOKESTATIC,
         owner.to_owned(),
-        method_name(function),
+        facades.method_name_of(method_name(function)),
         descriptor.clone(),
         interface,
     ));
@@ -23690,7 +23703,7 @@ fn call_source_function<'a>(
         // at the `invokestatic f` after the lambda's `line 4`, derived from kotlinc output, probe `p1`).
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
         mark_after_inline_arguments(code, facades, args, line, reset_before);
-        let mut target_name = method_name(function);
+        let mut target_name = facades.method_name_of(method_name(function));
         if function.visibility == kt_front::symbols::Visibility::Private && code.owner != *facade {
             let names = function.params.iter().map(|p| p.name.clone()).collect();
             facades.request_member_at(
@@ -32448,6 +32461,28 @@ pub fn block_end_line<'a>(code: &mut Code<'a>, body: &Expr<'a>) {
 /// return is on that line again, an entry of its own (kotlinc, fixture `setexpr15r19k`). A `{ }` block
 /// on one line gets no entry of its own: the return shares the line (derived from kotlinc output,
 /// fixture `accsemi15u29`, `set(v) { field = v }` after `get() = field;`).
+/// Lowers a setter's body. A body that is one `Unit` inline call (`set(v) = run { println(v) }`, or the same in
+/// braces) is a statement: its expansion ends with the two `nop`s of a discarded `Unit` call and no `Unit.INSTANCE`
+/// push, as kotlinc has it (derived from kotlinc output, probe `b29a`). Any other body is an expression.
+pub fn setter_body<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    body: &Expr<'a>,
+) -> Result<String, String> {
+    if let Expr::Block { statements, .. } = body
+        && let [Statement::Expr(call @ Expr::Call { function, .. })] = statements.as_slice()
+        && function.flags.inline
+        && is_unit(&call.ty())
+    {
+        block_statements(code, facades, statements)?;
+        // The call's value is discarded, so the setter's `return` does not drop the expansion's last `nop`, as an
+        // `@InlineOnly` call's returned value does (`return_value`).
+        code.expansion_inline_only = false;
+        return Ok("V".to_owned());
+    }
+    expression(code, facades, body)
+}
+
 /// The value a setter body leaves: an expression setter whose value is the `Unit` object (`set(v) = Unit`) emits no
 /// `Unit.INSTANCE` push, so its value is `V` (derived from kotlinc output, probe `p29a`: `setX(int)` is a bare `return`).
 pub fn setter_body_value(code: &mut Code<'_>, pushed: String) -> String {
@@ -32459,9 +32494,11 @@ pub fn setter_body_value(code: &mut Code<'_>, pushed: String) -> String {
 }
 
 pub fn setter_end_line<'a>(code: &mut Code<'a>, body: &Expr<'a>, expression: bool) {
+    // A one-line block whose last inline call reset the line (`set(v) { run { println(v) } }`) writes its return's
+    // line again (derived from kotlinc output, probe `b29a`, `line 7: 22`).
     if let Expr::Block { line, end_line, .. } = body
         && line == end_line
-        && expression
+        && (expression || code.line_reset_at == Some(code.line_count()))
     {
         code.line_forced(*end_line);
     } else {
@@ -35457,7 +35494,7 @@ fn with_index_loop<'a>(
 }
 
 /// The receiver of `withIndex()` in a `for ((i, v) in (a..b).withIndex())`: an `Int` progression, `..` or `until`,
-/// with a constant last (not `Int.MAX_VALUE` for `..`, which `canOverflow`) and destructured components. `None` for other
+/// with a constant last (not `Int.MAX_VALUE` for `..`, which `canOverflow`) or a non-constant one, and destructured components. `None` for other
 /// iterables, which keep their own loop (or refusal).
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/WithIndexHandler.kt:matchIterable
 fn with_index_progression_shape(
@@ -35500,32 +35537,14 @@ fn with_index_progression_shape(
             Kind::Step(by) => by != 0 && stable_bound(facades, first),
             _ => false,
         },
-        // `first..last` with `last` a local plus a constant (`n..n + 2`, probe `nc`): the last is stored in a temporary
-        // after the counter. Derived from kotlinc output. A local `last` (`n..m`) is ordered differently (refused).
+        // A non-constant last: a `val` or a parameter is read in place, any other value (a `var`, `n..n + 2` (probe `nc`),
+        // `0 until list.size`) is stored in a temporary after the counter (probes `vs`, `vd`, `vu`, `sz`). The order and the
+        // stepped or unstepped test follow kotlinc's output; see `with_index_progression_loop`.
         None => {
-            progression.kind == Kind::Up
+            matches!(progression.kind, Kind::Up | Kind::Down | Kind::Until)
                 && stable_bound(facades, first)
-                && local_plus_constant(facades, last)
         }
     }
-}
-
-/// `local + c` on an `Int` local with a constant `c`: the shape of a non-constant last that `with_index_progression_loop`
-/// stores in a temporary (`n..n + 2`).
-fn local_plus_constant(facades: &Module<'_>, expr: &Expr<'_>) -> bool {
-    let Expr::Call {
-        function,
-        dispatch: Some(receiver),
-        args,
-        ..
-    } = expr
-    else {
-        return false;
-    };
-    matches!(&function.owner, Owner::Class(class) if class.internal_name() == "kotlin/Int")
-        && function.name == "plus"
-        && matches!(receiver.as_ref(), Expr::GetLocal { .. })
-        && matches!(args.as_slice(), [Argument::Value(amount)] if constant_int_in(amount, Some(facades)).is_some())
 }
 
 /// `for ((i, v) in (a..b).withIndex())` over an `Int` progression with a constant last, as kotlinc lowers it: the
@@ -35574,15 +35593,16 @@ fn with_index_progression_loop<'a>(
     let Bound::Expr(last_expr) = &progression.last else {
         unreachable!("a last is checked by with_index_progression_shape")
     };
-    // A non-constant last (`n..n + 2`) is the stepped form with step 1: its value is stored in a temporary.
     let constant_last = constant_int_in(last_expr, Some(facades));
     // `downTo` tests `last - 1 >= counter` at the head (`iconst_2; iload_0; if_icmpge`), the others `counter >= bound`.
+    // A non-constant last is read at the head of each iteration: `Up` and `Down` step with it (`(0, step)`, unused).
     let (bound, step) = match (progression.kind, constant_last) {
         (Kind::Up, Some(last)) => (last + 1, 1),
         (Kind::Until, Some(last)) => (last, 1),
         (Kind::Step(by), Some(last)) => (last, by),
         (Kind::Down, Some(last)) => (last - 1, -1),
-        (Kind::Up, None) => (0, 1),
+        (Kind::Up | Kind::Until, None) => (0, 1),
+        (Kind::Down, None) => (0, -1),
         _ => unreachable!("a last is checked by with_index_progression_shape"),
     };
     let Some(first) = progression.first else {
@@ -35602,7 +35622,7 @@ fn with_index_progression_loop<'a>(
     // is evaluated again, as `progression_loop` does (probe `step.kt`: `iconst_1; bipush 9; iconst_3; invokestatic;
     // istore_1`).
     // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/StepHandler.kt:StepHandler
-    let stepped_bound = match (progression.kind, constant_last) {
+    let variable_slot = match (progression.kind, constant_last) {
         (Kind::Step(by), Some(last)) => {
             expression(code, facades, first)?;
             code.push_int(last);
@@ -35618,23 +35638,50 @@ fn with_index_progression_loop<'a>(
             code.store("I", slot);
             Some(slot)
         }
-        (Kind::Up, None) => {
-            // `n..n + 2`: the last is evaluated after the counter and stored (probe `nc`: `iload_0; iconst_2; iadd; istore_2`).
-            if expression(code, facades, last_expr)? != "I" {
-                return Err(
-                    "a for loop over a progression of another type is not lowered yet (row 15r45c1)"
-                        .to_owned(),
-                );
+        (_, None) => match last_expr {
+            // A `val` or a parameter is read in place: kotlinc does not copy it (probe `a`: `iload_2; iload_1; if_icmpgt`).
+            // Derived from kotlinc output; a `var` is copied (`canChangeValueDuringExecution`, probe `vs`).
+            Expr::GetLocal { id, ty, .. }
+                if !code.var_locals.contains(id)
+                    && !code.shared_locals.contains(id)
+                    && descriptor(ty).is_ok_and(|d| d == "I") =>
+            {
+                Some(code.slot_of(*id)?.0)
             }
-            let slot = code.temporary("I");
-            code.store("I", slot);
-            Some(slot)
-        }
+            // The last is evaluated after the counter and stored (probe `nc`: `iload_0; iconst_2; iadd; istore_2`,
+            // probe `vs`: `iload_1; istore_3` for a `var`).
+            other => {
+                if expression(code, facades, other)? != "I" {
+                    return Err(
+                        "a for loop over a progression of another type is not lowered yet (row 15r45c1)".to_owned(),
+                    );
+                }
+                let slot = code.temporary("I");
+                code.store("I", slot);
+                Some(slot)
+            }
+        },
         _ => None,
     };
-    let index = code.temporary("I");
-    code.push_int(0);
-    code.store("I", index);
+    // `until` with a non-constant last tests `counter >= last` at the head and steps back to it (probes `c`, `vu`, `sz`),
+    // as the constant `until`; `up`, `downTo` and a stepped progression use the stepped test (probes `a`, `vd`).
+    let (stepped_bound, until_bound) = if progression.kind == Kind::Until && constant_last.is_none()
+    {
+        (None, variable_slot)
+    } else {
+        (variable_slot, None)
+    };
+    // A progression from 0 with step 1 shares its counter as the index (`WithIndexLoopHeader`: the nested loop's
+    // inductionVariable is 0 and its step is 1), so there is no index temporary and no increment (probe `sz`).
+    let shares_index = constant_int_in(first, Some(facades)) == Some(0) && step == 1;
+    let index = if shares_index {
+        counter
+    } else {
+        let index = code.temporary("I");
+        code.push_int(0);
+        code.store("I", index);
+        index
+    };
     let finish = code.new_label();
     let increment = code.new_label();
     let head = code.here();
@@ -35651,7 +35698,10 @@ fn with_index_progression_loop<'a>(
         compare_and_jump(code, "I", op::IF_ICMPGT, finish);
     } else if step > 0 {
         code.load("I", counter);
-        code.push_int(bound);
+        match until_bound {
+            Some(bound_slot) => code.load("I", bound_slot),
+            None => code.push_int(bound),
+        }
         compare_and_jump(code, "I", op::IF_ICMPGE, finish);
     } else {
         code.push_int(bound);
@@ -35667,10 +35717,12 @@ fn with_index_progression_loop<'a>(
     code.store("I", slot);
     let start = code.here();
     code.declare(index_id, "I", start, false);
-    code.load("I", index);
-    code.push_int(1);
-    code.op(op::IADD);
-    code.store("I", index);
+    if !shares_index {
+        code.load("I", index);
+        code.push_int(1);
+        code.op(op::IADD);
+        code.store("I", index);
+    }
     // `val v = counter`. The stepped loop's exit test reads `v` (`iload 4; iload_1; if_icmpeq`), so its slot is kept.
     code.load("I", counter);
     let element_slot = code.next_slot();

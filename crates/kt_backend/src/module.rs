@@ -302,6 +302,9 @@ pub struct Module<'a> {
     /// The getters of local delegated properties of member functions, by `(class, method name)`: kotlinc writes
     /// them before every lambda of the class (row 15u35a2).
     delegate_getters: RefCell<HashSet<(String, String)>>,
+    /// The names of the getters of local delegated properties in inline lambdas, by the checker's placeholder name
+    /// (row 15u35a2c): a call of the getter is lowered before or after its name is known.
+    delegate_names: RefCell<HashMap<String, String>>,
     /// The outer class and the field that holds the instance, of each companion object of the module.
     companions: HashMap<String, (String, String)>,
     /// Compile-time constant values of `const val` properties in the module, keyed by `(owner, name)`.
@@ -905,6 +908,7 @@ impl<'a> Module<'a> {
             local_functions: RefCell::new(HashMap::new()),
             trailing_lambdas: RefCell::new(HashMap::new()),
             delegate_getters: RefCell::new(HashSet::new()),
+            delegate_names: RefCell::new(HashMap::new()),
             companions: check
                 .classes
                 .iter()
@@ -1908,6 +1912,22 @@ impl<'a> Module<'a> {
         self.delegate_getters
             .borrow_mut()
             .insert((class.to_owned(), name.to_owned()));
+    }
+
+    /// Records the name a getter of a local delegated property in an inline lambda takes, by its placeholder (row 15u35a2c).
+    pub fn name_delegate_getter(&self, placeholder: &str, name: String) {
+        self.delegate_names
+            .borrow_mut()
+            .insert(placeholder.to_owned(), name);
+    }
+
+    /// The name of a method: the name recorded for a getter's placeholder, or the name itself (row 15u35a2c).
+    pub fn method_name_of(&self, name: String) -> String {
+        self.delegate_names
+            .borrow()
+            .get(&name)
+            .cloned()
+            .unwrap_or(name)
     }
 
     /// Whether `name` of `class` is a getter noted by `note_delegate_getter`.

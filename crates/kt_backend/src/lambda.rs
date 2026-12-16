@@ -824,6 +824,30 @@ pub fn delegate_getter<'a>(
     user: Option<&LocalAccessor<'a>>,
     map: Option<usize>,
 ) -> Result<MethodNode, String> {
+    // A getter in an inlined lambda is named after the lambda's base and its next number, after the lambdas it
+    // numbers before (`main$lambda$0$1` after the `lazy` lambda `main$lambda$0$0`). Derived from kotlinc output,
+    // probe `lambdalazy15u35a2c`. A getter of a non-inline lambda is refused (row 15u35a2c).
+    // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LocalDelegatedPropertiesLowering.kt
+    let name = match &function.jvm_name {
+        Some(placeholder) => {
+            let name = if let Some((base, count)) = code.lambda_scope.last_mut() {
+                let name = format!("{base}${count}");
+                *count += 1;
+                name
+            } else if code.is_lambda {
+                // In a non-inline lambda, the lambda's own counter, as its `lazy` lambda takes it (`main$lambda$0$1`).
+                let ordinal = code.next_lambda_index(facades);
+                format!("{}${ordinal}", code.function_name)
+            } else {
+                return Err(
+                    "a local delegated property in a lambda of a class is not lowered yet (row 15u35a2c)".to_owned(),
+                );
+            };
+            facades.name_delegate_getter(placeholder, name.clone());
+            name
+        }
+        None => function.name.clone(),
+    };
     let mut body = Code::default();
     body.owner = code.owner.clone();
     let start = body.new_label();
@@ -861,7 +885,7 @@ pub fn delegate_getter<'a>(
     };
     Ok(MethodNode {
         access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
-        name: function.name.clone(),
+        name,
         descriptor: format!("({lazy}){descriptor}"),
         signature,
         exceptions: Vec::new(),
@@ -1666,7 +1690,14 @@ fn lambda_with<'a>(
     let end = body.new_label();
     body.mark(end);
     // The lambdas inside this one are methods of the class too, before this one, as kotlinc has them.
-    let nested = std::mem::take(&mut body.lambdas);
+    // The getters of a lambda's local delegated properties come before every lambda of the facade, after the
+    // earlier getters (derived from kotlinc output, fixture `nonlambdalazy15u35a2c`: `main$lambda$0$1`,
+    // `main$lambda$1$1`, then `main$lambda$0$0`, ...).
+    let mut nested = std::mem::take(&mut body.lambdas);
+    let getters: Vec<MethodNode> = nested.drain(..body.delegate_getters).collect();
+    let at = code.delegate_getters;
+    code.lambdas.splice(at..at, getters);
+    code.delegate_getters += body.delegate_getters;
     code.lambdas.extend(nested);
     let jvm_name = code::lambda_method_name(&code.owner, &name);
     code.lambdas.push(MethodNode {

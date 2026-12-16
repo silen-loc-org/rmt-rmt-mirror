@@ -799,10 +799,21 @@ impl<'s, 'a> Checker<'s, 'a> {
         // probe `p1`). A user or `Map` delegate there needs the class's `$$delegatedProperties` (not lowered yet).
         let member_lazy =
             matches!(owner, Owner::Class(_)) && pending.user.is_none() && pending.map.is_none();
-        let supported = (matches!(owner, Owner::Package { .. }) || member_lazy)
-            && ordinal.is_some()
-            && self.property_scope.is_none()
-            && self.lambda_depth == 0;
+        // In a lambda (row 15u35a2c), the getter of a top-level function's `lazy` local is named by the back end: the
+        // lambda's inlined body numbers it after its own lambdas (`main$lambda$0$1`, after the `lazy` lambda
+        // `main$lambda$0$0`), which only the back end knows. The back end refuses a non-inline lambda's getter.
+        let in_lambda = self.lambda_depth > 0;
+        let lambda_getter = in_lambda
+            && !setter
+            && matches!(owner, Owner::Package { .. })
+            && pending.user.is_none()
+            && pending.map.is_none();
+        let supported = self.property_scope.is_none()
+            && if in_lambda {
+                lambda_getter
+            } else {
+                (matches!(owner, Owner::Package { .. }) || member_lazy) && ordinal.is_some()
+            };
         if !supported {
             self.error(
                 pending.line,
@@ -829,8 +840,20 @@ impl<'s, 'a> Checker<'s, 'a> {
         if setter {
             params.push(parameter("<set-?>".to_owned(), pending.value.clone()));
         }
+        // The placeholder of a lambda's getter: the back end writes its name, and a call of it is named by it
+        // (`Module::method_name_of`). Derived from kotlinc output, probe `lambdalazy15u35a2c`.
+        let placeholder = in_lambda.then(|| {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            format!(
+                "{enclosing}$lambda$delegate${}",
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            )
+        });
         Rc::new(FunctionSymbol {
-            name: format!("{enclosing}$lambda${}", ordinal.unwrap_or(0)),
+            name: placeholder
+                .clone()
+                .unwrap_or_else(|| format!("{enclosing}$lambda${}", ordinal.unwrap_or(0))),
+            jvm_name: placeholder,
             owner,
             type_params: Vec::new(),
             receiver: None,
@@ -847,7 +870,6 @@ impl<'s, 'a> Checker<'s, 'a> {
                 is_static: true,
                 ..crate::symbols::FunctionFlags::default()
             },
-            jvm_name: None,
             jvm_descriptor: None,
             origin: Origin::Source { file: self.file },
             declaration: None,

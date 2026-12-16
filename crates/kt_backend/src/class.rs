@@ -2993,6 +2993,11 @@ fn custom_setter_method<'a>(
     facades: &Module<'a>,
 ) -> Result<MethodNode, String> {
     let mut code = Code::default();
+    // A setter's inline calls name their markers after the property, as a getter's do (`$i$a$-run-C$x$1`;
+    // derived from kotlinc output, probe `b29a`, not from upstream source).
+    code.owner = class.to_owned();
+    code.function_name = format!("_set_{}_", property.name);
+    code.accessor_marker = Some(property.name.clone());
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
@@ -3029,7 +3034,7 @@ fn custom_setter_method<'a>(
         is_static: code::is_object_class(class),
         companion_outer: companion_outer.map(str::to_owned),
     });
-    let pushed = code::expression(&mut code, facades, &setter.body)?;
+    let pushed = code::setter_body(&mut code, facades, &setter.body)?;
     let pushed = code::setter_body_value(&mut code, pushed);
     if pushed != "V" {
         return Err(format!(

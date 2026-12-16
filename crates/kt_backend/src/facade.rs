@@ -1177,7 +1177,7 @@ fn custom_property_setter<'a>(
         is_static: true,
         companion_outer: None,
     });
-    let pushed = code::expression(&mut code, facades, &setter.body)?;
+    let pushed = code::setter_body(&mut code, facades, &setter.body)?;
     let pushed = code::setter_body_value(&mut code, pushed);
     if pushed != "V" {
         return Err(format!(
