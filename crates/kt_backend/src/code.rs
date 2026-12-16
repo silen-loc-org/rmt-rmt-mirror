@@ -30971,6 +30971,18 @@ fn statement_after<'a>(
             // A `var` written in an inlined lambda is zero-initialized before its initializer, in the slot the
             // local takes: the slot is taken first, so the initializer's temporaries come after it (derived from
             // kotlinc output, `var x = 3; run { x++ }`: `iconst_0; istore_0; iconst_3; istore_0`, row 15r44c1).
+            // An `if` initializer with an inline call in a branch (`val r = if (c) with("abc") { length } else 0`): kotlinc
+            // lowers the branch with one more slot taken after the local's, so the call's temporaries start at the slot
+            // after it. Derived from kotlinc output (fixture `ifwith15u49dda`, `-Xno-optimize`: `r` is slot 1, the `with`
+            // argument temporary slot 2, its receiver slot 3 and its marker slot 4; the optimized output keeps slot 2
+            // empty). The slot is freed at the store (`free_temporaries(slot + kept)`), so the next local takes it.
+            if let Some(local) = reserved
+                && code.next_slot() == local + 1
+                && matches!(value, Expr::If { then, otherwise: Some(otherwise), .. }
+                    if inline_call_with_value_argument(then) || inline_call_with_value_argument(otherwise))
+            {
+                code.temporary(OBJECT_DESCRIPTOR);
+            }
             let defaulted = if code.defaulted_locals.contains(id) {
                 if matches!(value, Expr::Block { .. }) || array_call {
                     return Err(format!(
@@ -40816,6 +40828,14 @@ pub(crate) fn mark_field_store_line(code: &mut Code<'_>, initializer: &Expr<'_>)
 pub(crate) fn is_inline_call(expr: &Expr<'_>) -> bool {
     matches!(expr, Expr::Call { function, safe: false, .. }
         if function.flags.inline && function.flags.body_class.is_some())
+}
+
+/// An inline call with a value argument that is not a lambda (`with("abc") { .. }`): its argument is a temporary, which
+/// the `if` initializer's local keeps a slot ahead of (see `Statement::Local`). `run { .. }` has only a lambda.
+fn inline_call_with_value_argument(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::Call { function, args, safe: false, .. }
+        if function.flags.inline && function.flags.body_class.is_some()
+            && args.iter().any(|argument| matches!(argument, Argument::Value(value) if !matches!(value, Expr::Lambda(..)))))
 }
 
 /// Whether a call's declared result type is a type parameter, which is `Unit` at this call (`run`'s `R`).

@@ -776,7 +776,9 @@ fn data_flow(
                 && name == "checkNotNullParameter"
                 && let Ok(slot) = usize::try_from(*slot)
                 && let Some(Value::Ty(descriptor)) = initial.get(slot).cloned()
-                && descriptor.starts_with('L')
+                // An array parameter too (probe 15u48caba: `rows: Array<IntArray>`, `aload_0; checkcast Object[]; pop; iconst_1`).
+                // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/nullCheck/NullabilityInterpreter.kt:unaryOperation
+                && (descriptor.starts_with('L') || descriptor.starts_with('['))
             {
                 initial[slot] = Value::NotNull(descriptor);
             }
