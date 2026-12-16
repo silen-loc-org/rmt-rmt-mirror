@@ -293,6 +293,8 @@ pub struct LocalDelegate {
     pub user: bool,
     /// A `var`: its setter is written too, and its reference is a `MutablePropertyReference0Impl`.
     pub mutable: bool,
+    /// The delegate's index in the class's `$$delegatedProperties`, for a member function's user delegate (row 15u35a2bb).
+    pub index: usize,
 }
 
 /// A local delegated property (`val numbers by lazy { .. }`) whose getter is written after its declaration.
@@ -391,6 +393,10 @@ pub struct Checker<'s, 'a> {
     /// in the class's metadata (`class_local_variable`), not the file facade's (row 15u35a2a). Saved and
     /// restored around each class, so a nested class's members do not land in its outer class's list.
     pub member_local_delegates: Vec<LocalDelegate>,
+    /// The user delegates of the class being checked so far, its user-delegated properties and its member functions'
+    /// user delegates in source order: the index of the next one in `$$delegatedProperties` (row 15u35a2bb). Saved
+    /// and restored around each class, like `member_local_delegates`.
+    pub class_user_delegates: usize,
     /// A local delegated property whose declaration was just checked: the block that holds it writes its
     /// getter after it (`Statement::DelegatedGetter`).
     pub delegate_pending: Option<DelegatePending<'a>>,
@@ -562,6 +568,8 @@ pub struct CheckedProperty<'a> {
     pub locals: Vec<Local>,
     /// The `getValue` and `setValue` of a delegate that is not `lazy` (`delegate` is its expression).
     pub delegate_accessors: Option<DelegateAccessors<'a>>,
+    /// The property's index in the class's `$$delegatedProperties`, when it is a user delegate (row 15u35a2bb).
+    pub delegate_index: usize,
 }
 
 /// The checked block of a custom setter (`set(v) { field = v }`). `field` is the backing field, a local
@@ -703,6 +711,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             delegated_setters: HashMap::new(),
             local_delegates: Vec::new(),
             member_local_delegates: Vec::new(),
+            class_user_delegates: 0,
             delegate_pending: None,
             local_captures: HashMap::new(),
             local_class_captures: HashMap::new(),
@@ -1054,6 +1063,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             getter_field,
                             delegate,
                             delegate_accessors: self.last_delegate_accessors.take(),
+                            delegate_index: 0,
                             setter: self.last_setter.take(),
                             locals,
                         });
@@ -1216,6 +1226,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let saved_tower = self.tower.clone();
         let saved_context = self.context.clone();
         let saved_member_delegates = std::mem::take(&mut self.member_local_delegates);
+        let saved_user_delegates = std::mem::take(&mut self.class_user_delegates);
         self.context = self.session.class_context(id)?;
         let mut bodies = 0;
         let mut secondary_index = 0;
@@ -1329,6 +1340,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                                         Owner::Class(id) => Some((id.clone(), symbol.name.clone())),
                                         _ => None,
                                     };
+                                    let delegate_index = checker.class_user_delegates;
                                     let checked = checker.check_property(&symbol);
                                     checker.property_scope = None;
                                     checked?;
@@ -1337,6 +1349,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                                     let getter_field = checker.last_getter_field.take();
                                     let delegate = checker.last_delegate.take();
                                     let locals = checker.locals.clone();
+                                    let delegate_accessors = checker.last_delegate_accessors.take();
+                                    if delegate_accessors.is_some() {
+                                        checker.class_user_delegates += 1;
+                                    }
                                     property_initializers.push(CheckedProperty {
                                         symbol,
                                         line,
@@ -1347,7 +1363,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                                         delegate,
                                         setter: checker.last_setter.take(),
                                         locals,
-                                        delegate_accessors: checker.last_delegate_accessors.take(),
+                                        delegate_accessors,
+                                        delegate_index,
                                     });
                                     Ok(())
                                 },
@@ -1433,6 +1450,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let abstract_list_members = lookup::abstract_list_members(self.session, &class)?;
         let local_delegates =
             std::mem::replace(&mut self.member_local_delegates, saved_member_delegates);
+        self.class_user_delegates = saved_user_delegates;
         self.classes.push(CheckedClass {
             symbol: class,
             local_delegates,
@@ -1781,6 +1799,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         // the local or lambda the object is in (derived from kotlinc output, probe `p6`).
         let saved_name_path = std::mem::take(&mut self.name_path);
         let saved_member_delegates = std::mem::take(&mut self.member_local_delegates);
+        let saved_user_delegates = std::mem::take(&mut self.class_user_delegates);
         let owner = Owner::Class(id.clone());
         let origin = Origin::Source { file: self.file };
         let mut functions = Vec::new();
@@ -1889,8 +1908,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                         let saved_prop = self
                             .property_scope
                             .replace((id.clone(), symbol.name.clone()));
+                        let delegate_index = self.class_user_delegates;
                         self.check_property(&symbol)?;
                         self.property_scope = saved_prop;
+                        let delegate_accessors = self.last_delegate_accessors.take();
+                        if delegate_accessors.is_some() {
+                            self.class_user_delegates += 1;
+                        }
                         property_initializers.push(CheckedProperty {
                             symbol,
                             line,
@@ -1901,7 +1925,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                             delegate: self.last_delegate.take(),
                             setter: self.last_setter.take(),
                             locals: self.locals.clone(),
-                            delegate_accessors: self.last_delegate_accessors.take(),
+                            delegate_accessors,
+                            delegate_index,
                         });
                     }
                 }
@@ -2057,6 +2082,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let abstract_list_members = lookup::abstract_list_members(self.session, &class)?;
         let local_delegates =
             std::mem::replace(&mut self.member_local_delegates, saved_member_delegates);
+        self.class_user_delegates = saved_user_delegates;
         self.classes.push(CheckedClass {
             symbol: Rc::clone(&class),
             local_delegates,

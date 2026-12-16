@@ -1808,12 +1808,12 @@ pub fn class<'a>(
     // A member function's user or `Map` delegate (`val n by D()`) has its `$$delegatedProperties` here too, built in
     // `<clinit>`, with a `PropertyReference0Impl` named `<v#N>` and flags `0` (derived from kotlinc output, probe
     // `memberdeleg15u35a2b`: `K.$$delegatedProperties` is the class's first field).
-    let local_user = local_user_entries(&checked.local_delegates);
-    if !local_user.is_empty()
-        && (!user_delegates.is_empty() || !companion_field_init.is_empty() || object)
-    {
+    // A member's local user delegate shares the array with the class's delegated properties, in source order
+    // (`class_delegated_refs`); an object or a class with a companion is not lowered yet (row 15u35a2bb).
+    let local_user = checked.local_delegates.iter().any(|local| local.user);
+    if local_user && (!companion_field_init.is_empty() || object) {
         return Err(format!(
-            "class {name}: a member's local user delegate in an object, with a companion or with a delegated property is not lowered yet (row 15u35a2bb)"
+            "class {name}: a member's local user delegate in an object or with a companion is not lowered yet (row 15u35a2bb)"
         ));
     }
     // With a companion, the array is built first in the outer class's `<clinit>`, before the companion
@@ -1841,7 +1841,7 @@ pub fn class<'a>(
             )),
         }
     }
-    if !user_delegates.is_empty() || !local_user.is_empty() {
+    if !user_delegates.is_empty() || local_user {
         // An object's `$$delegatedProperties` follows its `INSTANCE` field (fixture `delegprop15r44a1a5`);
         // a class's follows its `Companion` field, which kotlinc writes first (probe `classcompdeleg15u41e`).
         let at = if object {
@@ -1871,11 +1871,10 @@ pub fn class<'a>(
         // An object's `<clinit>` builds the array first, in `object_initializer`; a class with a
         // companion builds it in the companion's initializer.
         if !object && companion_field_init.is_empty() {
-            if local_user.is_empty() {
-                methods.push(delegated_properties_initializer(&name, &user_delegates));
-            } else {
-                methods.push(local_delegated_properties_initializer(&name, &local_user));
-            }
+            methods.push(delegated_refs_initializer(
+                &name,
+                &class_delegated_refs(checked)?,
+            ));
         }
     }
     let secondary_signatures = checked
@@ -4038,12 +4037,12 @@ fn user_delegate<'c, 'a>(
 /// order (a `lazy` delegate is not in the array; derived from kotlinc output, `Holder` in
 /// `delegprop15r44a1a`: `n` is `[2]` with `lz` between).
 fn user_delegate_index(checked: &CheckedClass<'_>, name: &str) -> usize {
+    // The index is counted by the front end in source order, among the members' locals too (row 15u35a2bb).
     checked
         .property_initializers
         .iter()
-        .filter(|initialized| initialized.delegate_accessors.is_some())
-        .position(|initialized| initialized.symbol.name == name)
-        .unwrap_or(0)
+        .find(|initialized| initialized.symbol.name == name)
+        .map_or(0, |initialized| initialized.delegate_index)
 }
 
 /// The JVM descriptors of a user delegate's `getValue` and `setValue`. Both take `(Any?, KProperty<*>)`, or
@@ -4772,58 +4771,55 @@ fn delegated_properties_initializer(
 /// The member functions' local user delegates of a class, as `(name, var, position)`: `position` is the local's index
 /// among all the class's local delegated properties, which names its reference `<v#position>` (derived from kotlinc
 /// output, probe `memberdeleg15u35a2b`). A `Map` delegate is a user delegate here too.
-fn local_user_entries(locals: &[kt_front::check::LocalDelegate]) -> Vec<(String, bool, usize)> {
-    locals
+/// One entry of a plain class's `$$delegatedProperties`: a user-delegated property (its getter's signature, and
+/// whether it is a `var`), or a member function's local user delegate (its name, whether it is a `var`, and its
+/// position among the class's local delegates, which names its reference `<v#N>`).
+enum DelegatedRef {
+    Property(String, String, bool),
+    Local(String, bool, usize),
+}
+
+/// The entries of a plain class's `$$delegatedProperties`, in one order: the class's user-delegated properties and
+/// its member functions' local user delegates, as they are declared (`index`). Derived from kotlinc output (probe
+/// `mixdeleg15u35a2bb`: `n` of `f`, `p`, `m` and `w` of `g`, `q` get `0`, `1`, `2`, `3`, `4` in source order; a `lazy`
+/// is in neither the array nor the order).
+fn class_delegated_refs(checked: &CheckedClass<'_>) -> Result<Vec<DelegatedRef>, String> {
+    let mut refs: Vec<(usize, DelegatedRef)> = Vec::new();
+    for initialized in checked
+        .property_initializers
+        .iter()
+        .filter(|initialized| initialized.delegate_accessors.is_some())
+    {
+        let descriptor = code::descriptor(&initialized.symbol.ty)?;
+        let getter = crate::mangle::getter_name(&initialized.symbol.name, &initialized.symbol.ty);
+        refs.push((
+            initialized.delegate_index,
+            DelegatedRef::Property(
+                initialized.symbol.name.clone(),
+                format!("{getter}(){descriptor}"),
+                initialized.symbol.is_var,
+            ),
+        ));
+    }
+    for (position, local) in checked
+        .local_delegates
         .iter()
         .enumerate()
         .filter(|(_, local)| local.user)
-        .map(|(position, local)| (local.name.clone(), local.mutable, position))
-        .collect()
+    {
+        refs.push((
+            local.index,
+            DelegatedRef::Local(local.name.clone(), local.mutable, position),
+        ));
+    }
+    refs.sort_by_key(|(index, _)| *index);
+    Ok(refs.into_iter().map(|(_, entry)| entry).collect())
 }
 
-/// The `<clinit>` that builds a class's `$$delegatedProperties` from its member functions' local user delegates: one
-/// `PropertyReference0Impl` (`MutablePropertyReference0Impl` for a `var`) each, named `<v#N>`, with flags `0`.
-fn local_delegated_properties_initializer(
-    class: &str,
-    properties: &[(String, bool, usize)],
-) -> MethodNode {
+/// The `<clinit>` that builds a plain class's `$$delegatedProperties` from its entries (see `class_delegated_refs`).
+fn delegated_refs_initializer(class: &str, refs: &[DelegatedRef]) -> MethodNode {
     let mut code = Code::default();
-    code.push_int(properties.len() as i32);
-    code.insn(Insn::Type(
-        op::ANEWARRAY,
-        "kotlin/reflect/KProperty".to_owned(),
-    ));
-    code.insn(Insn::Var(op::ASTORE, 0));
-    for (index, (name, is_var, position)) in properties.iter().enumerate() {
-        let reference = if *is_var {
-            "kotlin/jvm/internal/MutablePropertyReference0Impl"
-        } else {
-            "kotlin/jvm/internal/PropertyReference0Impl"
-        };
-        code.insn(Insn::Var(op::ALOAD, 0));
-        code.push_int(index as i32);
-        code.insn(Insn::Type(op::NEW, reference.to_owned()));
-        code.op(op::DUP);
-        code.insn(Insn::Ldc(Constant::Class(class.to_owned())));
-        code.insn(Insn::Ldc(Constant::String(name.clone())));
-        code.insn(Insn::Ldc(Constant::String(format!("<v#{position}>"))));
-        code.push_int(0);
-        code.insn(Insn::Method(
-            op::INVOKESPECIAL,
-            reference.to_owned(),
-            "<init>".to_owned(),
-            "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V".to_owned(),
-            false,
-        ));
-        code.op(op::AASTORE);
-    }
-    code.insn(Insn::Var(op::ALOAD, 0));
-    code.insn(Insn::Field(
-        op::PUTSTATIC,
-        class.to_owned(),
-        DELEGATED_PROPERTIES.to_owned(),
-        DELEGATED_PROPERTIES_DESC.to_owned(),
-    ));
+    emit_delegated_refs(&mut code, class, refs);
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
@@ -4844,17 +4840,44 @@ fn local_delegated_properties_initializer(
 
 /// The code that stores `$$delegatedProperties`: an array of the properties' `KProperty`, in `<clinit>`.
 fn emit_delegated_properties(code: &mut Code, class: &str, properties: &[(String, String, bool)]) {
-    code.push_int(properties.len() as i32);
+    let refs: Vec<DelegatedRef> = properties
+        .iter()
+        .map(|(name, signature, is_var)| {
+            DelegatedRef::Property(name.clone(), signature.clone(), *is_var)
+        })
+        .collect();
+    emit_delegated_refs(code, class, &refs);
+}
+
+/// Stores the array of a class's entries: a `PropertyReference1Impl` (`MutablePropertyReference1Impl` for a `var`) per
+/// property, a `PropertyReference0Impl` (`MutablePropertyReference0Impl`) per member local named `<v#N>`, flags `0`.
+fn emit_delegated_refs(code: &mut Code, class: &str, refs: &[DelegatedRef]) {
+    code.push_int(refs.len() as i32);
     code.insn(Insn::Type(
         op::ANEWARRAY,
         "kotlin/reflect/KProperty".to_owned(),
     ));
     code.insn(Insn::Var(op::ASTORE, 0));
-    for (index, (name, signature, is_var)) in properties.iter().enumerate() {
-        let reference = if *is_var {
-            "kotlin/jvm/internal/MutablePropertyReference1Impl"
-        } else {
-            "kotlin/jvm/internal/PropertyReference1Impl"
+    for (index, entry) in refs.iter().enumerate() {
+        let (reference, name, second) = match entry {
+            DelegatedRef::Property(name, signature, is_var) => (
+                if *is_var {
+                    "kotlin/jvm/internal/MutablePropertyReference1Impl"
+                } else {
+                    "kotlin/jvm/internal/PropertyReference1Impl"
+                },
+                name,
+                signature.clone(),
+            ),
+            DelegatedRef::Local(name, is_var, position) => (
+                if *is_var {
+                    "kotlin/jvm/internal/MutablePropertyReference0Impl"
+                } else {
+                    "kotlin/jvm/internal/PropertyReference0Impl"
+                },
+                name,
+                format!("<v#{position}>"),
+            ),
         };
         code.insn(Insn::Var(op::ALOAD, 0));
         code.push_int(index as i32);
@@ -4862,7 +4885,7 @@ fn emit_delegated_properties(code: &mut Code, class: &str, properties: &[(String
         code.op(op::DUP);
         code.insn(Insn::Ldc(Constant::Class(class.to_owned())));
         code.insn(Insn::Ldc(Constant::String(name.clone())));
-        code.insn(Insn::Ldc(Constant::String(signature.clone())));
+        code.insn(Insn::Ldc(Constant::String(second)));
         code.push_int(0);
         code.insn(Insn::Method(
             op::INVOKESPECIAL,

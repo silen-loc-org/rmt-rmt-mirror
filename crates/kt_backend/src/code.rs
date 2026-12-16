@@ -10328,6 +10328,15 @@ fn expression_inner<'a>(
                 && let Ok(wanted) = descriptor(&expr.ty())
                 && wanted.starts_with('L')
             {
+                // A `!!` of an erased generic call stored in an `Object` local is checked and stored with no cast to
+                // the expression's type (`val x: Any = m["add"]!!` over `(Double, Double) -> Double`, row 15u35g1ab,
+                // probe `fnnull15u35g1ab`: kotlinc `dup; checkNotNull; astore`, no `checkcast Function2`). Derived
+                // from kotlinc output, not from upstream source.
+                if code.not_null_store.as_ref().is_some_and(|(at, store)| {
+                    *at == std::ptr::from_ref::<Expr<'_>>(expr) as usize && store == OBJECT_DESCRIPTOR
+                }) {
+                    return Ok(OBJECT_DESCRIPTOR.to_owned());
+                }
                 checkcast_parameter(code, operand, &pushed, &expr.ty())?;
                 return Ok(wanted);
             }

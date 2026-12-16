@@ -3050,7 +3050,14 @@ impl<'s, 'a> Checker<'s, 'a> {
                         } else {
                             &self.local_delegates
                         };
-                        let index = list.iter().filter(|local| local.user).count();
+                        // A member function's user delegate takes the next index of the class's `$$delegatedProperties`,
+                        // after the class's user-delegated properties and member locals before it in source order
+                        // (row 15u35a2bb; derived from kotlinc output, probe `mixdeleg15u35a2bb`).
+                        let index = if member {
+                            self.class_user_delegates
+                        } else {
+                            list.iter().filter(|local| local.user).count()
+                        };
                         // A `val` `Map` delegate is a user delegate with no accessor: its reference is in
                         // `$$delegatedProperties`, and its getter reads the map (row 15u35a1a).
                         // A `var` `Map` delegate is written with `Map.put` (row 15u35a1aa), so its setter is `set_map`.
@@ -3103,13 +3110,18 @@ impl<'s, 'a> Checker<'s, 'a> {
                         );
                         // A member function's local delegates are in its class's metadata, not the file facade's
                         // (`class_local_variable`, row 15u35a2a).
+                        let user_delegate = user.is_some() || map || interface;
                         let local = crate::check::LocalDelegate {
                             name: property.name.clone(),
                             ty: value_type.clone(),
-                            user: user.is_some() || map || interface,
+                            user: user_delegate,
                             mutable: property.mutable,
+                            index,
                         };
                         if member {
+                            if user_delegate {
+                                self.class_user_delegates += 1;
+                            }
                             self.member_local_delegates.push(local);
                         } else {
                             self.local_delegates.push(local);
