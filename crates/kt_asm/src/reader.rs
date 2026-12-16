@@ -245,6 +245,12 @@ fn parse_pool(reader: &mut Reader<'_>) -> ReadResult<Pool> {
 }
 
 fn decode_modified_utf8(raw: &[u8]) -> ReadResult<String> {
+    // ASCII is the same in modified UTF-8 and UTF-8, and it is almost every string of a class file.
+    if raw.is_ascii()
+        && let Ok(text) = std::str::from_utf8(raw)
+    {
+        return Ok(text.to_owned());
+    }
     let truncated_string =
         || "a modified UTF-8 string ends in the middle of a character".to_owned();
     let mut units = Vec::new();

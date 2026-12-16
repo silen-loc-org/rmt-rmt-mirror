@@ -76,6 +76,37 @@ pub fn read_class(bytes: &[u8]) -> Result<ClassInfo, String> {
     })
 }
 
+/// Reads the access flags of a class file only: the constant pool is skipped without decoding its
+/// strings, which is most of the cost of `read_class` on a large library class.
+pub fn read_access_flags(bytes: &[u8]) -> Result<u16, String> {
+    let mut reader = Reader { bytes, position: 0 };
+    if reader.u32()? != 0xCAFE_BABE {
+        return Err("not a class file".to_owned());
+    }
+    reader.skip(4)?;
+    let count = usize::from(reader.u16()?);
+    let mut index = 1;
+    while index < count {
+        let tag = reader.u8()?;
+        match tag {
+            1 => {
+                let length = usize::from(reader.u16()?);
+                reader.skip(length)?;
+            }
+            3 | 4 | 9..=12 | 17 | 18 => reader.skip(4)?,
+            5 | 6 => {
+                reader.skip(8)?;
+                index += 1;
+            }
+            7 | 8 | 16 | 19 | 20 => reader.skip(2)?,
+            15 => reader.skip(3)?,
+            _ => return Err(format!("unknown constant tag {tag}")),
+        }
+        index += 1;
+    }
+    reader.u16()
+}
+
 /// Returns the `kotlin.Metadata` annotation of the class file, or `None` if it has none.
 pub fn read_kotlin_metadata(bytes: &[u8]) -> Result<Option<KotlinMetadata>, String> {
     read_class(bytes).map(|class| class.metadata)
@@ -132,8 +163,10 @@ fn strings(items: Vec<Value>) -> Result<Vec<String>, String> {
         .collect()
 }
 
-enum Constant {
-    Utf8(String),
+enum Constant<'a> {
+    /// The raw modified UTF-8 bytes, decoded when the entry is read: most entries of a library class
+    /// are never read, and decoding all of them was a fifth of a small compile.
+    Utf8(&'a [u8]),
     Integer(i32),
     Class(u16),
     Str(u16),
@@ -149,12 +182,12 @@ enum Constant {
     Other,
 }
 
-struct Pool(Vec<Constant>);
+struct Pool<'a>(Vec<Constant<'a>>);
 
-impl Pool {
+impl Pool<'_> {
     fn utf8(&self, index: u16) -> Result<String, String> {
         match self.0.get(usize::from(index)) {
-            Some(Constant::Utf8(text)) => Ok(text.clone()),
+            Some(Constant::Utf8(bytes)) => Ok(modified_utf8(bytes)),
             _ => Err(format!("constant {index} is not a Utf8 entry")),
         }
     }
@@ -527,8 +560,8 @@ struct Reader<'a> {
     position: usize,
 }
 
-impl Reader<'_> {
-    fn take(&mut self, length: usize) -> Result<&[u8], String> {
+impl<'a> Reader<'a> {
+    fn take(&mut self, length: usize) -> Result<&'a [u8], String> {
         let end = self.position + length;
         let slice = self
             .bytes
@@ -556,7 +589,7 @@ impl Reader<'_> {
         Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    fn constant_pool(&mut self) -> Result<Pool, String> {
+    fn constant_pool(&mut self) -> Result<Pool<'a>, String> {
         let count = usize::from(self.u16()?);
         let mut entries = vec![Constant::Other];
         while entries.len() < count {
@@ -565,7 +598,7 @@ impl Reader<'_> {
                 1 => {
                     let length = usize::from(self.u16()?);
                     let bytes = self.take(length)?;
-                    entries.push(Constant::Utf8(modified_utf8(bytes)));
+                    entries.push(Constant::Utf8(bytes));
                 }
                 3 => {
                     let bytes = self.take(4)?;
@@ -701,6 +734,12 @@ impl Reader<'_> {
 }
 
 fn modified_utf8(bytes: &[u8]) -> String {
+    // ASCII is the same in modified UTF-8 and UTF-8, and it is almost every string of a class file.
+    if bytes.is_ascii()
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        return text.to_owned();
+    }
     let mut text = String::new();
     let mut i = 0;
     while i < bytes.len() {

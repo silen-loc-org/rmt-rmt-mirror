@@ -13,5 +13,10 @@ unsafe_code = "forbid"
 # Incremental release builds: the edit loop rebuilds `target/release/rmt` after every change, and
 # incremental compilation halves that (7.2 s to 3.9 s for a one-line change in `kt_backend`). The
 # output of rmt does not depend on how rmt itself was compiled.
+#
+# `lto = "off"`: the default (`false`) runs ThinLTO across the codegen units of each crate, and on an
+# incremental rebuild that step took 7.3 s of the 12 s that a one-line change in `code.rs` cost. Off,
+# the same edit rebuilds in 7.9 s (4 s in the other large files); rmt runs about 10% slower.
 [profile.release]
 incremental = true
+lto = "off"

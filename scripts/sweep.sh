@@ -28,6 +28,9 @@ kotlinc_bin=$(command -v kotlinc)
 stdlib="$(dirname "$kotlinc_bin")/../lib/kotlin-stdlib.jar"
 kotlinc_version=$(cat "$(dirname "$kotlinc_bin")/../build.txt" 2> /dev/null || kotlinc -version 2>&1)
 cache=${RMT_SWEEP_CACHE:-$(git rev-parse --path-format=absolute --git-common-dir)/rmt-cache/sweep}
+# The JVM's output for rmt's classes of a program, keyed by those bytes and the JVM version.
+run_cache=${RMT_SWEEP_RUN_CACHE:-$(git rev-parse --path-format=absolute --git-common-dir)/rmt-cache/sweep-rmt-run}
+java_version=$(java -version 2>&1)
 if [[ $# -gt 0 ]]; then files=("$@"); else files=(tests/sweep/*.kt); fi
 
 one() {
@@ -57,19 +60,31 @@ one() {
     echo "$name refused: $(grep -m1 . "$out/rmt.log" | cut -c1-120)"
     return
   fi
-  java -cp "$out/classes:$stdlib" "$main" > "$out/run.txt" 2>&1
+  # Classes byte-identical to kotlinc's run exactly as kotlinc's build did (its output is cached), so
+  # the JVM is started only for classes that differ, and its output is cached too, keyed by the bytes
+  # of rmt's classes and the JVM: an unchanged program is not run again.
+  if diff -rq "$entry/classes" "$out/classes" > /dev/null 2>&1; then
+    echo "$name ok-identical"
+    return
+  fi
+  local run_key run_entry
+  run_key=$( { echo "$name"; echo "$java_version"; (cd "$out/classes" && find . -type f | LC_ALL=C sort | xargs cat); } | sha256sum | cut -d' ' -f1)
+  run_entry="$run_cache/$run_key"
+  if [[ -f $run_entry ]]; then
+    cp "$run_entry" "$out/run.txt"
+  else
+    java -cp "$out/classes:$stdlib" "$main" > "$out/run.txt" 2>&1
+    mkdir -p "$run_cache"
+    cp "$out/run.txt" "$run_entry.$$" && mv "$run_entry.$$" "$run_entry"
+  fi
   if ! cmp -s "$out/run.txt" "$entry/run.txt"; then
     echo "$name BAD: rmt printed [$(head -c 120 "$out/run.txt" | tr '\n' '|')], kotlinc's build [$(head -c 80 "$entry/run.txt" | tr '\n' '|')]"
     return
   fi
-  if diff -rq "$entry/classes" "$out/classes" > /dev/null 2>&1; then
-    echo "$name ok-identical"
-  else
-    echo "$name ok-run (bytes differ)"
-  fi
+  echo "$name ok-run (bytes differ)"
 }
 export -f one
-export rmt work stdlib kotlinc_version cache
+export rmt work stdlib kotlinc_version cache run_cache java_version
 results=$(printf '%s\n' "${files[@]}" | xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'one "$@"' _ {} | sort)
 echo "$results"
 total=$(wc -l <<< "$results")

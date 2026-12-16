@@ -396,16 +396,26 @@ impl<'a> Module<'a> {
             .filter(|class| class.symbol.kind == ClassKind::Interface)
             .map(|class| class.symbol.id.internal_name())
             .collect();
+        // Only the access flags are read, once per class: a full parse of each bound's class file
+        // (methods and code) took 70% of a small compile.
+        let library_interfaces: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
         crate::code::set_type_param_bounds(&check.type_params, |bound| match bound {
             Type::Class { id, .. } => {
                 let internal = id.internal_name();
-                !source_interfaces.contains(&internal)
-                    && !classpath
-                        .class_file(&crate::code::jvm_name(&internal))
-                        .ok()
-                        .flatten()
-                        .and_then(|bytes| kt_asm::reader::read_class(&bytes).ok())
-                        .is_some_and(|node| node.access & ACC_INTERFACE != 0)
+                if source_interfaces.contains(&internal) {
+                    return false;
+                }
+                if let Some(interface) = library_interfaces.borrow().get(&internal) {
+                    return !*interface;
+                }
+                let interface = classpath
+                    .class_file(&crate::code::jvm_name(&internal))
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| kt_classfile::read_access_flags(&bytes).ok())
+                    .is_some_and(|access| i32::from(access) & ACC_INTERFACE != 0);
+                library_interfaces.borrow_mut().insert(internal, interface);
+                !interface
             }
             _ => false,
         });

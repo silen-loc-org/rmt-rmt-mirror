@@ -11,7 +11,7 @@ pub use constant_pool::{Bootstrap, BootstrapArgument};
 pub use method::{IntCompare, IntOp, Label, Method, MethodWriter, VerificationType};
 pub use reader::{
     ClassInfo, InnerClassEntry, Instruction, JavaClass, JavaMember, KotlinMetadata, LocalVariable,
-    Member, MethodCode, MethodInfo, Op, SourceRange, kotlin_stratum_ranges, read_class,
-    read_java_class, read_kotlin_metadata, read_method_code, read_source_debug_extension,
-    read_source_file,
+    Member, MethodCode, MethodInfo, Op, SourceRange, kotlin_stratum_ranges, read_access_flags,
+    read_class, read_java_class, read_kotlin_metadata, read_method_code,
+    read_source_debug_extension, read_source_file,
 };
