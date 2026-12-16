@@ -3702,6 +3702,45 @@ fn unbox_accessor(kind: char) -> (&'static str, &'static str) {
 
 /// Pops `count` operand-stack entries of an instruction that reads them as plain values; a boxed entry
 /// there is a use the rewrite does not handle.
+/// The `checkcast Number; intValue` and `Integer.valueOf(I)` after the `checkcast Number` at `index`, when the box
+/// is stored as `checkcast Comparable; astore` (the erased `R` local of `maxByOrNull { it.value }` over an `Int`).
+/// Returns the indices of the `intValue` and the `valueOf`. Labels between them are passed over only when no jump
+/// goes to them. Derived from kotlinc output (fixture `maxby15u19aaaa`: `getValue; checkcast Integer; checkcast
+/// Comparable; astore`, no `intValue` and no `valueOf`; the pinned sources are not fetched here).
+fn reboxed_int(insns: &[Insn], index: usize) -> Option<(usize, usize)> {
+    let next_real =
+        |from: usize| (from..insns.len()).find(|at| !matches!(insns[*at], Insn::Label(_)));
+    let unbox = next_real(index + 1)?;
+    let rebox = next_real(unbox + 1)?;
+    let cast = next_real(rebox + 1)?;
+    let store = next_real(cast + 1)?;
+    let is_intvalue = matches!(&insns[unbox], Insn::Method(op::INVOKEVIRTUAL, owner, name, desc, _)
+        if owner == "java/lang/Number" && name == "intValue" && desc == "()I");
+    let is_valueof = matches!(&insns[rebox], Insn::Method(op::INVOKESTATIC, owner, name, desc, _)
+        if owner == "java/lang/Integer" && name == "valueOf" && desc == "(I)Ljava/lang/Integer;");
+    let is_cast =
+        matches!(&insns[cast], Insn::Type(op::CHECKCAST, class) if class == "java/lang/Comparable");
+    let is_store = matches!(&insns[store], Insn::Var(op::ASTORE, _));
+    // Only a `Map.Entry.getValue()` read: kotlinc casts its `Object` to `Integer` (fixture `maxby15u19aaaa`). A
+    // `Pair.second` read keeps `checkcast Number; intValue` and the `int` store (fixture `safecalltemp15u37u`).
+    let from_entry = (0..index)
+        .rev()
+        .find(|at| !matches!(insns[*at], Insn::Label(_)))
+        .is_some_and(|at| {
+            matches!(&insns[at], Insn::Method(_, owner, name, _, _)
+            if owner == "java/util/Map$Entry" && name == "getValue")
+        });
+    let jumped_over = insns[index + 1..rebox].iter().any(|insn| match insn {
+        Insn::Label(label) => insns
+            .iter()
+            .any(|other| matches!(other, Insn::Jump(_, target) if target == label)),
+        _ => false,
+    });
+    (is_intvalue && is_valueof && is_cast && is_store && from_entry && !jumped_over
+        && matches!(insns[index], Insn::Type(op::CHECKCAST, ref class) if class == "java/lang/Number"))
+    .then_some((unbox, rebox))
+}
+
 fn take_plain(stack: &mut Vec<Option<(char, usize)>>, count: usize) -> Option<()> {
     for _ in 0..count {
         if stack.pop().flatten().is_some() {
@@ -3816,8 +3855,14 @@ fn scan_boxes(
     // fixture `intfold15u44b2ba`, both lambdas' `valueOf` and the `checkcast Number; intValue` after the join go).
     let mut carried: HashMap<usize, Vec<Option<char>>> = HashMap::new();
     let mut resolved: HashSet<usize> = HashSet::new();
+    // The instructions a re-boxing `checkcast Integer` took the place of (`reboxed_int`), passed over by the scan.
+    let mut skipped: HashSet<usize> = HashSet::new();
     let mut index = 0;
     while index < insns.len() {
+        if skipped.contains(&index) {
+            index += 1;
+            continue;
+        }
         match &insns[index] {
             Insn::Label(label) => {
                 if loop_heads.contains(label) {
@@ -3968,6 +4013,25 @@ fn scan_boxes(
             Insn::Type(opcode, descriptor) => match *opcode {
                 op::NEW => stack.push(None),
                 op::CHECKCAST => {
+                    // A plain `Object` unboxed to an `int` and boxed again for an erased `Comparable` local
+                    // (`maxByOrNull { it.value }` over a `Map<String, Int>`) is the `Integer` cast alone, as kotlinc has it.
+                    if stack.last().copied().flatten().is_none()
+                        && let Some((unbox, rebox)) = reboxed_int(insns, index)
+                    {
+                        scan.replaced[index] = Some(vec![Insn::Type(
+                            op::CHECKCAST,
+                            "java/lang/Integer".to_owned(),
+                        )]);
+                        scan.removed[unbox] = true;
+                        scan.removed[rebox] = true;
+                        scan.boxes += 1;
+                        skipped.insert(unbox);
+                        skipped.insert(rebox);
+                        take_plain(&mut stack, 1)?;
+                        stack.push(None);
+                        index += 1;
+                        continue;
+                    }
                     if let Some((kind, _)) = stack.last().copied().flatten() {
                         let next = insns.get(index + 1);
                         let (accessor, accessor_desc) = unbox_accessor(kind);

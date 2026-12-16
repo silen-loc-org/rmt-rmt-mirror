@@ -3094,6 +3094,19 @@ impl<'s, 'a> Checker<'s, 'a> {
                 {
                     self.set_flow(FlowKey::Local(id), assigned);
                 }
+                // A `var` of a nullable `String` initialized with a `String` literal is known non-null until it is
+                // assigned: `var t: String? = "q"; t = t ?: "z"` folds to `t` (derived from kotlinc output, sweep
+                // `s15u12c`: `astore_1; aload_1; println`, no `dup; ifnonnull`).
+                if let Some(Expr::Const {
+                    value: Constant::String(_),
+                    ..
+                }) = &value
+                    && property.mutable
+                    && self.local_type(id).is_marked_nullable()
+                    && self.local_type(id).with_nullable(false) == Type::string()
+                {
+                    self.set_flow(FlowKey::Local(id), self.local_type(id).with_nullable(false));
+                }
                 // A `val` initialized with a smart-cast value keeps the cast type.
                 Statement::Local {
                     id,
@@ -3933,6 +3946,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                     } else if assigned_null(&self.local_type(id), &value) {
                         // After `x = null` the value is known to be `null`, which folds `x ?: y` to `y`.
                         self.set_flow(FlowKey::Local(id), Type::nothing().with_nullable(true));
+                    } else if self.local_type(id).with_nullable(false) == Type::string()
+                        && self.local_type(id).is_marked_nullable()
+                        && value.ty() == Type::string()
+                    {
+                        // A `String?` local assigned a non-null `String` is smart cast to `String` until it is assigned
+                        // again (`t = t ?: "z"`, then `println(t)`; derived from kotlinc output, sweep `s15u12c`).
+                        self.set_flow(FlowKey::Local(id), Type::string());
                     }
                     return Ok(Expr::SetLocal {
                         id,
