@@ -94,6 +94,8 @@ struct Applicable<'s, 'a> {
     /// How many arguments need a SAM conversion: such a candidate is less specific than one that
     /// takes the arguments as they are (ConeOverloadConflictResolver's SAM discrimination).
     sam_conversions: usize,
+    /// The arguments that take a `vararg` parameter's element type (not a spread or an array).
+    element_args: Vec<usize>,
 }
 
 impl<'s, 'a> Checker<'s, 'a> {
@@ -1660,6 +1662,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             return Ok(None);
         };
         let mut sam_conversions = 0;
+        let mut element_args = Vec::new();
         for (param, mapped) in params.iter().zip(&mapping) {
             let indices: Vec<usize> = match mapped {
                 Mapped::Single(index) => vec![*index],
@@ -1672,6 +1675,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     (Mapped::Vararg(_), Some(element))
                         if !arg.spread && !named_array_argument(arg) =>
                     {
+                        element_args.push(index);
                         element.clone()
                     }
                     _ => param.ty.clone(),
@@ -1779,6 +1783,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             type_args,
             receiver,
             sam_conversions,
+            element_args,
         }))
     }
 
@@ -1917,15 +1922,20 @@ impl<'s, 'a> Checker<'s, 'a> {
         }
         let mut a_types = Vec::new();
         let mut b_types = Vec::new();
+        // Each argument both candidates take is compared at its parameter type; an argument of a
+        // `vararg` parameter at the element type (`tag("solo")` of `tag(vararg String)` is more
+        // specific than `tag(Any?)`, as kotlinc picks it: row 15u48cabbaaa).
+        // Whether a pair is an element pair (`vararg` of either candidate), in `element_pairs`.
+        let mut element_pairs = Vec::new();
         for (index, mapped) in a.mapping.iter().enumerate() {
-            if let Mapped::Single(arg) = mapped
-                && let Some(b_index) = b
-                    .mapping
-                    .iter()
-                    .position(|m| matches!(m, Mapped::Single(other) if other == arg))
-            {
-                a_types.push(original_param_type(a, index));
-                b_types.push(original_param_type(b, b_index));
+            for arg in mapped_args(mapped) {
+                if let Some(b_index) = b.mapping.iter().position(|m| mapped_args(m).contains(&arg))
+                {
+                    a_types.push(argument_param_type(a, index, arg));
+                    b_types.push(argument_param_type(b, b_index, arg));
+                    element_pairs
+                        .push(a.element_args.contains(&arg) || b.element_args.contains(&arg));
+                }
             }
         }
         if let (Some(ra), Some(rb)) = (
@@ -1934,6 +1944,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         ) {
             a_types.push(ra.clone());
             b_types.push(rb.clone());
+            element_pairs.push(false);
         }
         // Two type parameters at the same position compare by their upper bounds: `T.use` on
         // `Closeable?` is more specific than `T.use` on `AutoCloseable?`, which kotlinc picks.
@@ -1949,7 +1960,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let free = inference.fresh(&b.candidate.function.type_params);
         let mut all = true;
         let mut strict = false;
-        for (ta, tb) in a_types.iter().zip(&b_types) {
+        for ((ta, tb), element) in a_types.iter().zip(&b_types).zip(&element_pairs) {
             if let (Some(ra), Some(rb)) = (integer_rank(ta), integer_rank(tb))
                 && ra != rb
             {
@@ -1964,6 +1975,11 @@ impl<'s, 'a> Checker<'s, 'a> {
             if !inference.add_subtype(ta, &tb_free)? {
                 all = false;
                 break;
+            }
+            // An element pair of generic types (`(T) -> R` of `vararg` and of a non-vararg candidate)
+            // is equally specific: the two type parameters differ, but neither is more specific.
+            if *element && (mentions_type_param(ta) || mentions_type_param(tb)) {
+                continue;
             }
             if !self.session.is_subtype(tb, ta)? {
                 strict = true;
@@ -3272,6 +3288,41 @@ fn original_param_type(applicable: &Applicable<'_, '_>, index: usize) -> Type {
         .get(index)
         .map(|p| substitute(&p.ty, &applicable.candidate.substitution))
         .unwrap_or(Type::Error)
+}
+
+/// The arguments a mapped parameter takes.
+fn mapped_args(mapped: &Mapped) -> Vec<usize> {
+    match mapped {
+        Mapped::Single(arg) => vec![*arg],
+        Mapped::Vararg(args) => args.clone(),
+        Mapped::Default => Vec::new(),
+    }
+}
+
+/// Whether a type mentions a type parameter.
+fn mentions_type_param(ty: &Type) -> bool {
+    match ty {
+        Type::Param { .. } => true,
+        Type::Class { args, .. } => args.iter().any(|arg| match arg {
+            TypeArg::Type(_, inner) => mentions_type_param(inner),
+            TypeArg::Star => false,
+        }),
+        Type::Flexible(lower, upper) => mentions_type_param(lower) || mentions_type_param(upper),
+        Type::Error => false,
+    }
+}
+
+/// The type an argument is compared at for candidate `applicable`: the element type of a `vararg`
+/// parameter for an argument that is one of its elements, else the parameter type.
+fn argument_param_type(applicable: &Applicable<'_, '_>, index: usize, arg: usize) -> Type {
+    match applicable.candidate.function.params.get(index) {
+        Some(p) if applicable.element_args.contains(&arg) && p.vararg_element.is_some() => p
+            .vararg_element
+            .as_ref()
+            .map(|e| substitute(e, &applicable.candidate.substitution))
+            .unwrap_or(Type::Error),
+        _ => original_param_type(applicable, index),
+    }
 }
 
 /// The preference between integer types for an integer literal: `Int` first, then `Long`, then

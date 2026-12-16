@@ -1575,6 +1575,16 @@ impl<'a> Code<'a> {
         self.lines.len()
     }
 
+    /// The jump of a `&&` or `||` left operand that ended an inline expansion writes the line mark that the
+    /// reset asked for, so the reset is used up: the right operand's constant is not marked again
+    /// (`it.isEmpty() || it.length == 1` in one line has `line 2` once before its `ifne`s and `iconst_1`
+    /// unmarked; derived from kotlinc output, fixture `orconst15u49aabbaaaaa`).
+    pub fn consume_line_reset(&mut self) {
+        if self.line_reset_at == Some(self.lines.len()) {
+            self.line_reset_at = None;
+        }
+    }
+
     /// The line of a `return`. kotlinc's `markLineNumber` writes it again when the last inline
     /// expansion reset its last line and no entry was written since, even when the line is the same:
     /// `fun f(c: Char): Int = c.code` (`Char.code` is `@InlineOnly`) has `line 1: 0` and `line 1: 1`.
@@ -19682,7 +19692,23 @@ pub(crate) fn vararg_array<'a>(
     // reference or array element is an `anewarray` of its class or array descriptor.
     let array = format!("[{element_descriptor}");
     if elements.iter().any(|(spread, _)| *spread) {
-        return spread_array(code, facades, elements, &element_descriptor, &array);
+        // The callee's erased vararg element: a type parameter erases to its bound (`Object` if unbounded), and
+        // the copy of a spread array is cast to it only when it is not `Object[]`. Derived from kotlinc output
+        // (probe `p1`: `g(*words)` of `vararg x: T` and `h(*words)` of `vararg x: Any` have no `checkcast`;
+        // `k(*words)` of `CharSequence` and `m(*words)` of `T : String` do; upstream path not read).
+        let erased = if matches!(element, Type::Param { .. }) {
+            descriptor(element)?
+        } else {
+            element_descriptor.clone()
+        };
+        return spread_array(
+            code,
+            facades,
+            elements,
+            &element_descriptor,
+            &array,
+            &erased,
+        );
     }
     let (create, store) = match element_descriptor.as_str() {
         "Z" => (Some(4), op::BASTORE),
@@ -19839,6 +19865,7 @@ fn spread_array<'a>(
     elements: &[&(bool, Expr<'a>)],
     element_descriptor: &str,
     array: &str,
+    erased: &str,
 ) -> Result<(), String> {
     // A primitive element (`I`, `J`, ...) has a `kotlin/jvm/internal/<Type>SpreadBuilder` and a primitive array.
     let primitive = element_descriptor.len() == 1;
@@ -19889,7 +19916,9 @@ fn spread_array<'a>(
             "([Ljava/lang/Object;I)[Ljava/lang/Object;".to_owned(),
             false,
         ));
-        code.insn(Insn::Type(op::CHECKCAST, array.to_owned()));
+        if erased != OBJECT_DESCRIPTOR {
+            code.insn(Insn::Type(op::CHECKCAST, format!("[{erased}")));
+        }
         return Ok(());
     }
     if primitive {
@@ -28901,6 +28930,7 @@ fn jump<'a>(
         Expr::Or { left, right, .. } => {
             let skip = code.new_label();
             jump(code, facades, left, skip, true)?;
+            code.consume_line_reset();
             mark_operand_read(code, right);
             jump_operand(code, facades, right, label, false)?;
             code.mark(skip);

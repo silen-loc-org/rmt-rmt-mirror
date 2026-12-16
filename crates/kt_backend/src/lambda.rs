@@ -1309,7 +1309,8 @@ fn lambda_with<'a>(
             continue;
         };
         // A value class over a primitive is never null, and kotlinc checks no entry for it (derived from kotlinc output, probe `gp_qty`).
-        if descriptor.starts_with('L')
+        // An array parameter (`Array<String>`, descriptor `[`) is a reference too (probe 15u48cabbab).
+        if descriptor.starts_with(['L', '['])
             && !platform_parameters
             && !body.value_class_locals.contains_key(id)
             && (matches!(
