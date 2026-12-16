@@ -1992,17 +1992,38 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                     _ => false,
                 };
-                let left = self.expr(
-                    left,
-                    expected.map(|t| t.clone().with_nullable(true)).as_ref(),
-                );
-                self.keep_safe_access = false;
-                let left = left?;
+                // Without an expected type, a generic call on the left takes the right side's type as its expected type
+                // (`println(tryOr(null) { abort() } ?: "none")`: kotlinc fixes `T` to `String?`, with a `checkcast String`
+                // on the call, derived from kotlinc output, fixture `elvisnothing15u49abaaa`). Only a string literal on the
+                // right is typed first: a right call such as `emptyMap()` needs the left type (`safechain15s4`).
+                let (left, right) = if expected.is_none()
+                    && matches!(left, ast::Expr::Call { .. })
+                    && matches!(right, ast::Expr::String { .. })
+                {
+                    let keep_safe = std::mem::replace(&mut self.keep_safe_access, false);
+                    let right = self.expr(right, None)?;
+                    let right_type = right.ty();
+                    let left_expected =
+                        (!is_nothing(&right_type)).then(|| right_type.with_nullable(true));
+                    self.keep_safe_access = keep_safe;
+                    let left = self.expr(left, left_expected.as_ref());
+                    self.keep_safe_access = false;
+                    (left?, right)
+                } else {
+                    let left = self.expr(
+                        left,
+                        expected.map(|t| t.clone().with_nullable(true)).as_ref(),
+                    );
+                    self.keep_safe_access = false;
+                    let left = left?;
+                    let left_type = left.ty();
+                    let right = self.expr(
+                        right,
+                        expected.or(Some(&left_type.clone().with_nullable(false))),
+                    )?;
+                    (left, right)
+                };
                 let left_type = left.ty();
-                let right = self.expr(
-                    right,
-                    expected.or(Some(&left_type.clone().with_nullable(false))),
-                )?;
                 let right_type = right.ty();
                 // An elvis on a `val` whose value is known (`val acc: Int? = 10; acc ?: 0`): kotlinc folds the whole
                 // elvis, to the left side as non-null for a literal, to the right side for `null`; the local is stored
