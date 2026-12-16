@@ -4275,6 +4275,7 @@ impl<'a> Code<'a> {
         let insns = remove_null_casts(insns);
         let insns = simplify_known_safe_call_patterns(insns, &self.lines, &self.handlers, &locals);
         let insns = optimize_temporary_vals(insns, &locals, &self.handlers, self.parameter_end);
+        let insns = remove_nops_before_goto(insns, &self.handlers);
         let (insns, lines) = eliminate_handler_result_temporaries(
             insns,
             &locals,
@@ -9796,6 +9797,12 @@ fn expression_inner<'a>(
             code.erased_argument = erased_value_class_left;
             code.keep_platform_wrapper = platform_primitive_elvis && platform_local_left;
             code.boxed_store = boxed_elvis || (platform_primitive_elvis && platform_call_left);
+            // The elvis temporary of an inline left side (see `elvis_value`; row 15u49aabbaa, probe `b10`).
+            let elvis_slots = has_inline_lambda_call(facades, left).then(|| {
+                let saved = code.save_slots();
+                code.temporary(OBJECT_DESCRIPTOR);
+                saved
+            });
             let inside_condition = std::mem::replace(&mut code.inside_condition, true);
             let descriptor = expression(code, facades, left);
             code.erased_argument = false;
@@ -9804,6 +9811,9 @@ fn expression_inner<'a>(
             code.boxed_store = false;
             code.inside_condition = inside_condition;
             code.elvis_end = None;
+            if let Some(saved) = elvis_slots {
+                code.free_temporaries(saved);
+            }
             let mut descriptor = descriptor?;
             if !descriptor.starts_with('L') {
                 return Err("an elvis of a primitive value is not lowered yet (row 15r35aq15f)".to_owned());
@@ -19707,6 +19717,13 @@ pub(crate) fn vararg_array<'a>(
         if elem_line != 0 {
             code.line(elem_line);
         }
+        // An `arrayOf(...)` element is a fresh array: its own vararg temporary is freed once it is stored, so the
+        // next element's temporary takes the same slot (`arrayOf(arrayOf("a"), arrayOf("b", "c"))`: `astore_2`
+        // twice). Derived from kotlinc output (probe `target/probe-15u48cabb`, fixture `arrtmp15u48cabb`), as for
+        // an `arrayOf` argument (`interleave(arrayOf(1, 2), arrayOf(3))`, `free_temporaries` in `argument`).
+        let element_saved = code.save_slots();
+        let element_is_array = matches!(value, Expr::Call { function, .. }
+            if function.name == "arrayOf" && matches!(function.origin, Origin::Builtin));
         // A lambda's box of a value class passed as an element of its own class or of an `Object` array is stored as
         // it is (derived from kotlinc output, probe `s15u40e4a`: `listOf(it, it)` is `aload_0; aastore` per element).
         let mut pushed = if lambda_box_local(code, value).is_some_and(|(_, descriptor)| {
@@ -19757,6 +19774,9 @@ pub(crate) fn vararg_array<'a>(
             box_for(code, &pushed, &value.ty());
         }
         code.op(store);
+        if element_is_array {
+            code.free_temporaries(element_saved);
+        }
     }
     if vararg_line != 0 {
         code.line(vararg_line);
@@ -21556,6 +21576,27 @@ fn negate_jumps_over_gotos(insns: Vec<Insn>, referenced: &HashSet<usize>) -> Vec
         }
         out.push(insns[index].clone());
         index += 1;
+    }
+    out
+}
+
+/// kotlinc's `simplifyTrivialInstructions` removes a `nop` that is immediately followed by a `goto`
+/// (a `goto` is meaningful), unless the `nop` follows a try-catch start label. The then-branch's inlined
+/// `Unit` lambda leaves such a `nop` before the branch's `goto` (probes `p1`, `p2`, `ifPos`, fixture
+/// `ifelse15u48bbab`). Derived from kotlinc output, and from
+/// compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/temporaryVals/TemporaryVariablesEliminationTransformer.kt:simplifyTrivialInstructions.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/temporaryVals/TemporaryVariablesEliminationTransformer.kt:simplifyTrivialInstructions
+fn remove_nops_before_goto(insns: Vec<Insn>, handlers: &[TryCatchNode]) -> Vec<Insn> {
+    let tcb_starts: HashSet<usize> = handlers.iter().map(|handler| handler.start).collect();
+    let mut out = Vec::with_capacity(insns.len());
+    for (index, insn) in insns.iter().enumerate() {
+        let is_nop = matches!(insn, Insn::Op(op::NOP | OPTIONAL_NOP));
+        let before_goto = matches!(insns.get(index + 1), Some(Insn::Jump(op::GOTO, _)));
+        let after_tcb_start = matches!(index.checked_sub(1).map(|prev| &insns[prev]), Some(Insn::Label(label)) if tcb_starts.contains(label));
+        if is_nop && before_goto && !after_tcb_start {
+            continue;
+        }
+        out.push(insn.clone());
     }
     out
 }
@@ -26880,9 +26921,22 @@ fn elvis_value<'a>(
     if start != 0 {
         code.line(start);
     }
+    // An elvis whose left side holds an inline call keeps a temporary for the left value while the call is lowered
+    // (derived from kotlinc output with `-Xno-optimize`, row 15u49aabbaa, probe `b10`: `val first: Any = values
+    // .firstOrNull { .. } ?: "x"` after a `map` statement; the elvis temporary is slot 2, the call's receiver 3 and
+    // marker 4, and `TemporaryVariablesElimination` folds the temporary into `dup; ifnonnull`). The slot is freed
+    // after, so `remove_unused_local_variables` compacts it when nothing else uses it.
+    let elvis_slots = has_inline_lambda_call(facades, left).then(|| {
+        let saved = code.save_slots();
+        code.temporary(OBJECT_DESCRIPTOR);
+        saved
+    });
     let inside_condition = std::mem::replace(&mut code.inside_condition, true);
     let lowered = expression(code, facades, left);
     code.inside_condition = inside_condition;
+    if let Some(saved) = elvis_slots {
+        code.free_temporaries(saved);
+    }
     let left_descriptor = lowered?;
     if left_descriptor != own {
         return Err(format!(

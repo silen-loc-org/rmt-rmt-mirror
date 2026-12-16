@@ -10068,9 +10068,22 @@ fn lambda_ends_with_nothing(lambda: &Lambda<'_>) -> bool {
 /// kotlinc writes the call's line again at the handler of the library's `try` (derived from kotlinc output,
 /// sweep `s15u22d`: `runCatching { error("no") }`, `line 2: 0` after the lambda's `line 2: 11`).
 fn lambda_ends_with_throw(lambda: &Lambda<'_>) -> bool {
-    let ends = |last: &Expr<'_>| {
+    let throws = |last: &Expr<'_>| {
         matches!(last, Expr::Throw { .. })
             || (matches!(last, Expr::Call { .. }) && code::is_nothing(&last.ty()))
+    };
+    // A `try` whose body ends in a throw (`try { error(..) } finally { .. }` as the lambda's last expression)
+    // is the same shape: kotlinc writes the call's line at the library's handler (derived from kotlinc output,
+    // sweep `s15u38z`: `runCatching { try { error("inner") } finally { .. } }`, `line 5: 0` after the finally's
+    // handler; probe `p2`, `try { error("inner") } catch (e: IllegalStateException) { throw e }`, `line 2: 0`).
+    let ends = |last: &Expr<'_>| {
+        throws(last)
+            || matches!(last, Expr::Try { body, .. } if match &**body {
+                Expr::Block { statements, .. } => {
+                    matches!(statements.last(), Some(Statement::Expr(inner)) if throws(inner))
+                }
+                inner => throws(inner),
+            })
     };
     lambda_diverges(lambda)
         && match &*lambda.body {
