@@ -5,9 +5,10 @@ use crate::package::{
     AliasRef, DEFAULT_FLAGS, FIELD_FUNCTION_TYPE_PARAMETER, FIELD_TYPE_ABBREVIATED_TYPE,
     FIELD_TYPE_ANNOTATION, FIELD_TYPE_ARGUMENT, FIELD_TYPE_PARAMETER_ID, FIELD_TYPE_PARAMETER_NAME,
     FIELD_TYPE_PARAMETER_REIFIED, FIELD_TYPE_PARAMETER_UPPER_BOUND, FunctionSignature,
-    MetaAnnotation, TypeArgRef, TypeSignature, ValueParameter, abbreviated_type,
-    annotation_message, bound_message, extension_function_annotation, parameter_flags,
-    return_type_message, type_argument_message, type_parameter_message, value_type_message,
+    LocalDelegatedSignature, MetaAnnotation, TypeArgRef, TypeSignature, ValueParameter,
+    abbreviated_type, annotation_message, bound_message, extension_function_annotation,
+    local_delegated_message, parameter_flags, return_type_message, type_argument_message,
+    type_parameter_message, value_type_message,
 };
 use crate::proto::Message;
 use crate::string_table::StringTable;
@@ -38,6 +39,7 @@ const FIELD_ENUM_ENTRY_NAME: u32 = 1;
 const FIELD_CONSTRUCTOR_SIGNATURE: u32 = 100;
 /// The module name, written only when it is not the default `main`.
 const FIELD_MODULE_NAME: u32 = 101;
+const FIELD_CLASS_LOCAL_VARIABLE: u32 = 102;
 const FIELD_METHOD_SIGNATURE_NAME: u32 = 1;
 const FIELD_METHOD_SIGNATURE_DESC: u32 = 2;
 const FIELD_FUNCTION_NAME: u32 = 2;
@@ -471,6 +473,8 @@ pub fn encode_class(
     // The id of the first type parameter: an inner class's own parameters come after the outer class's, which
     // kotlinc numbers first (`V` is `TP#1` after `U` in `Outer<U>.Wrap<V>`, probe `u5b`). Zero otherwise.
     type_parameter_base: i32,
+    // The local delegated properties of the member functions (`class_local_variable`, field 102), in order.
+    local_delegates: &[LocalDelegatedSignature],
 ) -> (Vec<String>, Vec<String>) {
     let mut strings = StringTable::with_outers(outers);
     let mut class = Message::new();
@@ -680,6 +684,14 @@ pub fn encode_class(
             .map(|name| strings.nested_class_index(name))
             .collect();
         class.packed_int32s(FIELD_CLASS_SEALED_SUBCLASS, &indices);
+    }
+    // The class's `class_local_variable` (JvmProtoBuf, field 102 of Class): derived from kotlinc 2.4.21 output
+    // (`K` of `lazymember15u35a2`), with the same message as the file facade's `local_delegated_property`.
+    for local in local_delegates {
+        class.message(
+            FIELD_CLASS_LOCAL_VARIABLE,
+            local_delegated_message(&mut strings, local),
+        );
     }
     if let Some(module) = module_name {
         class.int32(FIELD_MODULE_NAME, strings.string_index(module));

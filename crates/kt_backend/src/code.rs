@@ -6211,6 +6211,26 @@ fn cast_erased_array_call(
     Ok(pushed)
 }
 
+/// A nested array (`[[`) result of an inline call whose declared return type mentions a type parameter
+/// (`nest<String>(2, "a")` of `fun <reified T> nest(..): Array<Array<T>>`) is cast to the substituted array
+/// before the store: kotlinc's erased result is `[[Object`, and `StackValue.coerce` casts it to `[[String`.
+/// Derived from kotlinc output (fixture `nest15u1b1aa`: `aload 5; checkcast [[String; astore_0`). The
+/// redundant-cast pass keeps `[[` casts, so the cast stays. A flat `Array<T>` result is cast too, and the
+/// pass removes that cast because its operand is already `[String` (probe `v1`, `mk2`).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/StackValue.java:coerce
+fn cast_nested_inline_result(code: &mut Code<'_>, value: &Expr<'_>, pushed: String) -> String {
+    if let Expr::Call { function, .. } = value
+        && function.flags.inline
+        && pushed.starts_with("[[")
+        && pushed != "[[Ljava/lang/Object;"
+        && function.declaration.is_some()
+        && mentions_type_parameter(&function.return_type)
+    {
+        code.insn(Insn::Type(op::CHECKCAST, pushed.clone()));
+    }
+    pushed
+}
+
 fn nullable_result_call_lowered(name: &str, receiver: Option<&Expr<'_>>) -> bool {
     let Some(receiver) = receiver else {
         return false;
@@ -14475,6 +14495,18 @@ fn erased_array_receiver<'a>(
     // `checkcast [I; iconst_1; iaload` (derived from kotlinc output, probe `V`, row 15u42c1a).
     let erased_call = matches!(receiver, Expr::Call { function, .. }
         if matches!(function.return_type, Type::Param { .. }));
+    // A nested array result of an inline call with a type parameter (`nest<Int>(3, 7)[1]`) is cast to its
+    // substituted array before its element is read, as kotlinc casts it (derived from kotlinc output, fixture
+    // `sweep s15u1b1aa`: `checkcast [[Integer; iconst_1; aaload`). The cast is kept, as `[[` casts are.
+    if matches!(receiver, Expr::Call { function, .. }
+        if function.flags.inline && function.declaration.is_some() && mentions_type_parameter(&function.return_type))
+        && array.starts_with("[[")
+    {
+        // The line of the read is written after the cast (`checkcast [[Integer; iconst_1`, the line at `iconst_1`).
+        code.line_after_expansion = true;
+        code.insn(Insn::Type(op::CHECKCAST, array.to_owned()));
+        return array.to_owned();
+    }
     if (is_erased_property(receiver) || erased_call)
         && pushed == OBJECT_DESCRIPTOR
         && array.starts_with('[')
@@ -17911,6 +17943,10 @@ fn get_property<'a>(
         // first (derived from kotlinc output: `arrayOf(intArrayOf(1)).size` is `checkcast [Object; arraylength`).
         let pushed = expression(code, facades, receiver)?;
         if pushed.starts_with("[[") {
+            // The line of an inline call's result is written after its cast (`nest<Long>(2, 3L).size`: `checkcast
+            // [Object` then `arraylength` with the line at the `arraylength`, derived from kotlinc output, fixture
+            // `nest15u1b1aa`).
+            code.line_after_expansion = matches!(receiver, Expr::Call { function, .. } if function.flags.inline && function.declaration.is_some());
             code.insn(Insn::Type(op::CHECKCAST, "[Ljava/lang/Object;".to_owned()));
         }
         // An erased generic call's array (`rows[0].size` of a `List<IntArray>`, `List.get` returns `Object`) is cast
@@ -30900,8 +30936,16 @@ fn statement_after<'a>(
             function,
             line,
             user,
+            map,
         } => {
-            let method = crate::lambda::delegate_setter(code, function, *line, user)?;
+            let method = crate::lambda::delegate_setter(
+                code,
+                facades,
+                function,
+                *line,
+                user.as_ref(),
+                *map,
+            )?;
             code.lambdas.insert(code.delegate_getters, method);
             code.delegate_getters += 1;
             Ok(())
@@ -31773,7 +31817,7 @@ fn statement_after<'a>(
                     checkcast_array_parameter(code, value, &pushed, &wanted)?;
                     wanted
                 }
-                _ => pushed,
+                _ => cast_nested_inline_result(code, value, pushed),
             };
             // The declaration's line is marked again at the store, which a value on other lines
             // (`val r =\n f()`, `val r = a\n.b()`) has left.

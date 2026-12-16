@@ -187,6 +187,9 @@ pub struct CheckedClass<'a> {
     /// the temporaries that the `super_call` reads, in order, after the captured values.
     pub super_params: Vec<(LocalId, Type)>,
     pub functions: Vec<CheckedFunction<'a>>,
+    /// The local delegated properties of the class's member functions, in order (its metadata's
+    /// `class_local_variable`, row 15u35a2a).
+    pub local_delegates: Vec<LocalDelegate>,
     /// The body properties of the class, in declaration order, with their initializers.
     pub property_initializers: Vec<CheckedProperty<'a>>,
     /// The `init { ... }` blocks of the class, in source order, with their member order (the index
@@ -308,6 +311,8 @@ pub struct DelegatePending<'a> {
     pub map: Option<usize>,
     /// The user delegate's `setValue` of a `var` (row 15u35a1).
     pub set: Option<LocalAccessor<'a>>,
+    /// A `var` `Map` delegate: its setter calls `Map.put` at this `$$delegatedProperties` index (row 15u35a1aa).
+    pub set_map: Option<usize>,
 }
 
 pub struct Checker<'s, 'a> {
@@ -375,9 +380,14 @@ pub struct Checker<'s, 'a> {
     pub delegated_getters: HashMap<LocalId, (Rc<FunctionSymbol<'a>>, LocalId)>,
     /// The setters of the local delegated `var`s checked so far, by the `var`'s local: the setter function and
     /// the hidden `name$delegate` local it passes (row 15u35a1).
-    pub delegated_setters: HashMap<LocalId, (Rc<FunctionSymbol<'a>>, LocalId)>,
+    /// The setter of each local delegated `var`, its delegate, and whether it is a `Map` setter (row 15u35a1aa).
+    pub delegated_setters: HashMap<LocalId, (Rc<FunctionSymbol<'a>>, LocalId, bool)>,
     /// The local delegated properties checked so far, in order (their metadata, row 15u35a4).
     pub local_delegates: Vec<LocalDelegate>,
+    /// The local delegated properties of the member functions of the class being checked, in order: they are
+    /// in the class's metadata (`class_local_variable`), not the file facade's (row 15u35a2a). Saved and
+    /// restored around each class, so a nested class's members do not land in its outer class's list.
+    pub member_local_delegates: Vec<LocalDelegate>,
     /// A local delegated property whose declaration was just checked: the block that holds it writes its
     /// getter after it (`Statement::DelegatedGetter`).
     pub delegate_pending: Option<DelegatePending<'a>>,
@@ -689,6 +699,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             delegated_getters: HashMap::new(),
             delegated_setters: HashMap::new(),
             local_delegates: Vec::new(),
+            member_local_delegates: Vec::new(),
             delegate_pending: None,
             local_captures: HashMap::new(),
             local_class_captures: HashMap::new(),
@@ -1179,6 +1190,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let declaration: &'a ClassDeclaration = self.session.module.classes[id].declaration;
         let saved_tower = self.tower.clone();
         let saved_context = self.context.clone();
+        let saved_member_delegates = std::mem::take(&mut self.member_local_delegates);
         self.context = self.session.class_context(id)?;
         let mut bodies = 0;
         let mut secondary_index = 0;
@@ -1394,8 +1406,11 @@ impl<'s, 'a> Checker<'s, 'a> {
         let collection_stubs = lookup::collection_stubs(self.session, &class)?;
         let java_special_members = lookup::java_collection_special_members(self.session, &class)?;
         let abstract_list_members = lookup::abstract_list_members(self.session, &class)?;
+        let local_delegates =
+            std::mem::replace(&mut self.member_local_delegates, saved_member_delegates);
         self.classes.push(CheckedClass {
             symbol: class,
+            local_delegates,
             collection_stubs,
             java_special_members,
             abstract_list_members,
@@ -1740,6 +1755,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         // The members of an anonymous object are named from the object (`MainKt$main$a$1$1$f$h$1$1`), not from
         // the local or lambda the object is in (derived from kotlinc output, probe `p6`).
         let saved_name_path = std::mem::take(&mut self.name_path);
+        let saved_member_delegates = std::mem::take(&mut self.member_local_delegates);
         let owner = Owner::Class(id.clone());
         let origin = Origin::Source { file: self.file };
         let mut functions = Vec::new();
@@ -2014,8 +2030,11 @@ impl<'s, 'a> Checker<'s, 'a> {
         let collection_stubs = lookup::collection_stubs(self.session, &class)?;
         let java_special_members = lookup::java_collection_special_members(self.session, &class)?;
         let abstract_list_members = lookup::abstract_list_members(self.session, &class)?;
+        let local_delegates =
+            std::mem::replace(&mut self.member_local_delegates, saved_member_delegates);
         self.classes.push(CheckedClass {
             symbol: Rc::clone(&class),
+            local_delegates,
             collection_stubs,
             java_special_members,
             abstract_list_members,

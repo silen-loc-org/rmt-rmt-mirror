@@ -62,6 +62,32 @@ const DEFAULT_IMPLS_EXTRA_FLAGS: i32 = 816;
 
 /// The facade's internal name from its package and simple name: `MainKt` in package `p` is
 /// `p/MainKt`.
+/// The metadata of a local delegated property (`val numbers by lazy { .. }`): the type its getter returns (`List<Int>`).
+/// Used by the file facade's `local_delegated_properties` and a class's `class_local_variable` (row 15u35a2a).
+pub(crate) fn local_delegate_signature(
+    local: &kt_front::check::LocalDelegate,
+) -> Result<kt_metadata::LocalDelegatedSignature, String> {
+    let ty = &local.ty;
+    Ok(kt_metadata::LocalDelegatedSignature {
+        mutable: local.mutable,
+        name: local.name.clone(),
+        ty: kt_metadata::ValueParameter {
+            noinline: false,
+            crossinline: false,
+            name: String::new(),
+            class_name: code::metadata_class(ty)?,
+            nullable: code::is_marked_nullable(ty),
+            type_parameter: None,
+            arguments: code::type_argument_refs(&[], &[], ty)?,
+            declares_default: false,
+            alias: code::type_alias_ref(&[], &[], ty)?,
+            extension: ty.is_extension_function(),
+            vararg_element: None,
+            flexible: None,
+        },
+    })
+}
+
 pub fn facade_name(package: &str, name: &str) -> String {
     if package.is_empty() {
         name.to_owned()
@@ -659,29 +685,7 @@ pub fn class<'a>(
     // with the type their getter returns (`List<Int>`).
     let local_delegates = local_delegates
         .iter()
-        .map(
-            |local| -> Result<kt_metadata::LocalDelegatedSignature, String> {
-                let ty = &local.ty;
-                Ok(kt_metadata::LocalDelegatedSignature {
-                    mutable: local.mutable,
-                    name: local.name.clone(),
-                    ty: kt_metadata::ValueParameter {
-                        noinline: false,
-                        crossinline: false,
-                        name: String::new(),
-                        class_name: code::metadata_class(ty)?,
-                        nullable: code::is_marked_nullable(ty),
-                        type_parameter: None,
-                        arguments: code::type_argument_refs(&[], &[], ty)?,
-                        declares_default: false,
-                        alias: code::type_alias_ref(&[], &[], ty)?,
-                        extension: ty.is_extension_function(),
-                        vararg_element: None,
-                        flexible: None,
-                    },
-                })
-            },
-        )
+        .map(local_delegate_signature)
         .collect::<Result<Vec<_>, String>>()?;
     let (d1, d2) = encode_file_facade(
         &signatures,

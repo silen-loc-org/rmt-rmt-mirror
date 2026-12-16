@@ -998,6 +998,7 @@ pub fn value_class<'a>(
         }],
         facades.inner_outers(),
         0,
+        &[],
     );
     // The bridges of the overrides of the interfaces come last (`compareTo(Object)I` after the members, derived from
     // kotlinc output).

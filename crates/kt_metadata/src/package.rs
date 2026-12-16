@@ -88,6 +88,27 @@ const FIELD_PACKAGE_LOCAL_DELEGATED_PROPERTY: u32 = 102;
 /// (`33290`, kotlinc's `localdelegate15u35a`).
 const LOCAL_DELEGATED_PROPERTY_FLAGS: i32 = 512 | (5 << 1) | (1 << 15);
 
+/// The `Property` message of a local delegated property, in a file facade's (`JvmProtoBuf.localDelegatedProperties`,
+/// field 102 of the package) or a class's (`class_local_variable`, field 102 of the class) metadata.
+pub(crate) fn local_delegated_message(
+    strings: &mut StringTable,
+    local: &LocalDelegatedSignature,
+) -> Message {
+    let mut property = Message::new();
+    property.int32(FIELD_PROPERTY_NAME, strings.string_index(&local.name));
+    property.message(
+        FIELD_PROPERTY_RETURN_TYPE,
+        value_type_message(strings, &local.ty),
+    );
+    let flags = if local.mutable {
+        LOCAL_DELEGATED_PROPERTY_FLAGS | 256 | 1024
+    } else {
+        LOCAL_DELEGATED_PROPERTY_FLAGS
+    };
+    property.int32(FIELD_PROPERTY_FLAGS, flags);
+    property
+}
+
 /// A local delegated property of a file (`val numbers by lazy { .. }`): its name and the type its getter returns.
 pub struct LocalDelegatedSignature {
     /// A `var`: its flags have `isVar` (256) and `hasSetter` (1024), as kotlinc writes them (probe `w`: `33290` for a `val`, `34570` for a `var`).
@@ -1308,18 +1329,7 @@ pub fn encode_file_facade(
     }
     // The local delegated properties are numbered after the members, as kotlinc numbers them (`main`, then `numbers`).
     for local in local_delegates {
-        let mut property = Message::new();
-        property.int32(FIELD_PROPERTY_NAME, strings.string_index(&local.name));
-        property.message(
-            FIELD_PROPERTY_RETURN_TYPE,
-            value_type_message(&mut strings, &local.ty),
-        );
-        let flags = if local.mutable {
-            LOCAL_DELEGATED_PROPERTY_FLAGS | 256 | 1024
-        } else {
-            LOCAL_DELEGATED_PROPERTY_FLAGS
-        };
-        property.int32(FIELD_PROPERTY_FLAGS, flags);
+        let property = local_delegated_message(&mut strings, local);
         package.message(FIELD_PACKAGE_LOCAL_DELEGATED_PROPERTY, property);
     }
     if inline_any || dnn_any {

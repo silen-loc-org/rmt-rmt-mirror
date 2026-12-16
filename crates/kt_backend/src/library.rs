@@ -5994,12 +5994,18 @@ fn expand_call<'a>(
     let primitive_also_let_receiver = primitive_let_receiver
         && function.name == "let"
         && matches!(receiver, Some(Expr::Call { function: also, .. }) if also.name == "also" && also.flags.inline);
+    // A stored primitive receiver of `run` (not a `println` argument, whose result takes that slot) keeps a gap for kotlinc's
+    // boxed receiver temporary: `val s = a.run { }` boxes `a` into the slot after `s`, and the gap stays when a later
+    // instruction uses that slot (probe `bD`: a second `val t = a.run { }` after `println(s)`). Derived from kotlinc output.
+    let primitive_run_gap =
+        function.name == "run" && primitive_let_receiver && !println_argument && !in_place;
     let mut receiver_gap: Option<u16> = None;
     if (((receiver_is_inline_call || stacked_inline_let || primitive_also_let_receiver)
         && returns_type_param)
         || (chain_from_inline && !primitive_let_receiver)
         || temporary_let_receiver
-        || in_place_let_receiver)
+        || in_place_let_receiver
+        || primitive_run_gap)
         && library.inline_only
         && (receiver.is_some() || temporary_let_receiver)
         && !lambda_slots.is_empty()

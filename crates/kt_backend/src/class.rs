@@ -27,7 +27,8 @@ const OBJECT_DESCRIPTOR: &str = "Ljava/lang/Object;";
 /// `Flags.IS_INNER`: the metadata flag of an inner class (bit 9).
 const INNER_CLASS_FLAG: i32 = 1 << 9;
 use crate::facade::{
-    CLASS_KIND, JAVA_8_MAJOR_VERSION, annotation, lower_function, metadata_annotation, nullability,
+    self, CLASS_KIND, JAVA_8_MAJOR_VERSION, annotation, lower_function, metadata_annotation,
+    nullability,
 };
 
 const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
@@ -1945,6 +1946,12 @@ pub fn class<'a>(
         &class_meta_annotations,
         facades.inner_outers(),
         type_parameter_base,
+        // The local delegated properties of the member functions (`class_local_variable`, row 15u35a2a).
+        &checked
+            .local_delegates
+            .iter()
+            .map(facade::local_delegate_signature)
+            .collect::<Result<Vec<_>, String>>()?,
     );
     // A local class of a function names the file facade and the function (`EnclosingMethod`); kotlinc
     // writes the function's JVM descriptor (derived from kotlinc output, probe `lc1`: `MainKt.countDown`).
@@ -5298,6 +5305,7 @@ fn interface_class<'a>(
         &iface_meta_annotations,
         facades.inner_outers(),
         0,
+        &[],
     );
     let mut inner_classes = Vec::new();
     if symbol.id.relative.contains('.') {
@@ -5880,6 +5888,7 @@ fn enum_class<'a>(
         &[],
         facades.inner_outers(),
         0,
+        &[],
     );
     let mut inner_classes = Vec::new();
     if symbol.id.relative.contains('.') {
@@ -8540,6 +8549,7 @@ fn companion_class<'a>(
         &[],
         facades.inner_outers(),
         0,
+        &[],
     );
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
@@ -10411,6 +10421,7 @@ fn anonymous_class<'a>(
         &[],
         facades.inner_outers(),
         0,
+        &[],
     );
     // An object made by a property initializer of an anonymous object is enclosed by that object's
     // constructor, whose descriptor is known once the object is lowered (an empty descriptor here,

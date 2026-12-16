@@ -520,7 +520,11 @@ pub enum Statement<'a> {
     DelegatedSetter {
         function: Rc<FunctionSymbol<'a>>,
         line: u32,
-        user: LocalAccessor<'a>,
+        /// The delegate's `setValue` of a user class (row 15u35a1); `None` for a `MutableMap` delegate.
+        user: Option<LocalAccessor<'a>>,
+        /// A `var` `MutableMap` delegate: the setter calls `Map.put` with the property's name, at this
+        /// `$$delegatedProperties` index (row 15u35a1aa).
+        map: Option<usize>,
     },
     /// `val (a, b) = value`: the temporary holding the value and the `componentN` calls on it.
     Destructuring {

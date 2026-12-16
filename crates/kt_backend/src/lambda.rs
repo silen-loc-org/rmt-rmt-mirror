@@ -942,6 +942,77 @@ fn map_delegate_read(
     Ok(())
 }
 
+/// The body of a `var` `Map` delegate's setter (row 15u35a1aa), after the line: `Map.put(map, $$delegatedProperties[index]
+/// .getName(), boxed value)` then `pop`. The map, the property and the boxed value are each held in a temporary, as the
+/// member setter `class::delegated_map_setter` does. Derived from kotlinc output (probe `maplocalvar15u35a1aa`:
+/// `main$lambda$1(Map, I)V`). Only `Int` and `Long` values are lowered; the other types are a child row.
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LocalDelegatedPropertiesLowering.kt
+fn map_delegate_write(
+    body: &mut Code<'_>,
+    line: u32,
+    index: usize,
+    map_descriptor: &str,
+    value_descriptor: &str,
+    slot: u16,
+) -> Result<(), String> {
+    let (wrapper, valueof, wrapper_descriptor) = match value_descriptor {
+        "I" => (
+            "java/lang/Integer",
+            "(I)Ljava/lang/Integer;",
+            "Ljava/lang/Integer;",
+        ),
+        "J" => ("java/lang/Long", "(J)Ljava/lang/Long;", "Ljava/lang/Long;"),
+        _ => {
+            return Err(format!(
+                "line {line}: a local `var` `Map` delegate of type {value_descriptor} is not lowered yet (row 15u35a1aaa)"
+            ));
+        }
+    };
+    body.insn(Insn::Var(op::ALOAD, 0));
+    let map = body.temporary(map_descriptor);
+    body.store(map_descriptor, map);
+    body.insn(Insn::Field(
+        op::GETSTATIC,
+        body.owner.clone(),
+        "$$delegatedProperties".to_owned(),
+        "[Lkotlin/reflect/KProperty;".to_owned(),
+    ));
+    body.push_int(index as i32);
+    body.op(op::AALOAD);
+    let property = body.temporary("Lkotlin/reflect/KProperty;");
+    body.store("Lkotlin/reflect/KProperty;", property);
+    body.load(value_descriptor, slot);
+    body.insn(Insn::Method(
+        op::INVOKESTATIC,
+        wrapper.to_owned(),
+        "valueOf".to_owned(),
+        valueof.to_owned(),
+        false,
+    ));
+    let boxed = body.temporary(wrapper_descriptor);
+    body.store(wrapper_descriptor, boxed);
+    body.load(map_descriptor, map);
+    body.load("Lkotlin/reflect/KProperty;", property);
+    body.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        "kotlin/reflect/KProperty".to_owned(),
+        "getName".to_owned(),
+        "()Ljava/lang/String;".to_owned(),
+        true,
+    ));
+    body.load(wrapper_descriptor, boxed);
+    body.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        "java/util/Map".to_owned(),
+        "put".to_owned(),
+        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;".to_owned(),
+        true,
+    ));
+    body.op(op::POP);
+    body.line_again(line);
+    Ok(())
+}
+
 /// The accessor's `invokevirtual` on the delegate's class (`delegate`, a descriptor), with the erased descriptor
 /// of the accessor (`(Ljava/lang/Object;Lkotlin/reflect/KProperty;)I` for `getValue`).
 fn user_delegate_invoke(
@@ -970,9 +1041,11 @@ fn user_delegate_invoke(
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LocalDelegatedPropertiesLowering.kt
 pub fn delegate_setter<'a>(
     code: &mut Code<'a>,
+    facades: &Module<'a>,
     function: &FunctionSymbol<'a>,
     line: u32,
-    user: &LocalAccessor<'a>,
+    user: Option<&LocalAccessor<'a>>,
+    map: Option<usize>,
 ) -> Result<MethodNode, String> {
     let mut body = Code::default();
     body.owner = code.owner.clone();
@@ -985,18 +1058,47 @@ pub fn delegate_setter<'a>(
     body.anonymous_parameter(&delegate.name, &delegate_descriptor, start);
     let slot = body.anonymous_parameter(&value.name, &value_descriptor, start);
     body.line(line);
-    body.insn(Insn::Var(op::ALOAD, 0));
-    user_delegate_load(&mut body, &code.owner, user);
-    body.load(&value_descriptor, slot);
-    user_delegate_invoke(&mut body, &delegate_descriptor, user)?;
+    match (map, user) {
+        // A `var` `Map` delegate (row 15u35a1aa): `Map.put` through the map, as the member setter
+        // (`delegated_map_setter`), with the map and the property held in temporaries.
+        (Some(index), _) => map_delegate_write(
+            &mut body,
+            line,
+            index,
+            &delegate_descriptor,
+            &value_descriptor,
+            slot,
+        )?,
+        (None, Some(user)) => {
+            body.insn(Insn::Var(op::ALOAD, 0));
+            user_delegate_load(&mut body, &code.owner, user);
+            body.load(&value_descriptor, slot);
+            user_delegate_invoke(&mut body, &delegate_descriptor, user)?;
+        }
+        (None, None) => {
+            return Err(format!(
+                "{}: a local delegated `var` without a setter is not lowered yet (row 15u35a1aa)",
+                function.name
+            ));
+        }
+    }
     body.return_value("V");
     let end = body.new_label();
     body.mark(end);
+    // A generic parameter (`MutableMap<String, Any?>`) gives a `Signature`, as the getter's does.
+    let signature = if code::has_type_arguments(&delegate.ty) || code::has_type_arguments(&value.ty)
+    {
+        let delegate_signature = code::parameter_generic_descriptor(&delegate.ty, &[], facades)?;
+        let value_signature = code::parameter_generic_descriptor(&value.ty, &[], facades)?;
+        Some(format!("({delegate_signature}{value_signature})V"))
+    } else {
+        None
+    };
     Ok(MethodNode {
         access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
         name: function.name.clone(),
         descriptor: format!("({delegate_descriptor}{value_descriptor})V"),
-        signature: None,
+        signature,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),

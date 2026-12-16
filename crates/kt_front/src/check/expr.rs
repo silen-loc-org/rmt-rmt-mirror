@@ -1895,7 +1895,11 @@ impl<'s, 'a> Checker<'s, 'a> {
             .delegated_getters
             .iter()
             .find(|(_, (getter, _))| Rc::ptr_eq(getter, function))?;
-        self.delegated_setters.get(id).map(|(set, _)| set.clone())
+        // A `Map` setter is not measured as an increment's (row 15u35a1ca), so it is refused there.
+        self.delegated_setters
+            .get(id)
+            .filter(|(_, _, map)| !map)
+            .map(|(set, _, _)| set.clone())
     }
 
     fn binary(
@@ -2902,14 +2906,21 @@ impl<'s, 'a> Checker<'s, 'a> {
                     map: pending.map,
                 });
                 // The setter of a local `var` follows its getter (row 15u35a1).
-                if let Some(set) = pending.set.clone() {
+                if pending.set.is_some() || pending.set_map.is_some() {
                     let function = self.delegate_setter(&pending);
-                    self.delegated_setters
-                        .insert(pending.getter, (function.clone(), pending.delegate));
+                    self.delegated_setters.insert(
+                        pending.getter,
+                        (
+                            function.clone(),
+                            pending.delegate,
+                            pending.set_map.is_some(),
+                        ),
+                    );
                     statements.push(Statement::DelegatedSetter {
                         function,
                         line: pending.line,
-                        user: set,
+                        user: pending.set.clone(),
+                        map: pending.set_map,
                     });
                 }
             }
@@ -3023,8 +3034,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                             .count();
                         // A `val` `Map` delegate is a user delegate with no accessor: its reference is in
                         // `$$delegatedProperties`, and its getter reads the map (row 15u35a1a).
-                        let map = !property.mutable
-                            && accessors.as_ref().is_some_and(|accessors| accessors.map);
+                        // A `var` `Map` delegate is written with `Map.put` (row 15u35a1aa), so its setter is `set_map`.
+                        let map = accessors.as_ref().is_some_and(|accessors| accessors.map);
+                        let set_map = (map && property.mutable).then_some(index);
                         let (user, set) = match accessors {
                             None => {
                                 if property.mutable && !matches!(value_type, Type::Error) {
@@ -3038,19 +3050,15 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 }
                                 (None, None)
                             }
+                            // A `Map` delegate has no accessors: its getter reads the map and its `var` setter `Map.put`s
+                            // (row 15u35a1a, row 15u35a1aa).
                             Some(_) if map => (None, None),
-                            // A `var` `Map` delegate (`MutableMap`, `Map.put` setter) is a child row (row 15u35a1aa);
-                            // `Delegates.observable` is a child row too (row 15u35a1ab).
-                            Some(accessors) if accessors.map || accessors.interface => {
-                                let row = if accessors.map {
-                                    "row 15u35a1aa"
-                                } else {
-                                    "row 15u35a1ab"
-                                };
+                            // `Delegates.observable` is a child row (row 15u35a1ab).
+                            Some(accessors) if accessors.interface => {
                                 self.error(
                                     property.line,
                                     format!(
-                                        "a local delegated property `{}` with a `Map` or `kotlin.properties` delegate is not lowered yet ({row})",
+                                        "a local delegated property `{}` with a `kotlin.properties` delegate is not lowered yet (row 15u35a1ab)",
                                         property.name
                                     ),
                                 );
@@ -3079,18 +3087,21 @@ impl<'s, 'a> Checker<'s, 'a> {
                             property.line,
                         );
                         // A member function's local delegates are in its class's metadata, not the file facade's
-                        // (row 15u35a2: the class's `class_local_variable` is not written yet).
+                        // (`class_local_variable`, row 15u35a2a).
                         let member = matches!(
                             self.enclosing.as_ref().map(|enclosing| &enclosing.owner),
                             Some(crate::symbols::Owner::Class(_))
                         );
-                        if !member {
-                            self.local_delegates.push(crate::check::LocalDelegate {
-                                name: property.name.clone(),
-                                ty: value_type.clone(),
-                                user: user.is_some() || map,
-                                mutable: property.mutable,
-                            });
+                        let local = crate::check::LocalDelegate {
+                            name: property.name.clone(),
+                            ty: value_type.clone(),
+                            user: user.is_some() || map,
+                            mutable: property.mutable,
+                        };
+                        if member {
+                            self.member_local_delegates.push(local);
+                        } else {
+                            self.local_delegates.push(local);
                         }
                         self.delegate_pending = Some(crate::check::DelegatePending {
                             getter,
@@ -3101,6 +3112,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             user,
                             map: map.then_some(index),
                             set,
+                            set_map,
                         });
                         return Ok(Statement::Local {
                             id: delegate_id,
@@ -4071,7 +4083,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                     // A local delegated `var` is written through its setter, called with the hidden delegate
                     // (`main$lambda$1(n$delegate, 5)`, row 15u35a1).
-                    if let Some((function, delegate)) = self.delegated_setters.get(&id).cloned() {
+                    if let Some((function, delegate, _)) = self.delegated_setters.get(&id).cloned()
+                    {
                         return Ok(Expr::Call {
                             function,
                             dispatch: None,
