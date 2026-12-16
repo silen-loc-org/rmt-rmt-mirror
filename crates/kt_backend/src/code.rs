@@ -9811,7 +9811,21 @@ fn expression_inner<'a>(
             // `goto`, and the `pop` and the right side are dead (derived from kotlinc output, the
             // `tri15g6go` fixture: `aload_0; checkcast String; goto end`).
             // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/nullCheck/RedundantNullCheckMethodTransformer.kt:transformTrivialNullJump
-            if code.top_is_non_null_local() {
+            // A left value of type `Nothing?` (`val m: Nothing? = f(); m ?: "x"`) has a `Nothing` non-null path, which is
+            // cast to the elvis type; the test is `ifnull`, with the right side on the null path (derived from kotlinc
+            // output, probe `nullnothing15u49aa`: `dup; ifnull; checkcast String; goto; pop; ldc`).
+            let nothing_left = matches!(left.ty(), Type::Class { id, nullable: true, .. } if id.internal_name() == "kotlin/Nothing");
+            let elvis_cast = self::descriptor(&expr.ty())
+                .ok()
+                .filter(|d| d.starts_with('L') && d != OBJECT_DESCRIPTOR);
+            if nothing_left && !is_nothing(&right.ty()) && let Some(target) = elvis_cast {
+                let null = code.new_label();
+                code.op(op::DUP);
+                code.insn(Insn::Jump(op::IFNULL, null));
+                code.insn(Insn::Type(op::CHECKCAST, target[1..target.len() - 1].to_owned()));
+                code.insn(Insn::Jump(op::GOTO, outer_end.unwrap_or(end)));
+                code.mark(null);
+            } else if code.top_is_non_null_local() {
                 code.insn(Insn::Jump(op::GOTO, outer_end.unwrap_or(end)));
             } else {
                 code.op(op::DUP);
@@ -24181,6 +24195,19 @@ fn try_expression_lowered<'a>(
         value_slot = Some(code.temporary("Ljava/lang/Void;"));
     }
     store_value(code, body, &value, result, value_slot)?;
+    // A body of type `Nothing` stores nothing into the value's temporary, and the code after it is unreachable,
+    // so kotlinc's `removeUnusedLocalVariables` drops the temporary: its slot goes to the finally's temporaries
+    // and to the catch parameters after it (derived from kotlinc output, row 15u49db, probe `a`: `astore_2` for
+    // the finally's exception where the value temporary of `try { error("inner") } finally { .. }` had been slot 2).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/common/Util.kt (removeUnusedLocalVariables)
+    if let Some(slot) = value_slot.filter(|slot| {
+        inline_body
+            && !code.marker_scope.is_empty()
+            && is_nothing(&body.ty())
+            && code.next_slot() == slot + width("Ljava/lang/Void;")
+    }) {
+        code.free_temporaries(slot);
+    }
     code.mark(body_end);
     // A statement `try` whose type is not `Unit` takes a temporary for its value after the body, as the
     // expression does (Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitTryWithInfo,

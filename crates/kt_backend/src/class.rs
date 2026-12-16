@@ -2243,6 +2243,12 @@ fn secondary_constructor<'a>(
             "{class}: default arguments of a delegation are not lowered yet"
         ));
     }
+    // A delegating call whose last argument is an inline call (`this(HashMap<Int, Long>().also { .. })`) writes the call's
+    // line again at the `invokespecial`, after the argument's expansion (derived from kotlinc output, row 15u48baaaaa).
+    if matches!(args.last(), Some(kt_front::fir::Argument::Value(Expr::Call { function, .. })) if function.flags.inline)
+    {
+        code.line_again(*line);
+    }
     let target_descriptor = {
         let descriptor = code::function_descriptor(constructor)?;
         let rest = format!("{}V", &descriptor[..=descriptor.rfind(')').unwrap_or(0)]);
