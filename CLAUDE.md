@@ -41,7 +41,8 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
    the tool):
    `kotlinc tests/fixtures/<name>/main.kt -d tests/fixtures/<name>/expected`
    Never edit `expected/` by hand.
-3. Build: `mise run build` (incremental release build, under 1 s after a one-line change). Run
+3. Build: `mise run build` (incremental release build: 1 to 2 s after a one-line change in
+   `kt_backend`, 3.5 s in a `kt_front` `Checker` method; see "Keep the build fast"). Run
    rmt through mise so it finds the JDK and the stdlib:
    `mise exec -- target/release/rmt tests/fixtures/<name>/main.kt -d /tmp/x`. A bare run from a
    shell where mise is not activated fails every file with `unresolved call` (no `JAVA_HOME`);
@@ -53,7 +54,7 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
    `scripts/corpus-fast.sh tests/fixtures/<a> tests/fixtures/<b>` to recheck a few fixtures.
 6. `mise run fmt`, then `mise run gate`: fmt check, clippy with `-D warnings`, nextest (release
    profile, shares the build; the fixture test is left out because `corpus-fast` makes the same
-   comparison), `corpus-fast` and `project-fast`, in parallel, about 5.5 s after an edit. All
+   comparison), `corpus-fast`, `project-fast` and `sweep`, in parallel, about 25 s after an edit. All
    must pass. `project-fast` writes `target/project/http4k-core/identical.txt`, keeps the
    previous run's list as `identical.prev.txt`, and prints the classes gained and `LOST since last
    run`, so no manual `comm` is needed.
@@ -65,14 +66,20 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
 ## Always use the fast checks
 
 - Check the corpus with the fast path only: `scripts/corpus-fast.sh` (`mise run corpus-fast`). It
-  compares rmt's output with the committed kotlinc baselines in `expected/` and takes about 3.5 s.
+  compares rmt's output with the committed kotlinc baselines in `expected/` and takes about 10 s
+  for the whole corpus (1976 fixtures), 0.3 s for a few named fixtures. It compiles the fixtures in
+  batch processes (`rmt -Xrmt-batch`, `rmt_batch` in `scripts/env.sh`: one process compiles many
+  modules on one classpath) and compiles a fixture that fails or differs there again on its own,
+  whose result is the one reported.
 - Measure the project with the fast path only: `FAST=1 scripts/project-status.sh
-  tests/projects/http4k-core` (`mise run project-fast`, about 1.2 s). kotlinc's output is cached
+  tests/projects/http4k-core` (`mise run project-fast`, about 3 s). kotlinc's output is cached
   in the git common directory (`.git/rmt-cache/kotlinc/<hash of the inputs>`), shared by every
   worktree, so only rmt runs, also in a new worktree.
-- `scripts/sweep.sh` (`mise run sweep`, part of the gate, about 2 s) compiles each program in
+- `scripts/sweep.sh` (`mise run sweep`, part of the gate, about 10 s) compiles each program in
   `tests/sweep/` with rmt, RUNS it on the JVM and compares the output with kotlinc's build (cached
-  in the git common directory). Byte equality on the fixtures does not show a VerifyError in code
+  in the git common directory; a program whose classes are byte-identical to kotlinc's is not run
+  again, and the JVM's output for differing classes is cached by their bytes). Byte equality on the
+  fixtures does not show a VerifyError in code
   that no fixture covers; the sweep does. A BAD program must be listed in
   `tests/sweep/known-bad.txt` with its row; remove the line when the row fixes it. Add a sweep
   program for each new shape you lower, named after your row so parallel branches do not clash
@@ -82,14 +89,29 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
 - Do not run the slow gates (`mise run corpus`, the full `mise run project`) unless the user asks.
   Run kotlinc only to create the baseline of a new fixture, once.
 
+## Keep the build fast
+
+- The release profile is incremental with `lto = "off"`: crate-local ThinLTO took 7 of the 12 s
+  of a one-line rebuild. An incremental build makes one codegen unit per module and re-optimizes
+  the whole unit of each changed function, so `code.rs`, `class.rs`, `library.rs`, `facade.rs` and
+  `reference.rs` of `kt_backend` are split into chunk modules of about 2000 lines
+  (`code/expression_inner.rs`, `class/enum_class.rs`, ...). Add a function to the chunk that holds
+  its neighbours; when a chunk passes about 3000 lines, split it with `scripts/split-module.py`
+  (mechanical: private items become `pub(super)`, the same reach).
+- Prefer free functions in `kt_backend`: rustc compiles every inherent method of a type in the
+  codegen unit of the type's module, wherever the `impl` block is written. That is why an edit in a
+  `kt_front` `impl Checker` method costs 3.5 s whichever file holds it.
+- An edit to a small helper that many functions inline (`Checker::error_expr`) rebuilds every unit
+  that inlined it; that cost is inherent.
+
 ## Split the work across agents, end in one commit
 
 Work on rmt starts split up: the agent that starts a session is the lead, and it does not take
 rows one by one itself. Each round:
 
 1. Pick three or four open rows in different areas (`scripts/claim.sh --open`; a `when` row and
-   a metadata row rather than two inliner rows: `code.rs` and `class.rs` are large and most rows
-   touch them, and two changes to the same function conflict). Claim each:
+   a metadata row rather than two inliner rows: most rows touch `code/` and `class/`, and two
+   changes to the same function conflict). Claim each:
    `scripts/claim.sh <row>`.
 2. Start one sub-agent per row, all at once, each in its own git worktree (the Agent tool with
    `isolation: "worktree"`, or the host's delegate tool with a worktree). Every sub-agent runs on
@@ -114,10 +136,10 @@ Notes:
 
 - Claims live in the git common directory, so every worktree sees them; a claim whose worktree
   was removed is free again. `--list` shows the claims.
-- A new worktree needs `mise trust` once and a cold `mise run build` (about 11 s); the kotlinc
+- A new worktree needs `mise trust` once and a cold `mise run build` (about 14 s); the kotlinc
   cache of `project-fast` is already shared.
-- A gate uses all 10 cores, so gates that run at the same moment share them: measured after an
-  edit, one gate takes 5.4 s, two at once 10.2 s each, three at once 15.3 s each. Most of an
+- A gate uses all 10 cores, so gates that run at the same moment share them: one gate takes
+  about 25 s after an edit, and two or three at once take about two or three times as long. Most of an
   agent's time is reading and thinking, so gates rarely overlap; three or four sub-agents are a
   good number. In the inner loop, a sub-agent rechecks only its fixtures
   (`scripts/corpus-fast.sh tests/fixtures/<a>`) and keeps the full gate for its commit.
