@@ -10181,18 +10181,14 @@ fn inline_lambda_body<'a>(
         }
         lambda.parameters.clone()
     };
-    // A platform `Int!`/`Long!` parameter of an inline `let`/`also` (the receiver, `it`) is the lambda's wrapper: kotlinc
-    // stores it as `Integer` and reads it with `intValue` at each use (derived from kotlinc output, platlet15r35aq12).
+    // A platform `Int!`/`Long!` parameter of an inline lambda (the receiver of `let`/`also`, `it` of `compareBy` in a Java
+    // generic's argument) is the lambda's wrapper: kotlinc stores it as `Integer` and reads it with `intValue` at each use
+    // (derived from kotlinc output, platlet15r35aq12, probe pqjava15u19aa).
     let descriptors = parameters
         .iter()
         .enumerate()
         .map(|(index, ty)| match code::descriptor(ty) {
-            Ok(d)
-                if index == 0
-                    && matches!(callee, "let" | "also")
-                    && matches!(ty, Type::Flexible(..))
-                    && (d == "I" || d == "J") =>
-            {
+            Ok(d) if index == 0 && matches!(ty, Type::Flexible(..)) && (d == "I" || d == "J") => {
                 Ok(crate::lambda::boxed(&d))
             }
             other => other,

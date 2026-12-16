@@ -1099,6 +1099,9 @@ pub struct Code<'a> {
     /// Whether the safe access being lowered calls an inline function (`p?.pick(..)`), whose
     /// receiver is a local read in place: no temporary is kept for it (`safe_access_link`).
     pub(crate) safe_inline_access: bool,
+    /// Whether the safe call being lowered is an inline `let` without an elvis whose block returns from the function
+    /// (`memo[n]?.let { return it }`): its receiver is kept in a temporary when a branch precedes it (`safe_access_link`).
+    pub(crate) safe_let_return: bool,
     /// Whether the access lowered next reads the stacked receiver of a safe call whose receiver is an inline call
     /// (`xs.maxByOrNull { }?.let { }`): the `let`'s receiver is then the inline call's result, which keeps its gap.
     pub(crate) stacked_inline_receiver: bool,
@@ -37133,6 +37136,30 @@ fn reads_again(body: &Expr<'_>, receiver: &Expr<'_>) -> bool {
     }
 }
 
+/// Whether an inline lambda's body returns from the function that holds it (`{ return it }`).
+fn returns_out_of(lambda: &kt_front::fir::Lambda<'_>) -> bool {
+    let out =
+        |expr: &Expr<'_>| matches!(expr, Expr::Return { target, .. } if *target != lambda.key);
+    match lambda.body.as_ref() {
+        expr @ Expr::Return { .. } => out(expr),
+        Expr::Block { statements, .. } => statements.iter().any(
+            |statement| matches!(statement, kt_front::fir::Statement::Expr(expr) if out(expr)),
+        ),
+        _ => false,
+    }
+}
+
+/// Whether a branch was emitted before the next instruction (an `if` expression, a `return` in an `if`, a loop).
+/// Derived from kotlinc output (row 15u47a): with a branch before it, a `let { return it }` receiver is stored.
+fn has_earlier_jump(code: &Code<'_>) -> bool {
+    code.insns.iter().any(|insn| {
+        matches!(
+            insn,
+            Insn::Jump(..) | Insn::TableSwitch { .. } | Insn::LookupSwitch { .. }
+        )
+    })
+}
+
 /// Whether a safe-call receiver is a link of a chain (a safe call or safe read, through smart casts).
 fn is_chain_link(receiver: &Expr<'_>) -> bool {
     let mut link = receiver;
@@ -37205,6 +37232,7 @@ fn safe_access_link<'a>(
     let chain_builder = std::mem::take(&mut code.chain_builder);
     let chain_elvis = std::mem::take(&mut code.chain_elvis);
     let inline_access = std::mem::take(&mut code.safe_inline_access);
+    let let_return = std::mem::take(&mut code.safe_let_return);
     let builder_access = std::mem::take(&mut code.safe_builder_access);
     // The left side of an elvis statement is discarded, and its right side runs on the null path.
     let discarding = std::mem::take(&mut code.safe_discard) && fallback.is_some();
@@ -37365,7 +37393,10 @@ fn safe_access_link<'a>(
                 if function.flags.inline && !crate::library::is_inline_only(facades, function)))
             || (multiline && !local_receiver)
             || (builder_access && chained)
-            || (builder_access && !builder_in_place));
+            || (builder_access && !builder_in_place)
+            // Derived from kotlinc output (probes of row 15u47a: `if (n < 0) return 0L; memo[n]?.let { return it }`
+            // stores the receiver; without the jump or without the `return`, it is `dup`ed).
+            || (let_return && has_earlier_jump(code)));
     // A chain whose last link keeps its temporary (a link on a line of its own) keeps every link's:
     // kotlinc folds a chain's `aload; ifnull; aload` into `dup`s only when every link matches, and
     // the line entries of that link keep it from matching. The folded chain's temporaries are taken
@@ -37949,12 +37980,21 @@ fn safe_access_link<'a>(
             // a box of the value is dropped with the `nop` after it (`fe`, `fi`).
             let access_mapped = code.map_line(access_line);
             // A not-null path that returns (`s?.let { return it.length }`) has no `goto`, and its null path no `nop`.
+            // (`lreturn`, `freturn`, `dreturn` too: `memo[n]?.let { return it }` of a `Long` memo, derived from kotlinc
+            // output, row 15u47a.)
             let returns = matches!(
                 code.insns
                     .iter()
                     .rev()
                     .find(|insn| !matches!(insn, Insn::Label(_))),
-                Some(Insn::Op(op::IRETURN | op::ARETURN | op::RETURN))
+                Some(Insn::Op(
+                    op::IRETURN
+                        | op::LRETURN
+                        | op::FRETURN
+                        | op::DRETURN
+                        | op::ARETURN
+                        | op::RETURN
+                ))
             );
             // A lambda whose last expression is an `@InlineOnly` call (`{ println(it) }`) ends with the `nop` of that
             // expansion, which kotlinc writes before the `goto` of a `Unit` value; a plain call (`{ drop(it) }`) does not.
@@ -37993,11 +38033,15 @@ fn safe_access_link<'a>(
             }
             // After a return the `goto` is dead, and its line and the null path's are written unvisited (offset 0), as
             // kotlinc has them (derived from kotlinc output: `early` of fixture `discardlet15u43j1`, `line 10: 0` twice).
+            // A stored receiver's null path has no code of its own (it jumps to the next statement), so no line either
+            // (derived from kotlinc output, row 15u47a: `memo[n]?.let { return it }` after a branch).
             if returns {
-                code.line_unvisited(access_line);
-                code.keep_last_line();
-                if let Some(&(label, _)) = code.lines.last() {
-                    code.unvisited_lines.insert(label);
+                if temporary_slot.is_none() {
+                    code.line_unvisited(access_line);
+                    code.keep_last_line();
+                    if let Some(&(label, _)) = code.lines.last() {
+                        code.unvisited_lines.insert(label);
+                    }
                 }
             } else if !unit_plain {
                 code.raw_line(access_mapped);
@@ -38613,6 +38657,12 @@ fn safe_call_with<'a>(
         code.safe_fused = false;
     }
     code.safe_inline_access = function.flags.inline;
+    code.safe_let_return = fallback.is_none()
+        && function.flags.inline
+        && function.name == "let"
+        && args.iter().any(
+            |arg| matches!(arg, Argument::Value(Expr::Lambda(lambda)) if returns_out_of(lambda)),
+        );
     code.safe_drop = statement && fallback.is_none() && function.flags.inline;
     code.safe_builder_access = on_dispatch_string_plus(function, args, extension.is_some());
     // `x?.let { } ?: y` in an inlined lambda's body: kotlinc's IR temporaries of the elvis, of the
