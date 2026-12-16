@@ -5920,6 +5920,7 @@ fn expand_call<'a>(
     let primitive_also_let_receiver = primitive_let_receiver
         && function.name == "let"
         && matches!(receiver, Some(Expr::Call { function: also, .. }) if also.name == "also" && also.flags.inline);
+    let mut receiver_gap: Option<u16> = None;
     if (((receiver_is_inline_call || stacked_inline_let || primitive_also_let_receiver)
         && returns_type_param)
         || (chain_from_inline && !primitive_let_receiver)
@@ -5929,7 +5930,13 @@ fn expand_call<'a>(
         && (receiver.is_some() || temporary_let_receiver)
         && !lambda_slots.is_empty()
     {
-        code.reserve_gap();
+        // A receiver that is a call with a vararg argument: its array takes this gap (`vararg_gap`).
+        let vararg_receiver = matches!(passed.first(), Some(Passed::Value(Expr::Call { function, args, .. }))
+            if !function.flags.inline && args.iter().any(|argument| matches!(argument, Argument::Vararg(..))));
+        let gap = code.reserve_gap();
+        if vararg_receiver {
+            receiver_gap = Some(gap as u16);
+        }
     }
     let base = code.reserve(block);
     // The frame base as a `u16` slot, saturated: `reserve` returns a slot that the counter holds, so
@@ -6184,7 +6191,11 @@ fn expand_call<'a>(
     // here, so an inline call in the receiver (`xs.apply { add("x" to 2) }.fold(0) { }`) that boxes a value
     // for its own call does not stop the rewrite of this call's boxes.
     let mut arg_start: Option<usize> = None;
+    code.vararg_gap = receiver_gap;
     for (index, parameter) in passed.iter().enumerate() {
+        if index == 1 {
+            code.vararg_gap = None;
+        }
         if index == usize::from(receiver.is_some()) && arg_start.is_none() {
             arg_start = Some(code.insn_count());
         }
@@ -6847,6 +6858,8 @@ fn expand_call<'a>(
             }
         }
     }
+    // The receiver's gap is taken by its first array, if any (see `vararg_array`); a later one takes a slot as usual.
+    code.vararg_gap = None;
     // The body of an `@InlineOnly` function is on the call's line, which starts after the
     // arguments (a receiver on an earlier line, `x\n.apply { }`, keeps its own line).
     // An aliased receiver takes the line at its first load instead (`alias_line`).

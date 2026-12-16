@@ -962,6 +962,9 @@ pub struct Code<'a> {
     /// The gap slots reserved for an inlined `let`-like receiver (`reserve_gap`): `finish` drops each one that no
     /// instruction or table entry of the method uses.
     pub(crate) unused_gaps: Vec<u16>,
+    /// The gap of an inlined `let`-like receiver that is a call with a vararg argument (`with(listOf("a", "bb")) { }`):
+    /// the receiver's first vararg array takes it, as kotlinc's array temporary does (`vararg_array`).
+    pub(crate) vararg_gap: Option<u16>,
     /// Variables whose scope has ended, in the order their scopes ended (the table's order).
     closed: Vec<LocalVariableNode>,
     /// The end index in `closed` of each scope that closed variables (the variables of one scope are written together).
@@ -19767,7 +19770,12 @@ pub(crate) fn vararg_array<'a>(
     if vararg_line != 0 {
         code.line(vararg_line);
     }
-    let slot = code.temporary(&array);
+    // Derived from kotlinc output (`val r = with(listOf("a", "bb")) { size }`, `-Xno-optimize`: `r` is slot 0, the
+    // array slot 1, the receiver slot 2, the marker slot 3): the receiver's array temporary takes the inline gap.
+    let slot = match code.vararg_gap.take() {
+        Some(gap) => gap,
+        None => code.temporary(&array),
+    };
     code.push_int(i32::try_from(elements.len()).expect("too many arguments"));
     new_array(code);
     code.store(&array, slot);
@@ -19878,9 +19886,18 @@ fn spread_array<'a>(
         return Err("a spread of an array of arrays is not lowered yet".to_owned());
     }
     if let [(true, value)] = elements {
-        // An array made by `arrayOf(...)` is fresh, so it is passed as it is.
-        if matches!(value, Expr::Call { function, .. } if function.name == "arrayOf") {
+        // An array made by `arrayOf(...)` or by an array constructor `Array(n) { }` is fresh, so it is passed as it is
+        // (no copy, no temporary). Derived from kotlinc output (probes `p1`, `p3`: `setOf(*Array(2) { ... })` and
+        // `f(*IntArray(2) { it })` have no `copyOf` and no spread temporary), upstream path not read.
+        if matches!(value, Expr::Call { function, .. } if function.name == "arrayOf")
+            || matches!(value, Expr::New { constructor, args, .. } if args.len() == 2 && is_array_constructor(constructor))
+        {
             expression(code, facades, value)?;
+            // An array of arrays is cast to `Object[]` as it is passed (probes `p1`, `p4`: `checkcast [Ljava/lang/Object;`
+            // before `setOf`), derived from kotlinc output, upstream path not read.
+            if element_descriptor.starts_with('[') {
+                code.insn(Insn::Type(op::CHECKCAST, "[Ljava/lang/Object;".to_owned()));
+            }
             return Ok(());
         }
         // The array is pushed twice, for its length, as kotlinc pushes it. A computed array is first
