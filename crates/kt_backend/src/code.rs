@@ -38896,6 +38896,14 @@ fn safe_call_with<'a>(
         } else {
             (dispatch.clone(), Some(stacked))
         };
+        // With an elvis, the call is read as its non-null value (`ops["max"]?.invoke(10, 2) ?: -1` unboxes
+        // `Number.intValue` with no box test, derived from kotlinc output, row 15u48db, sweep `s15u48db`).
+        let mut inner_ty = call_ty.clone();
+        if fallback.is_some()
+            && let Type::Class { nullable, .. } = &mut inner_ty
+        {
+            *nullable = false;
+        }
         let call = Expr::Call {
             function: function.clone(),
             dispatch,
@@ -38904,7 +38912,7 @@ fn safe_call_with<'a>(
             args: args.clone(),
             safe: false,
             in_operator: false,
-            ty: call_ty.clone(),
+            ty: inner_ty,
             line: *line,
             end_line: *line,
         };

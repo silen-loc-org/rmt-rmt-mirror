@@ -11017,8 +11017,14 @@ fn inline_lambda_body<'a>(
                     // A multi-line `@InlineOnly` `Unit` lambda whose body ended in `pop` (e.g.
                     // `apply { fn(this) }` spanning lines) emits a `nop` on its closing `}` line;
                     // a single-line one (`apply { fn(this) }`) emits no `nop`.
+                    // A body whose last statement is an inline call without lambdas (`it[k] = v`, the inline
+                    // `set`) resets kotlinc's mark, so the lambda's end `nop` is written on its line too
+                    // (derived from kotlinc output, probes `p1` `b`, `c`, `g` and fixture `also15u48ba`).
                     if let Some(end_line) = lambda_end
-                        && Some(end_line) != call_line
+                        && (Some(end_line) != call_line
+                            || (lambda_inline_call_value_end(lambda).is_some()
+                                && matches!(following.first(), Some(Insn::Op(op::POP)))
+                                && code.line_reset_at == Some(code.line_count())))
                     {
                         raw_line(code, end_line);
                         code.op(op::NOP);

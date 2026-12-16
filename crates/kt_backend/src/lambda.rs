@@ -2162,6 +2162,7 @@ pub fn invoke<'a>(
         format!("({})Ljava/lang/Object;", OBJECT.repeat(params.len())),
         true,
     ));
+    let call_result = result;
     // A `Unit` result is the object that is dropped: it is popped without a cast.
     let result = match &ret {
         Type::Class {
@@ -2171,6 +2172,23 @@ pub fn invoke<'a>(
         } if id.internal_name() == "kotlin/Unit" => "V".to_owned(),
         other => code::descriptor(other)?,
     };
+    // A primitive return read as the nullable `Int?` of a safe call (`ops["max"]?.invoke(3, 9)`) stays in its box:
+    // `checkcast Integer`, with no `intValue` and no re-boxing (derived from kotlinc output, row 15u48db).
+    if let Type::Class { nullable: true, .. } = call_result
+        && let Type::Class {
+            nullable: false, ..
+        } = &ret
+        && let Ok(primitive) = code::descriptor(&ret)
+        && primitive.len() == 1
+        && primitive != "V"
+    {
+        let wrapper = boxed(&primitive);
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            wrapper[1..wrapper.len() - 1].to_owned(),
+        ));
+        return Ok(wrapper);
+    }
     // A value class of the module comes back boxed: `checkcast Sku; unbox-impl` (derived from kotlinc output,
     // row 15u39e10h).
     if let Type::Class {
