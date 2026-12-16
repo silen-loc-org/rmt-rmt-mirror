@@ -898,25 +898,99 @@ pub fn class<'a>(
             invisible_annotations: Vec::new(),
         });
     }
-    let (mut constructor, constructor_lambdas) = constructor_method(
-        &name,
-        class_file,
-        checked.start_line,
-        checked.constructor_line,
-        &parameters,
-        &constructor_descriptor,
-        constructor_properties.as_slice(),
-        checked.super_call.as_ref(),
-        &checked.super_locals,
-        &delegate_inits,
-        constructor_initializers,
-        constructor_init_blocks,
-        facades,
-        private_constructor,
-        mangled_constructor,
-        outer_name.as_deref(),
-        &local_captures,
-    )?;
+    // The inline markers of the primary constructor and the secondary ones share one count, numbered in
+    // source order (derived from kotlinc output, probes `p2` to `p4`). The methods are generated in that
+    // order when the secondary constructors all come before the primary's initializers or all after them;
+    // otherwise each keeps its own count, as before.
+    let step_orders: Vec<u32> = constructor_initializers
+        .iter()
+        .map(|prop| prop.order)
+        .chain(constructor_init_blocks.iter().map(|(order, _, _)| *order))
+        .collect();
+    let secondaries_first = !checked.secondary.is_empty()
+        && step_orders
+            .iter()
+            .min()
+            .is_some_and(|first| checked.secondary.iter().all(|s| s.order < *first));
+    let primary_first = step_orders
+        .iter()
+        .max()
+        .is_none_or(|last| checked.secondary.iter().all(|s| s.order > *last));
+    let mut shared_markers = std::collections::HashMap::new();
+    let mut secondary_methods = Vec::new();
+    let (mut constructor, constructor_lambdas) = if secondaries_first {
+        for secondary in &checked.secondary {
+            secondary_methods.push(secondary_constructor(
+                &name,
+                secondary,
+                facades,
+                outer_name.as_deref(),
+                &mut shared_markers,
+            )?);
+        }
+        constructor_method(
+            &name,
+            class_file,
+            checked.start_line,
+            checked.constructor_line,
+            &parameters,
+            &constructor_descriptor,
+            constructor_properties.as_slice(),
+            checked.super_call.as_ref(),
+            &checked.super_locals,
+            &delegate_inits,
+            constructor_initializers,
+            constructor_init_blocks,
+            facades,
+            private_constructor,
+            mangled_constructor,
+            outer_name.as_deref(),
+            &local_captures,
+            &mut shared_markers,
+        )?
+    } else {
+        let mut primary_markers = std::collections::HashMap::new();
+        let result = constructor_method(
+            &name,
+            class_file,
+            checked.start_line,
+            checked.constructor_line,
+            &parameters,
+            &constructor_descriptor,
+            constructor_properties.as_slice(),
+            checked.super_call.as_ref(),
+            &checked.super_locals,
+            &delegate_inits,
+            constructor_initializers,
+            constructor_init_blocks,
+            facades,
+            private_constructor,
+            mangled_constructor,
+            outer_name.as_deref(),
+            &local_captures,
+            if primary_first {
+                &mut shared_markers
+            } else {
+                &mut primary_markers
+            },
+        )?;
+        for secondary in &checked.secondary {
+            let mut fresh = std::collections::HashMap::new();
+            let markers = if primary_first {
+                &mut shared_markers
+            } else {
+                &mut fresh
+            };
+            secondary_methods.push(secondary_constructor(
+                &name,
+                secondary,
+                facades,
+                outer_name.as_deref(),
+                markers,
+            )?);
+        }
+        result
+    };
     if mangled_constructor {
         constructor.access = (constructor.access & !op::ACC_PUBLIC) | op::ACC_PRIVATE;
     }
@@ -1214,9 +1288,7 @@ pub fn class<'a>(
             ));
         }
     }
-    for secondary in &checked.secondary {
-        let mut constructor =
-            secondary_constructor(&name, secondary, facades, outer_name.as_deref())?;
+    for (secondary, mut constructor) in checked.secondary.iter().zip(secondary_methods) {
         // A secondary constructor of an inner class of a generic class has a `Signature` without the outer instance
         // (derived from kotlinc output, probe `u6`: `Outer$In(LOuter;Ljava/lang/String;)V` with `(Ljava/lang/String;)V`).
         if outer_name
@@ -2137,12 +2209,16 @@ fn secondary_constructor<'a>(
     checked: &kt_front::check::CheckedConstructor<'a>,
     facades: &Module<'a>,
     outer: Option<&str>,
+    markers: &mut std::collections::HashMap<String, u32>,
 ) -> Result<MethodNode, String> {
     let symbol = &checked.symbol;
     let mut code = Code::default();
     // The local classes and markers of a constructor are named in the class's scope.
     code.owner = class.to_owned();
     code.function_name = "_init_".to_owned();
+    // The inline markers of the class's constructors share one count, in source order (derived from kotlinc
+    // output, probe `p3`: `$i$a$-also-A$1` for the secondary, `$2` for the `init` between two of them).
+    code.marker_counts = std::mem::take(markers);
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
@@ -2255,6 +2331,7 @@ fn secondary_constructor<'a>(
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
+    *markers = std::mem::take(&mut code.marker_counts);
     let vararg = symbol
         .params
         .last()
@@ -2689,10 +2766,13 @@ fn constructor_method<'a>(
     mangled: bool,
     outer: Option<&str>,
     captured: &[LocalCapture],
+    markers: &mut std::collections::HashMap<String, u32>,
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
     code.owner = class.to_owned();
     code.file = file;
+    // The class's constructors share the inline markers' count, in source order (see `secondary_constructor`).
+    code.marker_counts = std::mem::take(markers);
     let start = code.new_label();
     code.mark(start);
     code.this_local(class, start);
@@ -2862,6 +2942,7 @@ fn constructor_method<'a>(
     let end = code.new_label();
     code.mark(end);
     let lambdas = std::mem::take(&mut code.lambdas);
+    *markers = std::mem::take(&mut code.marker_counts);
     Ok((
         MethodNode {
             // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/FunctionCodegen.kt:calculateMethodFlags
@@ -7442,6 +7523,7 @@ fn companion_class<'a>(
             false,
             None,
             &[],
+            &mut std::collections::HashMap::new(),
         )?
         .0,
     ];

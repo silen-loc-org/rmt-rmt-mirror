@@ -16729,7 +16729,11 @@ fn increment_package<'a>(
             );
         }
     };
-    if prefix || tail {
+    // A postfix statement inside an inlined lambda is lowered as a prefix one with no value (`getstatic; iconst_1;
+    // iadd; putstatic`), as `increment_local` does (derived from kotlinc output, probe `p1` of row 15u48baabb).
+    // A plain statement in a function keeps its temporary.
+    let statement_in_lambda = discarded && !prefix && code.inline_lambda_depth > 0;
+    if prefix || tail || statement_in_lambda {
         request_setter(code, facades);
     }
     let read = |code: &mut Code<'a>, facades: &Module<'a>| {
@@ -16783,11 +16787,11 @@ fn increment_package<'a>(
             ));
         }
     };
-    if prefix || tail {
+    if prefix || tail || statement_in_lambda {
         read(code, facades);
         add_increment(code, &descriptor, delta);
         write(code);
-        if tail {
+        if tail || statement_in_lambda {
             return Ok("V".to_owned());
         }
         read(code, facades);
