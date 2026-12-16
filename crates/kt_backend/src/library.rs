@@ -3707,7 +3707,7 @@ fn unbox_accessor(kind: char) -> (&'static str, &'static str) {
 /// Returns the indices of the `intValue` and the `valueOf`. Labels between them are passed over only when no jump
 /// goes to them. Derived from kotlinc output (fixture `maxby15u19aaaa`: `getValue; checkcast Integer; checkcast
 /// Comparable; astore`, no `intValue` and no `valueOf`; the pinned sources are not fetched here).
-fn reboxed_int(insns: &[Insn], index: usize) -> Option<(usize, usize)> {
+fn reboxed_int(insns: &[Insn], index: usize, platform_entries: bool) -> Option<(usize, usize)> {
     let next_real =
         |from: usize| (from..insns.len()).find(|at| !matches!(insns[*at], Insn::Label(_)));
     let unbox = next_real(index + 1)?;
@@ -3736,7 +3736,12 @@ fn reboxed_int(insns: &[Insn], index: usize) -> Option<(usize, usize)> {
             .any(|other| matches!(other, Insn::Jump(_, target) if target == label)),
         _ => false,
     });
-    (is_intvalue && is_valueof && is_cast && is_store && from_entry && !jumped_over
+    // The entries come from a Java class receiver (`platform_entries`: the receiver's `invokevirtual entrySet`, of
+    // `HashMap`, `LinkedHashMap`, `TreeMap`), whose values are platform `Integer`s that kotlinc casts to `Integer`.
+    // An interface receiver (`Map`, `MutableMap`: `invokeinterface entrySet`) gives `Int`, which kotlinc unboxes to
+    // an `int` (`checkcast Number; intValue; istore`). Derived from kotlinc output (probes p2, p3 of row 15u48a:
+    // sweep `d17`, a `Map` parameter keeps `intValue`; `maxby15u19aaaa`, a `LinkedHashMap` literal, does not).
+    (is_intvalue && is_valueof && is_cast && is_store && from_entry && platform_entries && !jumped_over
         && matches!(insns[index], Insn::Type(op::CHECKCAST, ref class) if class == "java/lang/Number"))
     .then_some((unbox, rebox))
 }
@@ -3790,6 +3795,7 @@ fn scan_boxes(
     insns: &[Insn],
     seeds: &[(u32, char)],
     progression_nexts: &HashMap<usize, char>,
+    platform_entries: bool,
 ) -> Option<BoxScan> {
     let mut scan = BoxScan {
         removed: vec![false; insns.len()],
@@ -4016,7 +4022,7 @@ fn scan_boxes(
                     // A plain `Object` unboxed to an `int` and boxed again for an erased `Comparable` local
                     // (`maxByOrNull { it.value }` over a `Map<String, Int>`) is the `Integer` cast alone, as kotlinc has it.
                     if stack.last().copied().flatten().is_none()
-                        && let Some((unbox, rebox)) = reboxed_int(insns, index)
+                        && let Some((unbox, rebox)) = reboxed_int(insns, index, platform_entries)
                     {
                         scan.replaced[index] = Some(vec![Insn::Type(
                             op::CHECKCAST,
@@ -4313,9 +4319,10 @@ fn unbox_erased_locals(
     insns: &[Insn],
     seeds: &[(u32, char)],
     receivers: &[(u32, char)],
+    platform_entries: bool,
 ) -> Option<BoxRewrite> {
     let nexts = progression_next_calls(insns, receivers);
-    let scan = scan_boxes(insns, seeds, &nexts)?;
+    let scan = scan_boxes(insns, seeds, &nexts, platform_entries)?;
     if scan.boxes == 0 {
         return None;
     }
@@ -8843,67 +8850,83 @@ fn expand_call<'a>(
         };
         code.rewrite_insns_from(emit_start, |region| {
             let (prefix, emitted) = region.split_at(head);
-            let (rewritten, slots, removed) =
-                match unbox_erased_locals(emitted, &boxed_slots, &progression_receivers) {
-                    Some(found) => found,
-                    None => {
-                        // The value of a type parameter's call is an `int` when the expansion's box is the
-                        // last thing on the stack: the unboxing the caller would write (`checkcast Number;
-                        // intValue`) goes into the expansion, so the box goes with it (`minOf { it.p + 1 }`,
-                        // whose body returns its `R` as an erased `Comparable`).
-                        // A merged value (`getOrElse`'s) keeps its box, which the caller unboxes; a merged value whose
-                        // every path is a box of one kind (`Result.fold` of an `Int`) goes too (`scan_boxes`).
-                        if !(matches!(expected.as_deref(), Some("I" | "J" | "Z"))
-                            && matches!(function.return_type, Type::Param { .. }))
-                        {
-                            return None;
-                        }
-                        let kind = match expected.as_deref() {
-                            Some("J") => 'J',
-                            Some("Z") => 'Z',
-                            _ => 'I',
-                        };
-                        let (accessor, accessor_desc) = unbox_accessor(kind);
-                        let mut with_unbox = emitted.to_vec();
-                        // A `Boolean` is unboxed from its own class (`checkcast Boolean; booleanValue`).
-                        let box_owner = if kind == 'Z' {
-                            "java/lang/Boolean"
-                        } else {
-                            "java/lang/Number"
-                        };
-                        with_unbox.push(Insn::Type(op::CHECKCAST, box_owner.to_owned()));
-                        with_unbox.push(Insn::Method(
-                            op::INVOKEVIRTUAL,
-                            box_owner.to_owned(),
-                            accessor.to_owned(),
-                            accessor_desc.to_owned(),
-                            false,
-                        ));
-                        // A merged value is unboxed here only when every path is a box (a join `scan_boxes` resolved).
-                        if merges_values
-                            && !scan_boxes(
-                                &with_unbox,
-                                &boxed_slots,
-                                &progression_next_calls(&with_unbox, &progression_receivers),
-                            )
-                            .is_some_and(|scan| scan.joins > 0)
-                        {
-                            return None;
-                        }
-                        let (rewritten, slots, removed) =
-                            unbox_erased_locals(&with_unbox, &boxed_slots, &progression_receivers)?;
-                        // Only a box on the stack's top is unboxed here; any other value leaves the expansion as it is.
-                        if removed[emitted.len()] != 0 {
-                            return None;
-                        }
-                        trailing_unbox = Some(match kind {
-                            'J' => "J",
-                            'Z' => "Z",
-                            _ => "I",
-                        });
-                        (rewritten, slots, removed[..emitted.len()].to_vec())
+            // The receiver's entries are a Java class's when its last `entrySet` call is an `invokevirtual`
+            // (`reboxed_int`). The receiver's code is the region's head.
+            let platform_entries = region[..head]
+                .iter()
+                .rev()
+                .find(|insn| matches!(insn, Insn::Method(_, _, name, _, _) if name == "entrySet"))
+                .is_some_and(|insn| matches!(insn, Insn::Method(op::INVOKEVIRTUAL, _, _, _, _)));
+            let (rewritten, slots, removed) = match unbox_erased_locals(
+                emitted,
+                &boxed_slots,
+                &progression_receivers,
+                platform_entries,
+            ) {
+                Some(found) => found,
+                None => {
+                    // The value of a type parameter's call is an `int` when the expansion's box is the
+                    // last thing on the stack: the unboxing the caller would write (`checkcast Number;
+                    // intValue`) goes into the expansion, so the box goes with it (`minOf { it.p + 1 }`,
+                    // whose body returns its `R` as an erased `Comparable`).
+                    // A merged value (`getOrElse`'s) keeps its box, which the caller unboxes; a merged value whose
+                    // every path is a box of one kind (`Result.fold` of an `Int`) goes too (`scan_boxes`).
+                    if !(matches!(expected.as_deref(), Some("I" | "J" | "Z"))
+                        && matches!(function.return_type, Type::Param { .. }))
+                    {
+                        return None;
                     }
-                };
+                    let kind = match expected.as_deref() {
+                        Some("J") => 'J',
+                        Some("Z") => 'Z',
+                        _ => 'I',
+                    };
+                    let (accessor, accessor_desc) = unbox_accessor(kind);
+                    let mut with_unbox = emitted.to_vec();
+                    // A `Boolean` is unboxed from its own class (`checkcast Boolean; booleanValue`).
+                    let box_owner = if kind == 'Z' {
+                        "java/lang/Boolean"
+                    } else {
+                        "java/lang/Number"
+                    };
+                    with_unbox.push(Insn::Type(op::CHECKCAST, box_owner.to_owned()));
+                    with_unbox.push(Insn::Method(
+                        op::INVOKEVIRTUAL,
+                        box_owner.to_owned(),
+                        accessor.to_owned(),
+                        accessor_desc.to_owned(),
+                        false,
+                    ));
+                    // A merged value is unboxed here only when every path is a box (a join `scan_boxes` resolved).
+                    if merges_values
+                        && !scan_boxes(
+                            &with_unbox,
+                            &boxed_slots,
+                            &progression_next_calls(&with_unbox, &progression_receivers),
+                            platform_entries,
+                        )
+                        .is_some_and(|scan| scan.joins > 0)
+                    {
+                        return None;
+                    }
+                    let (rewritten, slots, removed) = unbox_erased_locals(
+                        &with_unbox,
+                        &boxed_slots,
+                        &progression_receivers,
+                        platform_entries,
+                    )?;
+                    // Only a box on the stack's top is unboxed here; any other value leaves the expansion as it is.
+                    if removed[emitted.len()] != 0 {
+                        return None;
+                    }
+                    trailing_unbox = Some(match kind {
+                        'J' => "J",
+                        'Z' => "Z",
+                        _ => "I",
+                    });
+                    (rewritten, slots, removed[..emitted.len()].to_vec())
+                }
+            };
             // The wide locals are recorded for the whole method: `Code::finish` moves every slot above
             // each of them up by one (`wide_box_shift`), as kotlinc's `buildVariablesRemapping` does.
             for (slot, kind) in &slots {

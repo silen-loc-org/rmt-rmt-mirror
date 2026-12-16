@@ -834,7 +834,8 @@ fn data_flow(
 }
 
 /// kotlinc's `RedundantNullCheckMethodTransformer.transformInstanceOf` for a value that is not null:
-/// `instanceof C` on a not-null value of exact type `C` is `iconst_1`. The value's instruction goes with
+/// `instanceof C` on a not-null value of exact type `C` is `iconst_1`, and on a null value `iconst_0`;
+/// `ifnull` / `ifnonnull` on a value that is null or not null is decided (`transformTrivialNullJump`). The value's instruction goes with
 /// the test when it is an `aload`, a `dup` or `aconst_null` (`popReferenceValueBefore`); otherwise a `pop`
 /// takes it. The analysis is `data_flow` in nullability mode; a method it does not model keeps its bytes.
 /// A method with a reified marker is not passed here (the caller checks it).
@@ -847,16 +848,21 @@ pub(crate) fn remove_not_null_instanceofs(
     lines: &[(usize, u32)],
     parameter_end: u16,
 ) -> Vec<Insn> {
-    if !insns
-        .iter()
-        .any(|insn| matches!(insn, Insn::Type(op::INSTANCEOF, _)))
-    {
+    if !insns.iter().any(|insn| {
+        matches!(
+            insn,
+            Insn::Type(op::INSTANCEOF, _) | Insn::Jump(op::IFNULL | op::IFNONNULL, _)
+        )
+    }) {
         return insns;
     }
     let Some(frames) = data_flow(&insns, locals, handlers, lines, parameter_end, true) else {
         return insns;
     };
     let mut folds: HashSet<usize> = HashSet::new();
+    // `instanceof` of a value that is null is `iconst_0` (`transformTrivialInstanceOf(insn, false)`, derived from
+    // kotlinc output, probe nul15u48c: `null.isOf<String>()` is `iconst_0; istore_0`).
+    let mut null_folds: HashSet<usize> = HashSet::new();
     for (index, insn) in insns.iter().enumerate() {
         let Insn::Type(op::INSTANCEOF, class) = insn else {
             continue;
@@ -864,13 +870,42 @@ pub(crate) fn remove_not_null_instanceofs(
         let Some(frame) = &frames[index] else {
             continue;
         };
-        if let Some(Value::NotNull(descriptor)) = frame.stack.last()
-            && *descriptor == object_descriptor(class)
-        {
-            folds.insert(index);
+        match frame.stack.last() {
+            Some(Value::NotNull(descriptor)) if *descriptor == object_descriptor(class) => {
+                folds.insert(index);
+            }
+            Some(Value::Null) => {
+                null_folds.insert(index);
+            }
+            _ => {}
         }
     }
-    if folds.is_empty() {
+    // `ifnull` / `ifnonnull` of a value that is null or not null is decided (`transformTrivialNullJump`): the
+    // value is popped, and the jump becomes a `goto` or goes. The value is `true` when the jump is taken.
+    // Derived from kotlinc output, probe nul15u48c: `var v: Int? = null; v == null` is `iconst_1`.
+    let mut decisions: HashMap<usize, bool> = HashMap::new();
+    for (index, insn) in insns.iter().enumerate() {
+        let Insn::Jump(opcode, _) = insn else {
+            continue;
+        };
+        if *opcode != op::IFNULL && *opcode != op::IFNONNULL {
+            continue;
+        }
+        let Some(frame) = &frames[index] else {
+            continue;
+        };
+        // Only a test of a local read right before it (`aload; ifnull`): a null test of a `dup` of a captured
+        // read stays (sweep capval15u40o1, kotlinc keeps it in the inlined lambda's body).
+        let loads_local = index > 0 && matches!(insns[index - 1], Insn::Var(op::ALOAD, _));
+        let taken = match frame.stack.last() {
+            Some(Value::Null) if loads_local => *opcode == op::IFNULL,
+            // A not-null value's test is not decided here yet: the safe-call patterns after this pass need it
+            // (sweep safechain15s4 changes its temporaries if it goes).
+            _ => continue,
+        };
+        decisions.insert(index, taken);
+    }
+    if folds.is_empty() && null_folds.is_empty() && decisions.is_empty() {
         return insns;
     }
     // A label that no jump, switch or handler reaches is not a join of paths: the instruction before it is the
@@ -899,7 +934,7 @@ pub(crate) fn remove_not_null_instanceofs(
     // The instruction before a folded `instanceof` that pushes its operand: removed, or a `pop` in its place.
     let mut dropped: HashSet<usize> = HashSet::new();
     let mut popped: HashSet<usize> = HashSet::new();
-    for &index in &folds {
+    for &index in folds.iter().chain(&null_folds).chain(decisions.keys()) {
         let producer = (0..index)
             .rev()
             .find(|at| !matches!(insns[*at], Insn::Label(label) if !join_labels.contains(&label)));
@@ -928,8 +963,18 @@ pub(crate) fn remove_not_null_instanceofs(
         if popped.contains(&index) {
             out.push(Insn::Op(op::POP));
         }
+        if let Some(&taken) = decisions.get(&index) {
+            if let Insn::Jump(_, target) = insn
+                && taken
+            {
+                out.push(Insn::Jump(op::GOTO, target));
+            }
+            continue;
+        }
         out.push(if folds.contains(&index) {
             Insn::Op(op::ICONST_1)
+        } else if null_folds.contains(&index) {
+            Insn::Op(op::ICONST_0)
         } else {
             insn
         });

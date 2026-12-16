@@ -30890,7 +30890,13 @@ fn statement_after<'a>(
                         && matches!(code.types.get(id), Some(Type::Param { .. }))
                         && matches!(value, Expr::Call { function, dispatch: Some(dispatch), .. }
                             if function.name == "invoke" && matches!(dispatch.as_ref(), Expr::GetLocal { .. }));
-                    let slot = if lambda_value {
+                    // A lambda with no captured local takes the marker's slot: kotlinc frees the marker before the
+                    // store (derived from kotlinc output, probes `p1`/`p3`/`p6`: `measure("sum") { 5 }` stores
+                    // `result` in the marker's slot 3; with `v` captured (`guard { v + 1 }`), slot 3 is past the marker).
+                    let captures_local = matches!(value, Expr::Call { dispatch: Some(dispatch), .. }
+                        if matches!(dispatch.as_ref(), Expr::GetLocal { id, .. }
+                            if code.params.get(id).is_some_and(|(_, lambda)| !lambda.captures.is_empty())));
+                    let slot = if lambda_value && captures_local {
                         code.lambda_value_local(&descriptor)
                     } else {
                         code.skip_holes()
