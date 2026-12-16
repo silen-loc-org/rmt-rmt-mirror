@@ -575,6 +575,19 @@ pub(crate) fn lower_body<'a>(
             } else {
                 code.line(value.line());
             }
+            // A lambda whose value is a call of a function returning `Nothing` (`{ abort("no") }` of a generic `T`)
+            // discards the call and ends with kotlinc's `KotlinNothingValueException`, with no cast and no return
+            // (derived from kotlinc output, sweep `d37`: `tryOr<String?>(null) { abort("no") }`, `main$lambda$11`).
+            if code::ends_with_nothing_exception(value) {
+                let pushed = crate::code::expression(code, facades, value)?;
+                discard(code, &pushed);
+                code::nothing_value_exception(code);
+                if let Some(scope) = scope {
+                    let end = code.here();
+                    code.close_scope(scope, end);
+                }
+                return Ok(());
+            }
             let pushed = crate::code::expression_returning(code, facades, value, wanted)?;
             let pushed = keep_boxed_function_result(code, value, pushed, wanted);
             let unboxed = pushed.clone();

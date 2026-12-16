@@ -11828,12 +11828,19 @@ fn lambda_body_value<'a>(
                 code.line(value.line());
             }
             code.statement_call = discarded_value(lambda, value);
+            // An empty vararg call as the value takes its line at its invoke, as a declaration's does (derived from
+            // kotlinc output, sweep `c27`: `line 3: 94` at the `invokestatic` of `getOrPut(person) { sortedSetOf() }`).
+            let saved_declaring = std::mem::replace(
+                &mut code.declaring_local,
+                crate::code::is_empty_vararg_call(value),
+            );
             let pushed = match (elvis_wanted, value) {
                 (Some(wanted), Expr::Elvis { .. }) => {
                     crate::code::expression_returning(code, facades, value, wanted)
                 }
                 _ => expression(code, facades, value),
             };
+            code.declaring_local = saved_declaring;
             code.statement_call = false;
             // A function value's call that ends a `Unit` lambda is coerced to `Unit` and discarded: its erased
             // `Object` is popped, not unboxed (`repeat(2) { step() }` with `val step = { tick(2) }`; derived from

@@ -899,88 +899,19 @@ pub fn class<'a>(
         });
     }
     // The inline markers of the primary constructor and the secondary ones share one count, numbered in
-    // source order (derived from kotlinc output, probes `p2` to `p4`). The methods are generated in that
-    // order when the secondary constructors all come before the primary's initializers or all after them;
-    // otherwise each keeps its own count, as before.
-    let step_orders: Vec<u32> = constructor_initializers
-        .iter()
-        .map(|prop| prop.order)
-        .chain(constructor_init_blocks.iter().map(|(order, _, _)| *order))
-        .collect();
-    let secondaries_first = !checked.secondary.is_empty()
-        && step_orders
-            .iter()
-            .min()
-            .is_some_and(|first| checked.secondary.iter().all(|s| s.order < *first));
-    let primary_first = step_orders
-        .iter()
-        .max()
-        .is_none_or(|last| checked.secondary.iter().all(|s| s.order > *last));
+    // source order (derived from kotlinc output, probes `p2` to `p4` and `15u48baaaab`). The primary's steps
+    // (`init` blocks and property initializers) run in the order of the class body; each secondary constructor
+    // is generated as the steps pass its `order`, on the shared count, so the markers of all of them are
+    // numbered in that order, whether the secondaries come before, between or after the steps.
     let mut shared_markers = std::collections::HashMap::new();
     let mut secondary_methods = Vec::new();
-    let (mut constructor, constructor_lambdas) = if secondaries_first {
-        for secondary in &checked.secondary {
-            secondary_methods.push(secondary_constructor(
-                &name,
-                secondary,
-                facades,
-                outer_name.as_deref(),
-                &mut shared_markers,
-            )?);
-        }
-        constructor_method(
-            &name,
-            class_file,
-            checked.start_line,
-            checked.constructor_line,
-            &parameters,
-            &constructor_descriptor,
-            constructor_properties.as_slice(),
-            checked.super_call.as_ref(),
-            &checked.super_locals,
-            &delegate_inits,
-            constructor_initializers,
-            constructor_init_blocks,
-            facades,
-            private_constructor,
-            mangled_constructor,
-            outer_name.as_deref(),
-            &local_captures,
-            &mut shared_markers,
-        )?
-    } else {
-        let mut primary_markers = std::collections::HashMap::new();
-        let result = constructor_method(
-            &name,
-            class_file,
-            checked.start_line,
-            checked.constructor_line,
-            &parameters,
-            &constructor_descriptor,
-            constructor_properties.as_slice(),
-            checked.super_call.as_ref(),
-            &checked.super_locals,
-            &delegate_inits,
-            constructor_initializers,
-            constructor_init_blocks,
-            facades,
-            private_constructor,
-            mangled_constructor,
-            outer_name.as_deref(),
-            &local_captures,
-            if primary_first {
-                &mut shared_markers
-            } else {
-                &mut primary_markers
-            },
-        )?;
-        for secondary in &checked.secondary {
-            let mut fresh = std::collections::HashMap::new();
-            let markers = if primary_first {
-                &mut shared_markers
-            } else {
-                &mut fresh
-            };
+    let mut next_secondary = 0;
+    let mut secondary_hook = |before: Option<u32>,
+                              markers: &mut std::collections::HashMap<String, u32>|
+     -> Result<(), String> {
+        while let Some(secondary) = checked.secondary.get(next_secondary)
+            && before.is_none_or(|order| secondary.order < order)
+        {
             secondary_methods.push(secondary_constructor(
                 &name,
                 secondary,
@@ -988,9 +919,32 @@ pub fn class<'a>(
                 outer_name.as_deref(),
                 markers,
             )?);
+            next_secondary += 1;
         }
-        result
+        Ok(())
     };
+    let (mut constructor, constructor_lambdas) = constructor_method(
+        &name,
+        class_file,
+        checked.start_line,
+        checked.constructor_line,
+        &parameters,
+        &constructor_descriptor,
+        constructor_properties.as_slice(),
+        checked.super_call.as_ref(),
+        &checked.super_locals,
+        &delegate_inits,
+        constructor_initializers,
+        constructor_init_blocks,
+        facades,
+        private_constructor,
+        mangled_constructor,
+        outer_name.as_deref(),
+        &local_captures,
+        &mut shared_markers,
+        &mut secondary_hook,
+    )?;
+    secondary_hook(None, &mut shared_markers)?;
     if mangled_constructor {
         constructor.access = (constructor.access & !op::ACC_PUBLIC) | op::ACC_PRIVATE;
     }
@@ -2170,6 +2124,7 @@ fn object_initializer<'a>(
         init_blocks,
         true,
         None,
+        &mut no_secondaries,
     );
     facades.end_lambda_lines(file, lines, "<clinit>", "()V");
     initialized?;
@@ -2355,6 +2310,20 @@ fn secondary_constructor<'a>(
     Ok(node)
 }
 
+/// The secondary constructors of a class, generated as the primary constructor's steps pass them: called with the
+/// `order` of the next step (or `None` for the end), on the markers' count the steps share.
+type MarkerHook<'h> =
+    dyn FnMut(Option<u32>, &mut std::collections::HashMap<String, u32>) -> Result<(), String> + 'h;
+
+/// The hook of a method with no secondary constructors to generate.
+fn no_secondaries(
+    _: Option<u32>,
+    _: &mut std::collections::HashMap<String, u32>,
+) -> Result<(), String> {
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 /// Runs the initializers of the body properties and the `init { ... }` blocks in the order they are
 /// declared in the class body (`order`): a constructor's, or an object's static initializer's.
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/InitializersLowering.kt:InitializersLoweringBase.extractInitializers
@@ -2367,10 +2336,8 @@ fn initialize_properties_and_inits<'a>(
     init_blocks: &[(u32, u32, kt_front::fir::Body<'a>)],
     statics: bool,
     after: Option<u32>,
+    hook: &mut MarkerHook<'_>,
 ) -> Result<(), String> {
-    if init_blocks.is_empty() {
-        return initialize_properties(code, class, facades, initializers, statics);
-    }
     enum Step<'b, 'a> {
         Prop(&'b kt_front::check::CheckedProperty<'a>),
         Init(&'b kt_front::fir::Body<'a>),
@@ -2387,6 +2354,11 @@ fn initialize_properties_and_inits<'a>(
         .collect();
     steps.sort_by_key(|(order, _, _)| *order);
     for index in 0..steps.len() {
+        // The constructors declared before this step are generated first, on the shared markers' count.
+        let mut markers = std::mem::take(&mut code.marker_counts);
+        let before = hook(Some(steps[index].0), &mut markers);
+        code.marker_counts = markers;
+        before?;
         // The line of the code after this step: the next step's, or `after` for the last one.
         let next_line = steps.get(index + 1).map(|(_, line, _)| *line).or(after);
         match &steps[index].2 {
@@ -2767,6 +2739,7 @@ fn constructor_method<'a>(
     outer: Option<&str>,
     captured: &[LocalCapture],
     markers: &mut std::collections::HashMap<String, u32>,
+    hook: &mut MarkerHook<'_>,
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
     code.owner = class.to_owned();
@@ -2930,6 +2903,7 @@ fn constructor_method<'a>(
         init_blocks,
         false,
         Some(line),
+        hook,
     )?;
     if !properties.is_empty()
         || !initializers.is_empty()
@@ -7524,6 +7498,7 @@ fn companion_class<'a>(
             None,
             &[],
             &mut std::collections::HashMap::new(),
+            &mut no_secondaries,
         )?
         .0,
     ];
@@ -11061,6 +11036,7 @@ fn anonymous_constructor<'a>(
         init_blocks,
         false,
         Some(line),
+        &mut no_secondaries,
     )?;
     code.line(line);
     code.op(op::RETURN);

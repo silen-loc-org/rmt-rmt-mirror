@@ -19755,7 +19755,7 @@ fn is_empty_array_of(expr: &Expr<'_>) -> bool {
 }
 
 /// Whether an expression is a call that starts with an empty `vararg` argument.
-fn is_empty_vararg_call<'a>(expr: &Expr<'a>) -> bool {
+pub(crate) fn is_empty_vararg_call<'a>(expr: &Expr<'a>) -> bool {
     matches!(expr, Expr::Call { args, .. } if starts_with_empty_vararg(args))
 }
 
@@ -30766,21 +30766,33 @@ fn statement_after<'a>(
                 .get(id)
                 .and_then(|ty| descriptor(ty).ok())
                 .is_some_and(|d| d.starts_with('L') || d.starts_with('['));
+            // An inline call that returns a platform `String` (`val r = with(StringBuilder()) { toString() }`, `val r = run
+            // { .. }`) is checked under its text, and its local keeps the platform type. Derived from kotlinc output (probes
+            // `p3`, `pa`, `pc` of row 15u49dd: `dup; ldc "with(...)"; checkNotNullExpressionValue; astore_0`). A platform
+            // `StringBuilder` result of `with` (`append` as the last call) is not checked by kotlinc, so only `String` is.
+            let inline_platform = matches!(value, Expr::Call { function, .. }
+                    if function.flags.inline && function.flags.body_class.is_some())
+                && matches!(value.ty(), Type::Flexible(..))
+                && matches!(code.types.get(id), Some(Type::Flexible(lower, _))
+                    if matches!(lower.as_ref(), Type::Class { nullable: false, .. })
+                        && descriptor(lower).is_ok_and(|d| d == "Ljava/lang/String;"));
             if (enhanced_value
                 || generic_member
                 || java_call
+                || inline_platform
                 || code
                     .names
                     .get(id)
                     .is_some_and(|name| name.starts_with("<tmp>")))
                 && declared_reference
-                && matches!(
-                    code.types.get(id),
-                    Some(Type::Class {
-                        nullable: false,
-                        ..
-                    })
-                )
+                && (inline_platform
+                    || matches!(
+                        code.types.get(id),
+                        Some(Type::Class {
+                            nullable: false,
+                            ..
+                        })
+                    ))
                 && (pushed.starts_with('L') || pushed.starts_with('['))
                 && let Some(text) = platform_text(value)
             {
@@ -30956,7 +30968,8 @@ fn statement_after<'a>(
                 }
                 (None, Some(slot)) => {
                     code.store(&descriptor, slot);
-                    if checked_copy {
+                    // A platform value checked at its store is known non-null (`return r` after `val r = with(..)` has no check).
+                    if checked_copy || inline_platform {
                         code.checked_platform_slots.insert(i32::from(slot));
                     }
                     let start = code.here();
