@@ -406,15 +406,32 @@ impl<'s, 'a> Inference<'s, 'a> {
             // kotlinc fixes `val v: Int? = tryOr(null) { abort() }` to the expected `Int?` (measured with kotlinc 2.4.21,
             // fixture `keepnothing15u49aba`). A non-null `Nothing` lower bound (a lambda that throws, `BD({ throw }, ..)`
             // in `nothingclass15g7w`) keeps its fixing.
-            if !upper.is_empty()
-                && crate::relations::is_nothing(&common)
-                && common.is_marked_nullable()
-            {
-                fitting = upper
-                    .iter()
-                    .find(|bound| !bound.is_class(&crate::types::kotlin("Any")))
-                    .or(upper.first())
-                    .cloned();
+            // With no upper bound either, and a diverging lambda among the lower bounds (`println(tryOr(null) { abort() })`),
+            // kotlinc fixes it to the declared bound `Any?` (measured with kotlinc 2.4.21, fixture `trynothing15u49abaa`: the
+            // lambda is `()Ljava/lang/Object;`). A `null` alone (`listOf("b" to null)`, fixture `initcastline15s3`) keeps `Nothing?`.
+            let diverging = lower
+                .iter()
+                .any(|ty| crate::relations::is_nothing(ty) && !ty.is_marked_nullable());
+            if crate::relations::is_nothing(&common) && common.is_marked_nullable() {
+                fitting = if upper.is_empty() {
+                    if diverging {
+                        let declared = state
+                            .original
+                            .and_then(|original| {
+                                self.session.type_param(original).bounds.first().cloned()
+                            })
+                            .unwrap_or_else(Type::nullable_any);
+                        Some(self.apply(&declared))
+                    } else {
+                        None
+                    }
+                } else {
+                    upper
+                        .iter()
+                        .find(|bound| !bound.is_class(&crate::types::kotlin("Any")))
+                        .or(upper.first())
+                        .cloned()
+                };
             } else if !upper.is_empty() {
                 let mut is_upper = false;
                 for bound in &upper {

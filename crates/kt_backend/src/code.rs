@@ -18825,6 +18825,18 @@ pub fn arguments_with_lines<'a>(
                     let mapped = code.map_line(call_line);
                     code.line_mark(mapped);
                 }
+                // An argument after an inline call argument (`this(mutableListOf<Int>().apply { .. }, z.uppercase())`)
+                // writes the call's line again at its first instruction, even when the last entry has that line:
+                // kotlinc's last line was reset by the expansion (derived from kotlinc output, row 15u48baaaaaaa).
+                // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+                if after_inline_arg
+                    && call_line != 0
+                    && arg_line == call_line
+                    && !matches!(value, Expr::Lambda(_))
+                {
+                    let mapped = code.map_line(call_line);
+                    code.line_forced(mapped);
+                }
                 // A lambda marks its own line (`lambda::lambda`).
                 if arg_line != 0 && !inline_reset {
                     if !matches!(value, Expr::Lambda(_)) {
