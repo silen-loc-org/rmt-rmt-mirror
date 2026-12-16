@@ -11828,6 +11828,18 @@ fn lambda_body_value<'a>(
                 code.line(value.line());
             }
             code.statement_call = discarded_value(lambda, value);
+            // A Java generic call that ends a `Unit` lambda is discarded as a statement's is: popped as its `Object`,
+            // with no check and no unboxing (`also { it.put(1, s) }` over a `Long` map; kotlinc `invokevirtual put;
+            // pop`, derived from kotlinc output, probe of row 15u48bab).
+            code.discarded_java_call = match value {
+                Expr::Call { function, .. }
+                    if is_unit_result(lambda)
+                        && matches!(function.origin, kt_front::symbols::Origin::Java) =>
+                {
+                    std::ptr::from_ref(value) as usize
+                }
+                _ => 0,
+            };
             // An empty vararg call as the value takes its line at its invoke, as a declaration's does (derived from
             // kotlinc output, sweep `c27`: `line 3: 94` at the `invokestatic` of `getOrPut(person) { sortedSetOf() }`).
             let saved_declaring = std::mem::replace(
@@ -11842,6 +11854,7 @@ fn lambda_body_value<'a>(
             };
             code.declaring_local = saved_declaring;
             code.statement_call = false;
+            code.discarded_java_call = 0;
             // A function value's call that ends a `Unit` lambda is coerced to `Unit` and discarded: its erased
             // `Object` is popped, not unboxed (`repeat(2) { step() }` with `val step = { tick(2) }`; derived from
             // kotlinc output, probe `Pc` of row 15u36w; the statement form is row 15r19q4).

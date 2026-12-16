@@ -402,7 +402,20 @@ impl<'s, 'a> Inference<'s, 'a> {
             // `List<CharSequence>` is the upper bound): an upper bound that every lower bound fits is the
             // result then.
             let mut fitting = None;
-            if !upper.is_empty() {
+            // A lower bound of `Nothing?` (a `null` argument) says nothing about the result: the upper bound does, as
+            // kotlinc fixes `val v: Int? = tryOr(null) { abort() }` to the expected `Int?` (measured with kotlinc 2.4.21,
+            // fixture `keepnothing15u49aba`). A non-null `Nothing` lower bound (a lambda that throws, `BD({ throw }, ..)`
+            // in `nothingclass15g7w`) keeps its fixing.
+            if !upper.is_empty()
+                && crate::relations::is_nothing(&common)
+                && common.is_marked_nullable()
+            {
+                fitting = upper
+                    .iter()
+                    .find(|bound| !bound.is_class(&crate::types::kotlin("Any")))
+                    .or(upper.first())
+                    .cloned();
+            } else if !upper.is_empty() {
                 let mut is_upper = false;
                 for bound in &upper {
                     if self.session.is_subtype(&common, bound)? {

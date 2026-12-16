@@ -1445,7 +1445,15 @@ fn lower_discarded<'a>(
         }
         other => {
             code.line(other.line());
-            let descriptor = expression(code, facades, other)?;
+            // The value is discarded as a statement's is: a Java generic result is popped as its `Object`, with no
+            // check and no unboxing (`also { it.put(1, s) }` over a `Long` map; kotlinc `invokevirtual put; pop`,
+            // derived from kotlinc output, probe of row 15u48bab).
+            code.statement_call = matches!(other, Expr::Call { .. });
+            code.discarded_java_call = std::ptr::from_ref(other) as usize;
+            let descriptor = expression(code, facades, other);
+            code.statement_call = false;
+            code.discarded_java_call = 0;
+            let descriptor = descriptor?;
             match descriptor.as_str() {
                 "V" => {}
                 "J" | "D" => code.op(op::POP2),

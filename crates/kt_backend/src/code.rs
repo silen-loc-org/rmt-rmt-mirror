@@ -9823,6 +9823,9 @@ fn expression_inner<'a>(
                 code.op(op::DUP);
                 code.insn(Insn::Jump(op::IFNULL, null));
                 code.insn(Insn::Type(op::CHECKCAST, target[1..target.len() - 1].to_owned()));
+                // The elvis is typed by its cast, so an append of it takes that class (`append(String)`, not `Object`).
+                // Derived from kotlinc output, probe `s15u49aa`: `invokevirtual StringBuilder.append:(Ljava/lang/String;)`.
+                descriptor = target;
                 code.insn(Insn::Jump(op::GOTO, outer_end.unwrap_or(end)));
                 code.mark(null);
             } else if code.top_is_non_null_local() {
@@ -11308,6 +11311,13 @@ fn expression_inner<'a>(
                         code.hide_last_line();
                     }
                     if !unwinding {
+                        // The `nop` that ends an `@InlineOnly` call's expansion is optional when the value is cast
+                        // after it: the cleanup drops it, as kotlinc's `checkcast` of `return run { sortedSetOf() }`
+                        // has no `nop` before it (derived from kotlinc output, probe `retinline15u49caa`, `a7`).
+                        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantNopsCleanupMethodTransformer.kt:transform
+                        if matches!(value.as_ref(), Expr::Call { function, .. } if function.flags.inline) {
+                            code.optional_expansion_nop();
+                        }
                         descriptor = cast_return_value(code, value.as_ref(), descriptor);
                     }
                     code.return_value(&descriptor);
