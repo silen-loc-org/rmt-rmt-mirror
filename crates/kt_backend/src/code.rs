@@ -803,6 +803,9 @@ pub struct Code<'a> {
     pub(crate) lambda_parameters_end: u16,
     /// Whether the value of the inlined lambda being expanded is discarded.
     pub(crate) lambda_discarded: bool,
+    /// Whether the inlined lambda being expanded is the block of an inline `also`, whose value is discarded by the
+    /// `also` itself (its last `x++` is a discarded tail, row 15u48baab). Taken by `inline_lambda`.
+    pub(crate) lambda_also: bool,
     /// Set when an inlined lambda's value is a `Unit` loaded after a loop, which the caller checks: the value is
     /// discarded by a `pop` only (`buildString { for .. }`), not used (`run { for .. }`, not measured).
     pub(crate) loop_tail_unit: bool,
@@ -9899,7 +9902,11 @@ fn expression_inner<'a>(
                 && matches!(&code.insns()[at], Insn::Type(op::CHECKCAST, class) if class == "java/lang/Integer")
                 && descriptor(&expr.ty()).is_ok_and(|wanted| wanted == "I")
             {
-                // The line marks at the cast (the labels around it) move to the read's end, after `intValue`.
+                // The line marks at the cast (the labels around it) move to the read's end, after `intValue`, when the
+                // `!!` is the returned value (`return` line at the `ireturn`, probe `ret` of row 15u48aba). A store
+                // (`val m = ...!!`) keeps them at the `dup`, where kotlinc writes the caller's line after the inline call
+                // (probe of row 15u48aba: `line 2: 134`, the `dup`).
+                let returned = !code.store_value && std::ptr::from_ref::<Expr<'_>>(expr) as usize == code.return_value_at;
                 let mut marks: Vec<usize> = Vec::new();
                 let mut before = at;
                 while before > 0 && let Insn::Label(id) = code.insns()[before - 1] {
@@ -9921,10 +9928,12 @@ fn expression_inner<'a>(
                     false,
                 ));
                 let read = crate::lambda::unbox_result(code, "I")?;
-                let end = code.here();
-                for (label, _) in code.lines.iter_mut() {
-                    if marks.contains(label) {
-                        *label = end;
+                if returned {
+                    let end = code.here();
+                    for (label, _) in code.lines.iter_mut() {
+                        if marks.contains(label) {
+                            *label = end;
+                        }
                     }
                 }
                 return Ok(read);
@@ -11341,7 +11350,7 @@ fn expression_inner<'a>(
                     "line {line}: increment of a smart-cast value in this form is not lowered yet (row 15u12a)"
                 ));
             }
-            increment_property(code, facades, target, &function.name, *prefix, discarded, *line)
+            increment_property(code, facades, target, &function.name, *prefix, discarded, tail, *line)
         }
         other => Err(format!("unsupported expression at line {}", other.line())),
     }
@@ -15663,6 +15672,7 @@ fn set_package_property<'a>(
 /// A member is read and written through its field inside its own class (`getfield`, `putfield`) and
 /// through its accessors elsewhere (`invokevirtual getN`, `setN`); a top-level `var` is a static field in
 /// its own facade and goes through the facade's accessors from another class of its file.
+#[allow(clippy::too_many_arguments)]
 fn increment_property<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -15670,6 +15680,7 @@ fn increment_property<'a>(
     function: &str,
     prefix: bool,
     discarded: bool,
+    tail: bool,
     line: u32,
 ) -> Result<String, String> {
     let Expr::GetProperty {
@@ -15684,11 +15695,15 @@ fn increment_property<'a>(
             "line {line}: increment of a Java or library property is not lowered yet (row 15r44a1b)"
         ));
     };
+    // A postfix `x++` that ends a discarded inline lambda is a `Unit` assignment, not a value: kotlinc writes it as
+    // the prefix form without the final read (`iconst_1; iadd; putstatic`, probe `p1`, row 15u48baab). `tail` is set
+    // only for that statement; the member's own field path does not take it yet (row 15u48baaba).
+    let tail = tail && !prefix;
     match dispatch {
-        Some(receiver) => {
-            increment_member(code, facades, symbol, receiver, function, prefix, discarded)
-        }
-        None => increment_package(code, facades, symbol, function, prefix, discarded),
+        Some(receiver) => increment_member(
+            code, facades, symbol, receiver, function, prefix, discarded, tail,
+        ),
+        None => increment_package(code, facades, symbol, function, prefix, discarded, tail),
     }
 }
 
@@ -15997,6 +16012,7 @@ fn increment_java_field<'a>(
 /// reads again (`R; R; getfield; +d; putfield; R; getfield`), a statement pops that final read. Derived from
 /// kotlinc output (probes `mem`, `inst`, `objc`, `cself`, `open`, `longp`, `setter`).
 /// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/SyntheticAccessorLowering.kt:visitSetField
+#[allow(clippy::too_many_arguments)]
 fn increment_member<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -16005,6 +16021,7 @@ fn increment_member<'a>(
     function: &str,
     prefix: bool,
     discarded: bool,
+    tail: bool,
 ) -> Result<String, String> {
     let refused = |row: &str| {
         format!(
@@ -16054,6 +16071,7 @@ fn increment_member<'a>(
             function,
             prefix,
             discarded,
+            tail,
         );
     }
     // The own code of an object reads and writes its static field (`increment_object`).
@@ -16071,6 +16089,7 @@ fn increment_member<'a>(
             function,
             prefix,
             discarded,
+            tail,
         );
     }
     // A delegated property has no field: its getter and setter (the delegate calls) are called.
@@ -16287,6 +16306,7 @@ fn increment_companion<'a>(
     function: &str,
     prefix: bool,
     discarded: bool,
+    tail: bool,
 ) -> Result<String, String> {
     let refused = |row: &str| {
         format!(
@@ -16469,11 +16489,15 @@ fn increment_companion<'a>(
             ));
         }
     };
-    if prefix {
+    if prefix || tail {
         load_receiver(code, facades)?;
         read(code, facades)?;
         add_increment(code, &descriptor, delta);
         write(code, facades);
+        if tail {
+            code.free_temporaries(saved);
+            return Ok("V".to_owned());
+        }
         read(code, facades)?;
         code.free_temporaries(saved);
         return Ok(descriptor);
@@ -16515,6 +16539,7 @@ fn increment_object<'a>(
     function: &str,
     prefix: bool,
     discarded: bool,
+    tail: bool,
 ) -> Result<String, String> {
     let refused = |row: &str| {
         format!(
@@ -16564,10 +16589,13 @@ fn increment_object<'a>(
             descriptor.to_owned(),
         ));
     };
-    if prefix {
+    if prefix || tail {
         get(code);
         add_increment(code, descriptor, delta);
         put(code);
+        if tail {
+            return Ok("V".to_owned());
+        }
         get(code);
         return Ok(descriptor.to_owned());
     }
@@ -16605,6 +16633,7 @@ fn increment_package<'a>(
     function: &str,
     prefix: bool,
     discarded: bool,
+    tail: bool,
 ) -> Result<String, String> {
     let refused = |row: &str| {
         format!(
@@ -16700,7 +16729,7 @@ fn increment_package<'a>(
             );
         }
     };
-    if prefix {
+    if prefix || tail {
         request_setter(code, facades);
     }
     let read = |code: &mut Code<'a>, facades: &Module<'a>| {
@@ -16754,10 +16783,13 @@ fn increment_package<'a>(
             ));
         }
     };
-    if prefix {
+    if prefix || tail {
         read(code, facades);
         add_increment(code, &descriptor, delta);
         write(code);
+        if tail {
+            return Ok("V".to_owned());
+        }
         read(code, facades);
         return Ok(descriptor);
     }

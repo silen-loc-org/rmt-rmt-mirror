@@ -7789,6 +7789,7 @@ fn expand_call<'a>(
                 code.set_next_slot(start);
             }
             code.lambda_discarded = call_discarded;
+            code.lambda_also = function.flags.inline && function.name == "also";
             let lambda_insns_start = code.insn_count();
             let lambda_frame_start = frame_start.unwrap_or(reserved_next);
             let marker_key = if marker_end > 0 {
@@ -10303,14 +10304,17 @@ fn inline_lambda<'a>(
     // Its type operators are lowered with a builder of its own, which leaves the caller's position.
     // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LowerUtils.kt:IrBuildingTransformer.visitFunction
     let type_op_line = code.type_op_line;
+    let also_block = std::mem::take(&mut code.lambda_also);
     // Its classes are created when the call expands it, after the classes of the enclosing body
     // (`InnerClasses` order, `lib.rs:referenced_nested`).
     let consumed = facades.inline_expansion(|| {
+        code.lambda_also = also_block;
         inline_lambda_body(code, facades, lambda, callee, below, following, hints)
     });
     code.inside_condition = inside_condition;
     code.lambda_anchor = anchor;
     code.type_op_line = type_op_line;
+    code.lambda_also = false;
     consumed
 }
 
@@ -11689,6 +11693,8 @@ fn lambda_body_value<'a>(
     lambda: &Lambda<'a>,
     elvis_wanted: Option<&str>,
 ) -> Result<String, String> {
+    // The block of an inline `also` is read before its body's statements, which may expand other lambdas.
+    let also_block = code.lambda_also;
     match lambda.body.as_ref() {
         // An empty body is the `Unit` object, as the value of a lambda whose result is `Unit`.
         Expr::Block { statements, .. } if statements.is_empty() => {
@@ -11730,7 +11736,10 @@ fn lambda_body_value<'a>(
             };
             // The value of the inlined lambda is discarded by its call (`run { x++ }` as a statement): an increment
             // of a local there is lowered as a statement, and no value is loaded (derived from kotlinc output, row 15r44c).
+            // The last `x++` of an `also` block is one too, whatever the call's value is (`also_block`): kotlinc
+            // writes `Unit` there (derived from kotlinc output, probe `p1`, row 15u48baab).
             let discarded_tail = code.lambda_discarded && matches!(value, Expr::IncDec { .. });
+            let also_tail = also_block && matches!(value, Expr::IncDec { .. });
             // A wide last `x++` (`Long`, `Double`) is a value the call discards: it is returned, and the call pops it
             // (`pop2`), with no `nop` after it, as kotlinc has it (derived from kotlinc output, probes `c4l`, `c4dt`, `c4lp`).
             let wide_tail = discarded_tail
@@ -11746,7 +11755,7 @@ fn lambda_body_value<'a>(
                 code.inline_tail_increment = false;
                 return pushed;
             }
-            if discarded_tail {
+            if discarded_tail || also_tail {
                 code.statement_increment = true;
                 code.inline_tail_increment = true;
                 block_statements(
