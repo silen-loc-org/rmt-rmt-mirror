@@ -3215,6 +3215,51 @@ fn reified_markers(
 }
 
 /// The number of local variable slots that a library method uses, from its instructions and tables.
+/// Whether the highest local of a library body is the subject of a `when (val x = ..)` that kotlinc keeps on the
+/// stack: stored, loaded back by the next instruction, `ifnonnull L`, and at `L` the lambda call takes it as its
+/// argument (`aload f; aload t; invokeinterface`, `getOrElse`'s `onFailure(exception)`). `recover`, whose `L` starts
+/// with `getstatic Result.Companion`, keeps its slot. Derived from kotlinc output (sweep `a06`: `dup; ifnonnull;
+/// .. astore 4` for the lambda's `it`, so the body's `exception` takes no slot).
+fn null_test_temporary_top(code: &CodeNode) -> bool {
+    let Some(top) = code
+        .insns
+        .iter()
+        .filter_map(|insn| match insn {
+            Insn::Var(opcode, slot) if (op::ISTORE..=op::ASTORE).contains(opcode) => Some(*slot),
+            _ => None,
+        })
+        .max()
+    else {
+        return false;
+    };
+    let insns = &code.insns;
+    insns.iter().enumerate().any(|(index, insn)| {
+        if !matches!(insn, Insn::Var(op::ASTORE, slot) if *slot == top) {
+            return false;
+        }
+        let mut rest = insns[index + 1..].iter().filter(|insn| !matches!(insn, Insn::Label(_)));
+        let (Some(Insn::Var(op::ALOAD, loaded)), Some(Insn::Jump(op::IFNONNULL, target))) =
+            (rest.next(), rest.next())
+        else {
+            return false;
+        };
+        if *loaded != top {
+            return false;
+        }
+        let after: Vec<&Insn> = insns
+            .iter()
+            .skip_while(|insn| !matches!(insn, Insn::Label(label) if label == target))
+            .skip(1)
+            .filter(|insn| !matches!(insn, Insn::Label(_)))
+            .take(3)
+            .collect();
+        matches!(
+            after[..],
+            [Insn::Var(op::ALOAD, _), Insn::Var(op::ALOAD, t), Insn::Method(op::INVOKEINTERFACE, ..)] if *t == top
+        )
+    })
+}
+
 fn local_count(code: &CodeNode) -> u32 {
     let mut count = 0;
     for insn in &code.insns {
@@ -5724,7 +5769,8 @@ fn expand_call<'a>(
                     + skipped_slots
                     + u32::from(primitive_let_receiver && in_place)
                     + remapped.values().sum::<u32>()
-                    + vararg_width,
+                    + vararg_width
+                    + u32::from(null_test_temporary_top(&library.code)),
             )
     };
     // An `@InlineOnly` body whose receiver is an inline call starts one slot after the first free

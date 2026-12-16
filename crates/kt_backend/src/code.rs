@@ -4257,7 +4257,7 @@ impl<'a> Code<'a> {
         let insns = remove_box_unbox(insns);
         let (insns, locals) = remove_boxed_locals(insns, locals, self.parameter_end);
         let insns = remove_null_casts(insns);
-        let insns = simplify_known_safe_call_patterns(insns, &self.lines, &self.handlers);
+        let insns = simplify_known_safe_call_patterns(insns, &self.lines, &self.handlers, &locals);
         let insns = optimize_temporary_vals(insns, &locals, &self.handlers, self.parameter_end);
         let insns = remove_new_object_null_tests(insns, &locals);
         let (insns, locals) = remove_unused_local_variables(insns, locals, self.parameter_end);
@@ -20398,10 +20398,24 @@ fn remove_box_unbox(insns: Vec<Insn>) -> Vec<Insn> {
 /// ifnull L; aload v` likewise, with the `pop` at `L` when every jump to `L` is such a check.
 /// Applies to any local (`if (v == null) a else f(v)` of a parameter), not only temporaries.
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/temporaryVals/TemporaryVariablesEliminationTransformer.kt:simplifyKnownSafeCallPatterns
+/// Whether the code after the jump at `jump` reaches a value return before any other jump.
+fn returns_before_jump(insns: &[Insn], jump: usize) -> bool {
+    for insn in &insns[jump + 1..] {
+        match insn {
+            Insn::Label(_) => {}
+            Insn::Op(op::IRETURN..=op::ARETURN) => return true,
+            Insn::Jump(..) | Insn::TableSwitch { .. } | Insn::LookupSwitch { .. } => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn simplify_known_safe_call_patterns(
     insns: Vec<Insn>,
     lines: &[(usize, u32)],
     handlers: &[TryCatchNode],
+    locals: &[LocalVariableNode],
 ) -> Vec<Insn> {
     let line_labels: HashSet<usize> = lines.iter().map(|(label, _)| *label).collect();
     let mut position: HashMap<usize, usize> = HashMap::new();
@@ -20565,6 +20579,15 @@ fn simplify_known_safe_call_patterns(
                     let Insn::Var(op::ALOAD, v) = insns[load] else {
                         break;
                     };
+                    // A named local read on the way to a `return` (`val c = memo[n]; if (c != null) return
+                    // c`) keeps its load: kotlinc rewrites a temporary, and the value of an `if` expression
+                    // (`if (v != null) v.length else 0`, fixture `nullpeep15g6dc`), but not the reload of an
+                    // `if` statement that returns (probes `a4`, `b1`, `b2` of row 15u47aa).
+                    if locals.iter().any(|local| local.index == v)
+                        && returns_before_jump(&insns, part)
+                    {
+                        break;
+                    }
                     if next_real(load) != Some(part) {
                         break;
                     }
