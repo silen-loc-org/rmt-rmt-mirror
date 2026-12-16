@@ -590,18 +590,30 @@ pub fn check_inferred<'a>(
     module: &'a crate::SourceModule<'a>,
     classpath: &'a crate::Classpath,
 ) -> Result<ModuleCheck<'a>, String> {
+    let (result, sessions) = check_inferred_keeping(module, classpath)?;
+    // The sessions hold every library symbol that was loaded; the compiler exits soon after the
+    // check, so they are not freed (dropping them took 9% of a small compile).
+    std::mem::forget(sessions);
+    result
+}
+
+/// `check_inferred`, with its two sessions handed back to be dropped by the caller: a batch
+/// compile (`rmt -Xrmt-batch`) checks many modules in one process and frees each one's sessions.
+pub fn check_inferred_keeping<'a>(
+    module: &'a crate::SourceModule<'a>,
+    classpath: &'a crate::Classpath,
+) -> Result<CheckedSessions<'a>, String> {
     let first = Session::new(module, classpath);
     check_module(&first)?;
     let session = Session::new(module, classpath);
     let (types, params, declared) = first.inferred_types();
     session.preset_inferred(types, params, declared);
     let result = check_module(&session);
-    // The sessions hold every library symbol that was loaded; the compiler exits soon after the
-    // check, so they are not freed (dropping them took 9% of a small compile).
-    std::mem::forget(first);
-    std::mem::forget(session);
-    result
+    Ok((result, [first, session]))
 }
+
+/// The result of the second check of `check_inferred_keeping`, and the two sessions it used.
+pub type CheckedSessions<'a> = (Result<ModuleCheck<'a>, String>, [Session<'a>; 2]);
 
 pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String> {
     let mut result = ModuleCheck {

@@ -33,14 +33,23 @@ run_cache=${RMT_SWEEP_RUN_CACHE:-$(git rev-parse --path-format=absolute --git-co
 java_version=$(java -version 2>&1)
 if [[ $# -gt 0 ]]; then files=("$@"); else files=(tests/sweep/*.kt); fi
 
+# Upper-cases the first letter of a name, without a process (bash 3.2 has no `${name^}`).
+capitalize() {
+  local first=${1:0:1} lower=abcdefghijklmnopqrstuvwxyz upper=ABCDEFGHIJKLMNOPQRSTUVWXYZ rest
+  rest=${lower%%"$first"*}
+  if [[ ${#rest} -lt 26 ]]; then first=${upper:${#rest}:1}; fi
+  printf '%s%s' "$first" "${1:1}"
+}
+
 one() {
-  local file=$1 name key entry out staging main
-  name=$(basename "$file" .kt)
+  local file=$1 name key entry out staging main run
+  name=${file##*/}
+  name=${name%.kt}
   # The file facade that holds `main`: the file name with its first letter upper-cased, then `Kt`
   # (`s01.kt` is `S01Kt`).
-  main="$(tr '[:lower:]' '[:upper:]' <<< "${name:0:1}")${name:1}Kt"
+  main="$(capitalize "$name")Kt"
   # The file name is part of the key: the classes are named after it (`s109.kt` is `S109Kt`).
-  key=$( { echo "$name"; cat "$file"; echo "$kotlinc_version"; } | sha256sum | cut -d' ' -f1)
+  read -r key _ < <( { echo "$name"; cat "$file"; echo "$kotlinc_version"; } | sha256sum)
   entry="$cache/$key"
   if [[ ! -d $entry ]]; then
     mkdir -p "$cache"
@@ -49,16 +58,21 @@ one() {
     java -cp "$staging/classes:$stdlib" "$main" > "$staging/run.txt" 2>&1 || true
     mv "$staging" "$entry" 2> /dev/null || rm -rf "$staging"
   fi
-  if grep -q 'Could not find or load main class\|Error: Unable to initialize' "$entry/run.txt"; then
+  run=$(< "$entry/run.txt")
+  if [[ $run == *'Could not find or load main class'* || $run == *'Error: Unable to initialize'* ]]; then
     echo "$name BAD: kotlinc's own build does not run ($(head -c 100 "$entry/run.txt" | tr '\n' '|')): fix the program"
     return
   fi
   out="$work/$name"
-  rm -rf "$out"
-  mkdir -p "$out/classes"
-  if ! "$rmt" "$file" -d "$out/classes" > "$out/rmt.log" 2>&1; then
-    echo "$name refused: $(grep -m1 . "$out/rmt.log" | cut -c1-120)"
-    return
+  # The batch compile (below) wrote the classes of the programs it compiled and marked them with
+  # `.compiled`; the others are compiled again on their own, for rmt's message.
+  if [[ ! -f $out/.compiled ]]; then
+    rm -rf "$out"
+    mkdir -p "$out/classes"
+    if ! "$rmt" "$file" -d "$out/classes" > "$out/rmt.log" 2>&1; then
+      echo "$name refused: $(grep -m1 . "$out/rmt.log" | cut -c1-120)"
+      return
+    fi
   fi
   # Classes byte-identical to kotlinc's run exactly as kotlinc's build did (its output is cached), so
   # the JVM is started only for classes that differ, and its output is cached too, keyed by the bytes
@@ -83,9 +97,19 @@ one() {
   fi
   echo "$name ok-run (bytes differ)"
 }
-export -f one
+export -f one capitalize
 export rmt work stdlib kotlinc_version cache run_cache java_version
-results=$(printf '%s\n' "${files[@]}" | xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'one "$@"' _ {} | sort)
+mkdir -p "$work"
+# Every program is compiled in batch processes first (`rmt_batch`); `one` then compares each, a few
+# dozen to a shell.
+for file in "${files[@]}"; do
+  name=${file##*/}
+  name=${name%.kt}
+  printf '%s\t-d\t%s\n' "$file" "$work/$name/classes"
+done > "$work/.jobs"
+sed 's|.*\t||; s|/classes$||' "$work/.jobs" | xargs rm -rf
+rmt_batch "$rmt" "$work/.jobs" | sed -n 's|^ok \(.*\)/classes$|\1/.compiled|p' | xargs touch
+results=$(printf '%s\n' "${files[@]}" | xargs -P "$(getconf _NPROCESSORS_ONLN)" -n 25 bash -c 'for file; do one "$file"; done' _ | sort)
 echo "$results"
 total=$(wc -l <<< "$results")
 for kind in ok-identical ok-run refused BAD; do

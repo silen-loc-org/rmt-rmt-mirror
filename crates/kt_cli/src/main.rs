@@ -235,16 +235,110 @@ fn compile(arguments: &Arguments, destination: &std::path::Path) -> Result<(), S
     let classpath = open_front_classpath(arguments, stdlib.as_deref(), jdk.as_deref())?;
     let source_module = kt_front::SourceModule::new(&files);
     let check = kt_front::check::check_inferred(&source_module, &classpath)?;
-    let module = arguments
-        .module_name
-        .as_deref()
-        .filter(|name| *name != "main");
-    let outputs = kt_backend::compile(&files, &check, module, &classpath)?;
+    let outputs = lower(arguments, &files, &check, &classpath)?;
     // The process ends after the class files are written: freeing the checked module, the
     // library symbols and the jars one allocation at a time took 9% of a small compile.
     std::mem::forget(check);
     std::mem::forget(source_module);
     std::mem::forget(classpath);
+    write_outputs(outputs, destination)
+}
+
+/// Lowers a checked module to its class files and module file.
+fn lower<'a>(
+    arguments: &Arguments,
+    files: &[kt_front::SourceFile],
+    check: &kt_front::check::ModuleCheck<'a>,
+    classpath: &'a kt_front::Classpath,
+) -> Result<Vec<kt_backend::Output>, String> {
+    let module = arguments
+        .module_name
+        .as_deref()
+        .filter(|name| *name != "main");
+    kt_backend::compile(files, check, module, classpath)
+}
+
+/// `compile` on a classpath that the caller keeps: a batch compile shares one between its modules.
+/// The sessions and the checked module are freed, as the process goes on with the next module.
+fn compile_on(
+    arguments: &Arguments,
+    destination: &std::path::Path,
+    classpath: &kt_front::Classpath,
+) -> Result<(), String> {
+    let files = parse_sources(arguments)?;
+    let source_module = kt_front::SourceModule::new(&files);
+    let (check, _sessions) = kt_front::check::check_inferred_keeping(&source_module, classpath)?;
+    let outputs = lower(arguments, &files, &check?, classpath)?;
+    write_outputs(outputs, destination)
+}
+
+/// `-Xrmt-batch <file>`: compiles many modules in one process, for the corpus checks of the edit
+/// loop. Each line of the file is one module's command line, its arguments separated by tabs, and
+/// each module prints one line: `ok <destination>`, or `error <destination>: <message>`. Modules with
+/// the same `-classpath` and no Java sources share one classpath, so the library classes that every
+/// module reads (the facades of the default imports) are read once: a small module compiles in
+/// about a third of the time of its own process. The output is the same as one process per module.
+fn batch(list: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
+    let text = fs::read_to_string(list)
+        .map_err(|error| format!("cannot read {}: {error}", list.display()))?;
+    let stdlib = stdlib_path();
+    let jdk = jdk_home();
+    let mut shared: std::collections::HashMap<Vec<PathBuf>, kt_front::Classpath> =
+        std::collections::HashMap::new();
+    let stdout = std::io::stdout();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let args: Vec<String> = line.split('\t').map(str::to_owned).collect();
+        let arguments = match parse_arguments(&args) {
+            Ok(arguments) => arguments,
+            Err(message) => {
+                writeln!(stdout.lock(), "error {line}: {message}").ok();
+                continue;
+            }
+        };
+        let Some(destination) = arguments.destination.clone() else {
+            writeln!(stdout.lock(), "error {line}: missing `-d <directory>`").ok();
+            continue;
+        };
+        let has_java = arguments
+            .sources
+            .iter()
+            .any(|source| source.extension().and_then(|ext| ext.to_str()) == Some("java"));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if has_java {
+                let own = open_front_classpath(&arguments, stdlib.as_deref(), jdk.as_deref())?;
+                return compile_on(&arguments, &destination, &own);
+            }
+            let classpath = match shared.entry(arguments.classpath.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                    open_front_classpath(&arguments, stdlib.as_deref(), jdk.as_deref())?,
+                ),
+            };
+            compile_on(&arguments, &destination, classpath)
+        }));
+        let report = match outcome {
+            Ok(Ok(())) => format!("ok {}", destination.display()),
+            Ok(Err(message)) => format!(
+                "error {}: {}",
+                destination.display(),
+                message.lines().next().unwrap_or("")
+            ),
+            Err(_) => {
+                // A panic may leave a classpath's caches half filled: start the others afresh.
+                shared.clear();
+                format!("error {}: rmt panicked", destination.display())
+            }
+        };
+        writeln!(stdout.lock(), "{report}").ok();
+    }
+    Ok(())
+}
+
+fn write_outputs(
+    outputs: Vec<kt_backend::Output>,
+    destination: &std::path::Path,
+) -> Result<(), String> {
     for output in outputs {
         let path = destination.join(&output.path);
         if let Some(parent) = path.parent() {
@@ -338,6 +432,11 @@ fn resolve_types(arguments: &Arguments) -> Result<(), String> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
+    if let [flag, list] = args
+        && flag == "-Xrmt-batch"
+    {
+        return batch(std::path::Path::new(list));
+    }
     let parsed = parse_arguments(args)?;
     if parsed.parse_only {
         return parse_only(&parsed.sources);

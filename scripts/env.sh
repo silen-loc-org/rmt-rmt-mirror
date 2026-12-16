@@ -26,3 +26,23 @@ rmt_private_copy() {
   done
   return 1
 }
+
+# Compile the modules of a job file with `rmt -Xrmt-batch` (one module per line, its arguments
+# separated by tabs) and print each module's result line (`ok <destination>` or
+# `error <destination>: <message>`). One process compiles many modules on one classpath, so the
+# library classes every module reads are read once per process, not once per module. The jobs are
+# dealt round-robin into four chunks per core, which the cores take as they finish (the efficiency
+# cores of an Apple chip are slower: ten equal chunks left the performance cores idle at the end).
+# usage: rmt_batch <rmt> <jobs-file>
+rmt_batch() {
+  local rmt=$1 jobs=$2 cores chunks i
+  cores=$(getconf _NPROCESSORS_ONLN)
+  chunks=$((cores * 4))
+  awk -v n="$chunks" -v base="$jobs" '{ print > (base "." (NR % n)) }' "$jobs"
+  for ((i = 0; i < chunks; i++)); do [[ -f $jobs.$i ]] && echo "$jobs.$i"; done |
+    xargs -P "$cores" -I{} sh -c '"$0" -Xrmt-batch "$1" > "$1.out" 2> "$1.err"' "$rmt" {}
+  for ((i = 0; i < chunks; i++)); do
+    [[ -f $jobs.$i.out ]] && cat "$jobs.$i.out"
+    rm -f "$jobs.$i" "$jobs.$i.out" "$jobs.$i.err"
+  done
+}

@@ -949,19 +949,15 @@ impl<'a> Session<'a> {
         } else if let Some(java) = self.classpath.java_source(&id.internal_name()) {
             Some(Rc::new(self.java_class(id, java)?))
         } else {
-            match self.classpath.class_file(&id.internal_name())? {
-                Some(bytes) => {
-                    let java = kt_classfile::read_java_class(&bytes)
-                        .map_err(|error| format!("{}: {error}", id.internal_name()))?;
-                    match &java.metadata {
-                        Some(metadata) if metadata.kind == 1 => {
-                            let class = m::read_class_metadata(&metadata.data1, &metadata.data2)
-                                .map_err(|error| format!("{}: {error}", id.internal_name()))?;
-                            Some(Rc::new(self.metadata_class(id, &class, Origin::Kotlin)))
-                        }
-                        _ => Some(Rc::new(self.java_class(id, &java)?)),
+            match self.classpath.java_class_file(&id.internal_name())? {
+                Some(java) => match &java.metadata {
+                    Some(metadata) if metadata.kind == 1 => {
+                        let class = m::read_class_metadata(&metadata.data1, &metadata.data2)
+                            .map_err(|error| format!("{}: {error}", id.internal_name()))?;
+                        Some(Rc::new(self.metadata_class(id, &class, Origin::Kotlin)))
                     }
-                }
+                    _ => Some(Rc::new(self.java_class(id, &java)?)),
+                },
                 None => None,
             }
         };
@@ -1469,9 +1465,8 @@ impl<'a> Session<'a> {
             .any(|name| {
                 name == "java/util/Map"
                     || matches!(
-                        self.classpath.class_file(name),
-                        Ok(Some(bytes)) if kt_classfile::read_java_class(&bytes)
-                            .is_ok_and(|parent| self.implements_map(&parent, depth + 1))
+                        self.classpath.java_class_file(name),
+                        Ok(Some(parent)) if self.implements_map(&parent, depth + 1)
                     )
             })
     }

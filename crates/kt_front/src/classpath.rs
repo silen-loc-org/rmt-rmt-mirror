@@ -49,6 +49,9 @@ pub struct Classpath {
     facades: RefCell<HashMap<String, Rc<Vec<Facade>>>>,
     /// Whether an inline library function copies a lambda parameter, by part, name and arity, read on first use.
     copying: RefCell<HashMap<String, bool>>,
+    /// The class files of the jars and the JDK read as Java classes, by internal name, read on first
+    /// use: a session asks for the same JDK classes again, and for each supertype of each one.
+    java_classes: RefCell<HashMap<String, Option<Rc<kt_classfile::JavaClass>>>>,
 }
 
 /// Kotlin metadata kinds of classes whose metadata is a `Package`: a file facade and a multifile part.
@@ -133,6 +136,7 @@ impl Classpath {
             package_parts,
             facades: RefCell::new(HashMap::new()),
             copying: RefCell::new(HashMap::new()),
+            java_classes: RefCell::new(HashMap::new()),
         })
     }
 
@@ -192,6 +196,28 @@ impl Classpath {
             Some(jdk) => jdk.read_class(internal),
             None => Ok(None),
         }
+    }
+
+    /// The class file of a class by its internal name, read as a Java class (`read_java_class`),
+    /// once per classpath.
+    pub fn java_class_file(
+        &self,
+        internal: &str,
+    ) -> Result<Option<Rc<kt_classfile::JavaClass>>, String> {
+        if let Some(found) = self.java_classes.borrow().get(internal) {
+            return Ok(found.clone());
+        }
+        let class = match self.class_file(internal)? {
+            Some(bytes) => Some(Rc::new(
+                kt_classfile::read_java_class(&bytes)
+                    .map_err(|error| format!("{internal}: {error}"))?,
+            )),
+            None => None,
+        };
+        self.java_classes
+            .borrow_mut()
+            .insert(internal.to_owned(), class.clone());
+        Ok(class)
     }
 
     /// Whether a library has a class in this package (dot-separated).
