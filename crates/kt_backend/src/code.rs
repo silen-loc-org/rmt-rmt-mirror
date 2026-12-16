@@ -9828,7 +9828,13 @@ fn expression_inner<'a>(
             }
             code.boxed_store = boxed_elvis;
             code.boxed_elvis_right = boxed_elvis;
-            let right_lowered = elvis_right_expression(code, facades, right);
+            // A non-inline `Nothing` call on the right is discarded and followed by `KotlinNothingValueException` (see
+            // `elvis_right_value`; derived from kotlinc output, fixture `orfail15u49a`). An inlined one ends with its own `athrow`.
+            let right_lowered = if ends_with_nothing_exception(right) {
+                elvis_right_value(code, facades, right)
+            } else {
+                elvis_right_expression(code, facades, right)
+            };
             code.boxed_store = false;
             code.boxed_elvis_right = false;
             let mut right_descriptor = right_lowered?;

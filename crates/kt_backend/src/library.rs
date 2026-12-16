@@ -8445,6 +8445,20 @@ fn expand_call<'a>(
                     *slot as u32,
                     matches!(*opcode, op::LLOAD | op::DLOAD | op::LSTORE | op::DSTORE),
                 );
+                // A library local stored from an `Iterator.next()` is an erased `Object` (`reduce`'s accumulator is
+                // `iterator.next()` with no cast, since its type is the type parameter `S`). Its use casts it to the
+                // call's class, as kotlinc does (derived from kotlinc output, probe `p1` of row 15u49c:
+                // `m.values.reduce { a, b -> a intersect b }` is `checkcast Set` after the loop). `fold`'s accumulator
+                // starts from its `initial` argument, which is not erased, so it keeps no cast.
+                if *opcode == op::ASTORE
+                    && matches!(
+                        index.checked_sub(1).and_then(|i| insns.get(i)),
+                        Some(Insn::Method(_, owner, name, desc, _))
+                            if owner == "java/util/Iterator" && name == "next" && desc == "()Ljava/lang/Object;"
+                    )
+                {
+                    erased_slots.insert(*slot as u32);
+                }
                 // A library local stored from another local keeps that local's source (`acc = initial`).
                 if *opcode == op::ASTORE {
                     let element = match index.checked_sub(3).and_then(|i| insns.get(i..index)) {
@@ -9088,7 +9102,10 @@ fn expand_call<'a>(
         && !code.in_reference
         && !no_return_line
         && !in_place_argument
-        && (receiver_cast.is_some() || result_cast.is_some())
+        && (receiver_cast.is_some()
+            || result_cast.is_some()
+            // A stored erased value (`reduce`'s accumulator) is cast by its use after the mark, as kotlinc does.
+            || (stored_expansion && code.expansion_erased_value))
     {
         // Inside a condition (an elvis's left side), the line is written at once after the
         // expansion, before the value is cast to its type (`l.find { } ?: throw ..`: `line 18` at
