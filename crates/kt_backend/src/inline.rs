@@ -1296,7 +1296,7 @@ pub fn invoke_lambda<'a>(
             code.op(op::NOP);
         }
         let middle = code.here();
-        code.close_scope(scope, middle);
+        code.close_lambda_scope(scope, middle, parameter_start);
         // The call's line is written after the spilled values are reloaded, as kotlinc has it.
         if spills.is_empty() && !tail {
             code.line_forced(call_virtual);
@@ -1363,7 +1363,7 @@ pub fn invoke_lambda<'a>(
         code.op(op::NOP);
     }
     let middle = code.here();
-    code.close_scope(scope, middle);
+    code.close_lambda_scope(scope, middle, parameter_start);
     code.line_forced(call_virtual);
     if !returned_to && !copied {
         code.op(op::NOP);

@@ -24548,7 +24548,7 @@ fn try_expression_lowered<'a>(
     // always, a value's only when it returns (derived from kotlinc output, `compslot15s4`, probes `h1`, `h2`).
     let body_scope = (result == "V" || ends_with_return(body)).then(|| code.open_scope());
     code.branch_block = block_body;
-    let value = part_value(code, facades, body, result);
+    let value = nothing_part_value(code, facades, body, result);
     code.branch_block = false;
     if in_body {
         code.try_bodies -= 1;
@@ -24646,7 +24646,7 @@ fn try_expression_lowered<'a>(
         // `catch (e: Exception) { val err = ..; list.add("a") }` ends before the `pop`, and before the
         // `istore` of a value try's catch value). The same as an `if` branch's block.
         code.branch_block = matches!(catch.body, Expr::Block { .. });
-        let value = part_value(code, facades, &catch.body, result);
+        let value = nothing_part_value(code, facades, &catch.body, result);
         code.branch_block = false;
         let value = value?;
         store_value(code, &catch.body, &value, result, value_slot)?;
@@ -24783,6 +24783,38 @@ fn part_value<'a>(
         return Ok("Lkotlin/Unit;".to_owned());
     }
     expression(code, facades, part)
+}
+
+/// The value of a `try` part that ends with a call of a function returning `Nothing` (a non-inline one, as
+/// the part's last statement): the call is discarded and followed by kotlinc's `KotlinNothingValueException`,
+/// as a statement is, and the part leaves no value. Without it the call's `Void` stayed on the stack and
+/// reached the join with a depth the other paths did not have (`try { fail(7) } catch (e: E) { throw .. }`,
+/// probe `q1`, row 15u49dbaa). Derived from kotlinc output (`q1`: `invokestatic fail; pop; new
+/// KotlinNothingValueException; dup; invokespecial; athrow`).
+fn nothing_part_value<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    part: &Expr<'a>,
+    result: &str,
+) -> Result<String, String> {
+    if ends_with_nothing_call(part) {
+        let pushed = expression(code, facades, part)?;
+        discard(code, &pushed);
+        nothing_value_exception(code);
+        return Ok("V".to_owned());
+    }
+    part_value(code, facades, part, result)
+}
+
+/// A call of a function returning `Nothing` that is not inlined, as the value of `expr` or as the last
+/// statement of its block (see `ends_with_nothing_exception`).
+fn ends_with_nothing_call(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Block { statements, .. } => {
+            matches!(statements.last(), Some(Statement::Expr(last)) if ends_with_nothing_call(last))
+        }
+        other => ends_with_nothing_exception(other),
+    }
 }
 
 /// The statements of a `finally` block, copied where kotlinc copies them (their values are dropped).
@@ -29035,7 +29067,9 @@ fn instance_test<'a>(
     target: &Type,
 ) -> Result<(), String> {
     let pushed = expression(code, facades, operand)?;
-    if !pushed.starts_with('L') {
+    // An array operand (`[[I` for an `Array<IntArray>`) is a reference too: `items is Array<*>` is `ifnull`
+    // and `instanceof [Ljava/lang/Object;` (derived from kotlinc output, probe `15u48cabaab/p1`).
+    if !pushed.starts_with('L') && !pushed.starts_with('[') {
         // kotlinc folds a constant's type check (`1 is Number`), which is not lowered (row 15u14a7d1).
         return Err(
             "a type check of a primitive value is not lowered yet (row 15u14a7d1)".to_owned(),
