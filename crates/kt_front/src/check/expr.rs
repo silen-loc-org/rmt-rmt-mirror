@@ -3018,11 +3018,18 @@ impl<'s, 'a> Checker<'s, 'a> {
                             false,
                         )?;
                         let value_type = declared.clone().unwrap_or(value_type);
-                        let index = self
-                            .local_delegates
-                            .iter()
-                            .filter(|local| local.user)
-                            .count();
+                        // A member function's user delegates index the class's `$$delegatedProperties` (row 15u35a2b),
+                        // a file's the facade's (row 15u35a1).
+                        let member = matches!(
+                            self.enclosing.as_ref().map(|enclosing| &enclosing.owner),
+                            Some(crate::symbols::Owner::Class(_))
+                        );
+                        let list = if member {
+                            &self.member_local_delegates
+                        } else {
+                            &self.local_delegates
+                        };
+                        let index = list.iter().filter(|local| local.user).count();
                         // A `val` `Map` delegate is a user delegate with no accessor: its reference is in
                         // `$$delegatedProperties`, and its getter reads the map (row 15u35a1a).
                         // A `var` `Map` delegate is written with `Map.put` (row 15u35a1aa), so its setter is `set_map`.
@@ -3079,10 +3086,6 @@ impl<'s, 'a> Checker<'s, 'a> {
                         );
                         // A member function's local delegates are in its class's metadata, not the file facade's
                         // (`class_local_variable`, row 15u35a2a).
-                        let member = matches!(
-                            self.enclosing.as_ref().map(|enclosing| &enclosing.owner),
-                            Some(crate::symbols::Owner::Class(_))
-                        );
                         let local = crate::check::LocalDelegate {
                             name: property.name.clone(),
                             ty: value_type.clone(),

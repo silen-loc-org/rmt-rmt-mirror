@@ -23909,8 +23909,16 @@ fn println<'a>(
     };
     // A primitive receiver of `run` is always stored (its lambda's `this` slot), a local too (probe `h/p2`: `istore_1`
     // result, then the receiver copy at slot 2).
+    // A primitive receiver of `let` takes the same order (`println(a.let { it + 1 })`, probe `u6`: `istore_1` result,
+    // `istore_2` `it` copy, `istore_3` marker; derived from kotlinc output, `-Xno-optimize` and optimized alike).
     let primitive_run_first = |function: &FunctionSymbol<'_>, first: &Expr| {
-        function.name == "run" && descriptor(&first.ty()).is_ok_and(|d| !d.starts_with(['L', '[']))
+        // A call receiver takes no result temporary first (`println(5.also { }.let { it + 1L })`, fixture `also15u36o2`).
+        // An `Int` receiver only: a `Long` receiver's result takes two slots (`println(b.let { it * 2 })`, row 15u22c7baa).
+        let let_of_int_local = function.name == "let"
+            && !matches!(first, Expr::Call { .. })
+            && descriptor(&first.ty()).is_ok_and(|d| d == "I");
+        (function.name == "run" || let_of_int_local)
+            && descriptor(&first.ty()).is_ok_and(|d| !d.starts_with(['L', '[']))
     };
     let result_first = matches!(value, Expr::Call { function, dispatch, extension, args, .. }
     if function.flags.inline

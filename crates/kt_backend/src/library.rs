@@ -4550,9 +4550,14 @@ pub fn expand<'a>(
         .iter()
         .map(|ty| code::substitute_reified(ty, &code.reified))
         .collect();
+    // The discarded flag of an enclosing inline lambda is kept aside while this call is lowered: this call's own
+    // lambda sets it for itself, and it would otherwise replace the enclosing lambda's flag (`run { ..map { } }` as
+    // a statement took the value path, row 15u35a2cb). Derived from kotlinc output, probe `a` of row 15u35a2cb.
+    let outer_lambda_discarded = code.lambda_discarded;
     let expanded = expand_call(
         code, facades, function, &type_args, receiver, args, call_line,
     );
+    code.lambda_discarded = outer_lambda_discarded;
     code.uninitialized_below = uninitialized_below;
     // The lambdas made from this call's callable references are gone: their addresses are free.
     for key in code.reference_markers.split_off(references_before) {

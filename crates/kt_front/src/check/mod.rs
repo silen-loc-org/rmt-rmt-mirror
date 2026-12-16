@@ -796,9 +796,9 @@ impl<'s, 'a> Checker<'s, 'a> {
         };
         // A member function's getter is a private static method of its class, named after the function
         // (`K.f$lambda$1(Lazy)I` for `class K { fun f() { val n by lazy { 42 } } }`, derived from kotlinc output,
-        // probe `p1`). A user or `Map` delegate there needs the class's `$$delegatedProperties` (not lowered yet).
-        let member_lazy =
-            matches!(owner, Owner::Class(_)) && pending.user.is_none() && pending.map.is_none();
+        // probe `p1`). A user or `Map` delegate there reads the class's `$$delegatedProperties` (row 15u35a2b, derived
+        // from kotlinc output, probe `memberdeleg15u35a2b`: `K.f$lambda$0(D)I` reads `GETSTATIC K.$$delegatedProperties`).
+        let member_lazy = matches!(owner, Owner::Class(_));
         // In a lambda (row 15u35a2c), the getter of a top-level function's `lazy` local is named by the back end: the
         // lambda's inlined body numbers it after its own lambdas (`main$lambda$0$1`, after the `lazy` lambda
         // `main$lambda$0$0`), which only the back end knows. The back end refuses a non-inline lambda's getter.
