@@ -4268,15 +4268,24 @@ impl<'a> Code<'a> {
         };
         // kotlinc's constant condition elimination runs before its redundant boxing elimination: a boxed
         // literal is not a constant to it.
+        let optimizable = crate::constant_condition::has_optimizable_conditions(&insns);
         let insns = crate::constant_condition::fold_constant_conditions(insns, &self.handlers);
         let insns = remove_box_unbox(insns);
         let (insns, locals) = remove_boxed_locals(insns, locals, self.parameter_end);
         let insns = remove_null_casts(insns);
         let insns = simplify_known_safe_call_patterns(insns, &self.lines, &self.handlers, &locals);
         let insns = optimize_temporary_vals(insns, &locals, &self.handlers, self.parameter_end);
+        let (insns, lines) = eliminate_handler_result_temporaries(
+            insns,
+            &locals,
+            &self.handlers,
+            self.parameter_end,
+            optimizable,
+            self.lines,
+        );
         let insns = remove_new_object_null_tests(insns, &locals);
         let (insns, locals) = remove_unused_local_variables(insns, locals, self.parameter_end);
-        let lines = drop_loop_repeated_lines(&insns, self.lines);
+        let lines = drop_loop_repeated_lines(&insns, lines);
         let (insns, lines, handlers) =
             eliminate_dead_code(insns, lines, self.handlers, &locals, &self.unvisited_lines);
         // The `break` of a `tailrec` body's loop is a `goto` that kotlinc keeps (`TailrecLowering`).
@@ -4760,6 +4769,148 @@ fn renumber_lambda_bodies(
     }
     insns.retain(|insn| !matches!(insn, Insn::Label(label) if ends.contains(label)));
     (insns, locals, remap)
+}
+
+/// kotlinc's temporary elimination of a try expression's value after a body that ends in `athrow` (a `Nothing`
+/// body, `runCatching<Nothing> { fail() }`): the handler falls through to the join and stores its value in a
+/// temporary, `astore t; aload t`. The body's `goto` after its `athrow` is dead; kotlinc's constant condition pass
+/// removes it when the method has optimizable conditions, so the join has no other predecessor and the temporary
+/// goes. Without them the dead `goto` keeps the join a jump target and the temporary stays. Derived from kotlinc
+/// output (probes `runcatch15u49dcaa` `p1` kept, `p2` and `p3` elided); the upstream rule is `isIntervening` in
+/// `TemporaryVariablesEliminationTransformer.kt:optimizeTemporaryVals`.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/temporaryVals/TemporaryVariablesEliminationTransformer.kt:optimizeTemporaryVals
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/ConstantConditionEliminationMethodTransformer.kt:hasOptimizableConditions
+fn eliminate_handler_result_temporaries(
+    insns: Vec<Insn>,
+    locals: &[LocalVariableNode],
+    handlers: &[TryCatchNode],
+    parameter_end: u16,
+    optimizable: bool,
+    lines: Vec<(usize, u32)>,
+) -> (Vec<Insn>, Vec<(usize, u32)>) {
+    if !optimizable {
+        return (insns, lines);
+    }
+    let mut targets: HashSet<usize> = HashSet::new();
+    for insn in &insns {
+        match insn {
+            Insn::Jump(_, target) => {
+                targets.insert(*target);
+            }
+            Insn::TableSwitch {
+                default, labels, ..
+            }
+            | Insn::LookupSwitch {
+                default, labels, ..
+            } => {
+                targets.insert(*default);
+                targets.extend(labels.iter().copied());
+            }
+            _ => {}
+        }
+    }
+    for handler in handlers {
+        targets.insert(handler.handler);
+    }
+    let label_at: HashMap<usize, usize> = insns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, insn)| match insn {
+            Insn::Label(label) => Some((*label, index)),
+            _ => None,
+        })
+        .collect();
+    let mut removed: HashSet<usize> = HashSet::new();
+    for handler in handlers {
+        let Some(&entry) = label_at.get(&handler.handler) else {
+            continue;
+        };
+        // The body before the handler ends in `athrow`.
+        let before = insns[..entry]
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)));
+        if !matches!(before.map(|at| &insns[at]), Some(Insn::Op(op::ATHROW))) {
+            continue;
+        }
+        // The handler's code falls through (no jump, return or throw) up to the stores after its exception store.
+        for store in entry + 1..insns.len() {
+            match &insns[store] {
+                Insn::Jump(..) | Insn::TableSwitch { .. } | Insn::LookupSwitch { .. } => break,
+                Insn::Op(opcode)
+                    if (op::IRETURN..=op::RETURN).contains(opcode) || *opcode == op::ATHROW =>
+                {
+                    break;
+                }
+                Insn::Label(label) if targets.contains(label) => break,
+                Insn::Var(op::ASTORE, slot) => {
+                    let slot = *slot;
+                    if i32::from(parameter_end) > slot {
+                        continue;
+                    }
+                    // The load of the stored value comes next, past labels that no jump goes to, and `nop`s.
+                    let mut load = store + 1;
+                    while let Some(insn) = insns.get(load) {
+                        match insn {
+                            Insn::Label(label) if !targets.contains(label) => {}
+                            Insn::Op(op::NOP) => {}
+                            _ => break,
+                        }
+                        load += 1;
+                    }
+                    if !matches!(insns.get(load), Some(Insn::Var(op::ALOAD, s)) if *s == slot) {
+                        continue;
+                    }
+                    // The value is read once: the slot's next use after the load is a store, or none.
+                    let next_use = insns[load + 1..].iter().find_map(|insn| match insn {
+                        Insn::Var(opcode, s) if *s == slot => Some(Some(*opcode)),
+                        Insn::Iinc(s, _) if *s == slot => Some(None),
+                        _ => None,
+                    });
+                    if matches!(next_use, Some(Some(opcode)) if !(op::ISTORE..=op::ASTORE).contains(&opcode))
+                        || matches!(next_use, Some(None))
+                    {
+                        continue;
+                    }
+                    // A named local of the slot whose range reaches the load keeps the temporary.
+                    let kept = locals.iter().any(|local| {
+                        local.index == slot
+                            && label_at
+                                .get(&local.start)
+                                .zip(label_at.get(&local.end))
+                                .is_some_and(|(&from, &to)| from <= load && store < to)
+                    });
+                    if !kept {
+                        removed.insert(store);
+                        removed.insert(load);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if removed.is_empty() {
+        return (insns, lines);
+    }
+    // The line of the dead `goto` (the try body's end) has no instruction left: kotlinc's pass removes the `goto`
+    // and its line node with it, so the entry goes (derived from kotlinc output, probe `p2`: no `line 4: 0` after `line 4: 7`).
+    let present: HashSet<usize> = insns
+        .iter()
+        .filter_map(|insn| match insn {
+            Insn::Label(label) => Some(*label),
+            _ => None,
+        })
+        .collect();
+    let lines = lines
+        .into_iter()
+        .filter(|(label, _)| present.contains(label))
+        .collect();
+    let insns = insns
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| !removed.contains(index))
+        .map(|(_, insn)| insn)
+        .collect();
+    (insns, lines)
 }
 
 /// The slots that no instruction and no table entry uses are left out, and the slots above them

@@ -1350,7 +1350,15 @@ pub fn invoke_lambda<'a>(
     let ends_inline = inline_tail(&lambda.body)
         .is_some_and(|tail| matches!(tail, Expr::Call { function, .. } if function.flags.inline))
         || tail_is_lambda_call(&lambda.body);
-    if !returned_to && !discarded && (!copied || ends_inline) {
+    // A lambda whose last expression calls a function of the program (`{ it.show("a") }`, `{ top(it) }`) has no
+    // `nop` on its end line: the enclosing body's `nop` (`return this` after the call) is the only one.
+    // Derived from kotlinc output: probes `v1`, `v10`, `v11` (one `nop`, on the `return` line), against `v7`,
+    // `v5` (`println`, a library call, two `nop`s).
+    let program_tail = inline_tail(&lambda.body).is_some_and(|tail| {
+        matches!(tail, Expr::Call { function, .. }
+            if matches!(function.origin, kt_front::symbols::Origin::Source { .. }))
+    });
+    if !returned_to && !discarded && (!copied || ends_inline) && !program_tail {
         code.line_forced(end_virt.unwrap_or(lambda_end));
         code.op(op::NOP);
     }

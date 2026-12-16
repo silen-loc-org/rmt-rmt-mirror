@@ -741,16 +741,7 @@ fn apply(insns: Vec<Insn>, mut edits: HashMap<usize, Edit>) -> Vec<Insn> {
 /// while they change anything. A method without an `int` jump or an `int` constant is left alone
 /// (kotlinc's `hasOptimizableConditions`), and so is a method the analysis does not model.
 pub(crate) fn fold_constant_conditions(insns: Vec<Insn>, handlers: &[TryCatchNode]) -> Vec<Insn> {
-    let has_jump = insns
-        .iter()
-        .any(|insn| matches!(insn, Insn::Jump(opcode, _) if int_jump(*opcode)));
-    let has_const = insns.iter().any(|insn| match insn {
-        Insn::Op(opcode) => (op::ICONST_M1..=op::ICONST_5).contains(opcode),
-        Insn::IntOp(op::BIPUSH | op::SIPUSH, _) => true,
-        Insn::Ldc(Constant::Int(_)) => true,
-        _ => false,
-    });
-    if !has_jump || !has_const {
+    if !has_optimizable_conditions(&insns) {
         return insns;
     }
     let mut insns = insns;
@@ -763,6 +754,22 @@ pub(crate) fn fold_constant_conditions(insns: Vec<Insn>, handlers: &[TryCatchNod
             None => return insns,
         }
     }
+}
+
+/// kotlinc's `hasOptimizableConditions`: the method has an `int` jump and an `int` constant. The pass
+/// runs only then, and so do the rewrites that depend on it.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/ConstantConditionEliminationMethodTransformer.kt:hasOptimizableConditions
+pub(crate) fn has_optimizable_conditions(insns: &[Insn]) -> bool {
+    let has_jump = insns
+        .iter()
+        .any(|insn| matches!(insn, Insn::Jump(opcode, _) if int_jump(*opcode)));
+    let has_const = insns.iter().any(|insn| match insn {
+        Insn::Op(opcode) => (op::ICONST_M1..=op::ICONST_5).contains(opcode),
+        Insn::IntOp(op::BIPUSH | op::SIPUSH, _) => true,
+        Insn::Ldc(Constant::Int(_)) => true,
+        _ => false,
+    });
+    has_jump && has_const
 }
 
 /// One round: `None` when the analysis gave up, `Some(None)` when nothing changes, `Some(Some(_))`
