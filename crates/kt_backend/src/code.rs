@@ -546,6 +546,9 @@ pub struct Code<'a> {
     /// Set by a call with an inline receiver just before its arguments are generated; taken by
     /// `arguments_with_lines` (row 15s7g4).
     pub(crate) args_after_inline: bool,
+    /// Set by an array constructor's direct call to a library `@InlineOnly` function just before the call is
+    /// generated; taken by `expand_call`, whose expansion then writes no line at its return (row 15u1a1a).
+    pub(crate) array_init_library_call: bool,
     /// The number of line entries when the last `Char.code` expansion ended (see `line_return`).
     pub(crate) char_code_reset_at: Option<usize>,
     /// The address of the value of the `return` being lowered (`Char.code` of an inline call there gets a `nop`).
@@ -1831,6 +1834,17 @@ impl<'a> Code<'a> {
             .rev()
             .take_while(|insn| matches!(insn, Insn::Label(_)))
             .any(|insn| matches!(insn, Insn::Label(found) if *found == label))
+    }
+
+    /// Drops the last line entry when it is `line`, so the caller can write it again before the store of
+    /// the value that the entry's label precedes (a plain local's load, with its box).
+    pub fn take_line_before_value(&mut self, line: u32) -> Option<u32> {
+        let &(label, entry) = self.lines.last()?;
+        if entry != line || self.inline_end_lines.contains(&label) {
+            return None;
+        }
+        self.lines.pop();
+        Some(line)
     }
 
     /// Whether the last line entry repeats the line of the entry before it.
@@ -40670,9 +40684,13 @@ fn array_init<'a, 'b>(
             };
             // A library function and an `inline` one are inlined by kotlinc with their own line numbers and SMAP, not
             // lowered yet (row 15u1a1, probes `a1a` `abs` and `a1c` `inline fun`).
+            // A library `@InlineOnly` function (`kotlin.math.abs`) is called directly too: kotlinc inlines its body
+            // with no line entries of its own (see `Code::array_init_library_call`).
+            let library_inline =
+                function.flags.inline && !matches!(function.origin, Origin::Source { .. });
             let direct = matches!(function.owner, Owner::Package { .. })
-                && matches!(function.origin, Origin::Source { .. })
-                && !function.flags.inline
+                && (library_inline
+                    || (matches!(function.origin, Origin::Source { .. }) && !function.flags.inline))
                 && function.type_params.is_empty()
                 && (extension
                     || (function.receiver.is_none()
@@ -41145,7 +41163,18 @@ fn array_constructor<'a>(
                 line,
                 end_line: line,
             };
-            expression(code, facades, &call)?
+            // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+            let library_call =
+                !matches!(function.origin, Origin::Source { .. }) && function.flags.inline;
+            code.array_init_library_call = library_call;
+            let value = expression(code, facades, &call);
+            code.array_init_library_call = false;
+            // A library `@InlineOnly` function's increment is marked with the constructor's line (`line 4: 24` at the
+            // `iinc`, derived from kotlinc output, probe `e1`); see `mark_increment`.
+            if library_call {
+                mark_increment = true;
+            }
+            value?
         }
         // `init` is a function value `f` (`Function1`): `f.invoke(i)` with the boxed index, and a primitive
         // element is read from the `Number` it returns (derived from kotlinc output, `IntArray(3, f)`:

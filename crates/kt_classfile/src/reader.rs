@@ -471,6 +471,8 @@ fn decode(code: &[u8], pool: &Pool) -> Result<Vec<Instruction>, String> {
                 let index = u16::from(byte(pc + 1)?);
                 (Op::PushString(pool.string(index)?), 2)
             }
+            // `ldc_w` of a string constant (`groupingBy`'s `keySelector` check, kotlinc output).
+            0x13 => (Op::PushString(pool.string(short(pc + 1)?)?), 3),
             0x15 | 0x19 => (Op::Load(opcode, u16::from(byte(pc + 1)?)), 2),
             0x1a..=0x1d => (Op::Load(0x15, u16::from(opcode - 0x1a)), 1),
             0x2a..=0x2d => (Op::Load(0x19, u16::from(opcode - 0x2a)), 1),

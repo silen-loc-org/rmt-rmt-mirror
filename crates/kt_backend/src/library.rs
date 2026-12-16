@@ -241,6 +241,8 @@ pub struct CapturedValue {
     pub id: LocalId,
     pub field: String,
     pub descriptor: String,
+    /// The declared type of a shared `var`, whose cell's `element` the copy reads with a `checkcast`.
+    pub shared_type: Option<Type>,
 }
 
 /// Whether an internal class name is an anonymous class of a library (`Outer$1`, `Outer$f$2`).
@@ -398,25 +400,31 @@ fn copy_captured_lambdas<'a>(
                         continue;
                     }
                     let kt_front::fir::Capture::Local {
-                        id, name, shared, ..
+                        id,
+                        name,
+                        ty,
+                        shared,
                     } = capture
                     else {
                         continue;
                     };
-                    if *shared {
-                        return Err(format!(
-                            "{class}: a captured `var` of a lambda in a copy is not lowered yet (row 15u21a1)"
-                        ));
-                    }
-                    let (_, descriptor) = code.slots.get(id).cloned().ok_or_else(|| {
+                    let (_, value_descriptor) = code.slots.get(id).cloned().ok_or_else(|| {
                         format!(
                             "{class}: a captured local of a lambda in a copy is not lowered yet (row 15u21a2)"
                         )
                     })?;
+                    // A shared `var` is passed as its `Ref` cell (`Ref$ObjectRef`), which the copy's field holds and
+                    // whose `element` the copy reads (derived from kotlinc output, `groupingBy`'s copy with `prefix`).
+                    let descriptor = if *shared {
+                        code::captured_descriptor(ty, true)?
+                    } else {
+                        value_descriptor
+                    };
                     captures.push(CapturedValue {
                         id: *id,
                         field: format!("${name}$inlined"),
                         descriptor,
+                        shared_type: shared.then(|| ty.clone()),
                     });
                 }
                 kept.extend(captures.iter().map(|capture| capture.descriptor.as_str()));
@@ -436,6 +444,7 @@ fn copy_captured_lambdas<'a>(
                             id: capture.id,
                             field: capture.field.clone(),
                             descriptor: capture.descriptor.clone(),
+                            shared_type: capture.shared_type.clone(),
                         })
                         .collect(),
                     name: String::new(),
@@ -839,6 +848,9 @@ pub fn inlined_class<'a>(
                 capture.id,
                 (capture.field.clone(), capture.descriptor.clone()),
             );
+            if let Some(ty) = &capture.shared_type {
+                code.captured_types.insert(capture.id, ty.clone());
+            }
         }
         code.marker_scope = vec![class.marker.clone()];
         // The caller's `this` is read through the copy's `this$0` (`aload_0; getfield this$0`).
@@ -4827,6 +4839,7 @@ fn expand_call<'a>(
     let stacked_inline = std::mem::take(&mut code.stacked_inline_receiver);
     // The comparator of a `sortedWith` on a platform element (`code.platform_comparator_argument`).
     let platform_argument = std::mem::take(&mut code.platform_comparator_argument);
+    let array_init_library = std::mem::take(&mut code.array_init_library_call);
     let closed_before = code.closed_count();
     let boxed_branch = std::mem::take(&mut code.boxed_branch);
     // An expansion of a library function is nested in the expansion of the caller's inline function too.
@@ -5790,14 +5803,14 @@ fn expand_call<'a>(
             );
         }
     }
-    // A primitive receiver of `with` is lowered for a constant or an arithmetic argument (probes `target/probe-15u22c6/g3`:
-    // identical). A plain local or parameter as the argument differs only in the line table: kotlinc's line of the
-    // inlined parameter's store is the store, not the load (row 15u22c6b). Other arguments are not measured.
+    // A primitive receiver of `with` is lowered for a constant, an arithmetic argument (probes `target/probe-15u22c6/g3`:
+    // identical), or a plain local or parameter (row 15u22c6b: the line of the inlined parameter's store, see
+    // `with_local_argument` in `expand_call`'s argument loop). Other arguments are not measured.
     let with_plain_argument = function.name == "with"
         && matches!(passed.first(), Some(Passed::Value(value))
             if code::descriptor(&value.ty()).is_ok_and(|d| !d.starts_with(['L', '['])))
         && !matches!(passed.first(), Some(Passed::Value(value))
-            if matches!(value, Expr::Const { .. })
+            if matches!(value, Expr::Const { .. } | Expr::GetLocal { .. })
                 || matches!(value, Expr::Call { function: op, .. }
                     if matches!(op.name.as_str(), "plus" | "minus" | "times" | "div" | "rem")));
     if with_plain_argument {
@@ -6696,6 +6709,17 @@ fn expand_call<'a>(
                         .find(|insn| !matches!(insn, Insn::Label(_))),
                     Some(Insn::Type(op::CHECKCAST, _))
                 );
+            // The primitive argument of `with` that is a plain local or parameter: kotlinc's line entry of the
+            // call sits on the store of the inlined parameter, not on the load (derived from kotlinc output,
+            // probes `target/probe-15u22c6b/k1`: `paramStmt` has `line 13: 1` at the `istore`, rmt had `0`).
+            let with_local_argument = index == 0
+                && function.name == "with"
+                && library.inline_only
+                && !lambda_slots.is_empty()
+                && !code.in_reference
+                && !in_place
+                && matches!(value, Expr::GetLocal { .. })
+                && code::descriptor(&value.ty()).is_ok_and(|d| !d.starts_with(['L', '[']));
             let moved_line = if (index > 0
                 && !code.in_reference
                 && matches!(value, Expr::Call { function, .. }
@@ -6770,6 +6794,10 @@ fn expand_call<'a>(
             {
                 let mapped = code.map_line(value.line());
                 code.line_forced(mapped);
+            }
+            let call_mapped = code.map_line(call_line);
+            if with_local_argument && let Some(line) = code.take_line_before_value(call_mapped) {
+                code.raw_line(line);
             }
             code.store(&stored, new_slot(slot_of[index]));
             if index == 0 && !matches!(value, Expr::GetLocal { .. }) {
@@ -8465,7 +8493,13 @@ fn expand_call<'a>(
                         // After spilled values, the line follows their reload.
                         // So has a body whose call's line is before its moved receiver
                         // (`code.call_line_marked`).
-                        if in_place_argument || no_return_line || call_line_marked {
+                        // A library `@InlineOnly` function of an array constructor's `init` writes no line at its return
+                        // (`Array(3, ::abs)`, derived from kotlinc output, probe `e1`).
+                        if in_place_argument
+                            || no_return_line
+                            || call_line_marked
+                            || array_init_library
+                        {
                         } else if code.lambda_erased_box {
                             // A lambda's erased value that the caller unboxes is written with no line before the
                             // unboxing (derived from kotlinc output: `xs.reduce { a, b -> a * b }` has its line
@@ -9263,6 +9297,10 @@ fn expand_call<'a>(
         if (no_return_line || in_place_argument) && !code.inside_condition {
             // The value of an expansion that an inline call stores as its receiver has no return line,
             // nor has an argument moved in place (its call marked the line before it).
+        } else if array_init_library && !code.inside_condition {
+            // A library `@InlineOnly` function called as an array constructor's `init` (`Array(3, ::abs)`): its
+            // body has no line entries, so the expansion writes no return line; the loop's increment marks the line
+            // instead (derived from kotlinc output, probe `e1`: `line 4: 24` at the `iinc`, none before `aastore`).
         } else if call_line_marked && !code.inside_condition {
             // The body's line is before the receiver's load that it took (`code.call_line_marked`).
         } else if line_before_cast || initializer_line || nop_line {

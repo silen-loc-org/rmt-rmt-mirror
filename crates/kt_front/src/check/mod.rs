@@ -1615,7 +1615,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             receiver_key: None,
             return_key: None,
         };
-        refuse_shared_writes(&mut body)?;
+        refuse_shared_writes(&mut body, self.session.classpath)?;
         Ok(body)
     }
 
@@ -1693,7 +1693,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 returned: Vec::new(),
             });
             let checked = self.block(block, None, true)?;
-            refuse_shared_writes_expr(&checked)?;
+            refuse_shared_writes_expr(&checked, self.session.classpath)?;
             body = Some(checked);
             self.targets.pop();
         }
@@ -2615,6 +2615,16 @@ impl<'s, 'a> Checker<'s, 'a> {
         } else {
             std::mem::take(&mut self.scopes)
         };
+        // The local delegated properties of another function are not in scope here: their ids are per function,
+        // so a getter kept from an earlier function would answer for an unrelated local (row 15u35a1cb).
+        let saved_delegates = if nested_in_body {
+            None
+        } else {
+            Some((
+                std::mem::take(&mut self.delegated_getters),
+                std::mem::take(&mut self.delegated_setters),
+            ))
+        };
         let saved_tower = self.tower.clone();
         let saved_context = self.context.clone();
         let saved_flow = std::mem::replace(&mut self.flow, vec![HashMap::new()]);
@@ -2720,9 +2730,13 @@ impl<'s, 'a> Checker<'s, 'a> {
             receiver_key: symbol.receiver.as_ref().map(|_| key),
             return_key: Some(key),
         };
-        refuse_shared_writes(&mut result)?;
+        refuse_shared_writes(&mut result, self.session.classpath)?;
         self.locals = saved_locals;
         self.scopes = saved_scopes;
+        if let Some((getters, setters)) = saved_delegates {
+            self.delegated_getters = getters;
+            self.delegated_setters = setters;
+        }
         self.tower = saved_tower;
         self.context = saved_context;
         self.flow = saved_flow;
@@ -2947,7 +2961,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                         None
                     };
                     let checked = self.expr(value, expected.as_ref())?;
-                    refuse_shared_writes_accessor(&mut self.locals, &checked)?;
+                    refuse_shared_writes_accessor(
+                        &mut self.locals,
+                        &checked,
+                        self.session.classpath,
+                    )?;
                     if getter && !declared && declaration.initializer.is_none() {
                         ty = checked.ty();
                     }
@@ -2978,7 +2996,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                 {
                     // A getter block with its own statements: its `return` is the getter's target.
                     let checked = self.block(block, expected_block.as_ref(), true)?;
-                    refuse_shared_writes_accessor(&mut self.locals, &checked)?;
+                    refuse_shared_writes_accessor(
+                        &mut self.locals,
+                        &checked,
+                        self.session.classpath,
+                    )?;
                     let Expr::Block { statements, .. } = &checked else {
                         return Err(
                             "a getter block does not check to a block (row 15r44c7f)".to_owned()
@@ -3000,7 +3022,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                 } else if let FunctionBody::Block(block) = written {
                     // Only a setter gets here: a block getter is refused above.
                     let checked = self.block(block, None, true)?;
-                    refuse_shared_writes_accessor(&mut self.locals, &checked)?;
+                    refuse_shared_writes_accessor(
+                        &mut self.locals,
+                        &checked,
+                        self.session.classpath,
+                    )?;
                     if let Some(value) = value_local {
                         self.last_setter = Some(CheckedSetter {
                             body: checked,

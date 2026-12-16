@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::classpath::Classpath;
 use crate::fir::{
     Argument, Body, Capture, Expr, Lambda, Local, LocalId, LocalKind, Statement, ThisTarget,
 };
@@ -497,7 +498,9 @@ impl<'l> Captures<'l> {
 /// the write would be lost. Such a body is refused (row 15r44b).
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SharedVariablesLowering.kt:collectSharedVariables
 #[derive(Default)]
-struct SharedWrites {
+struct SharedWrites<'c> {
+    /// The library of the module, which says which inline functions copy their lambda (row 15u21a1a).
+    classpath: Option<&'c Classpath>,
     /// Every write to a local, at any depth, with its line.
     writes: Vec<(LocalId, u32)>,
     /// The locals that a non-inline closure (a lambda, a local function, an anonymous object) takes.
@@ -517,8 +520,11 @@ struct SharedWrites {
 /// kept in a `Ref` cell by the backend. An inline lambda's body is part of the code around it, so
 /// its writes are not captures.
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SharedVariablesLowering.kt:collectSharedVariables
-pub fn refuse_shared_writes(body: &mut Body<'_>) -> Result<(), String> {
-    let mut scan = SharedWrites::default();
+pub fn refuse_shared_writes(body: &mut Body<'_>, classpath: &Classpath) -> Result<(), String> {
+    let mut scan = SharedWrites {
+        classpath: Some(classpath),
+        ..SharedWrites::default()
+    };
     for default in body.defaults.iter().flatten() {
         scan.expr(default);
     }
@@ -565,8 +571,15 @@ pub fn refuse_shared_writes(body: &mut Body<'_>) -> Result<(), String> {
 /// Marks the shared locals of an accessor's expression (a getter or a setter body, whose locals are
 /// the property's: `locals`), then refuses the writes that are not lowered (row 15r44b, row 15r44g).
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SharedVariablesLowering.kt:collectSharedVariables
-pub fn refuse_shared_writes_accessor(locals: &mut [Local], expr: &Expr<'_>) -> Result<(), String> {
-    let mut scan = SharedWrites::default();
+pub fn refuse_shared_writes_accessor(
+    locals: &mut [Local],
+    expr: &Expr<'_>,
+    classpath: &Classpath,
+) -> Result<(), String> {
+    let mut scan = SharedWrites {
+        classpath: Some(classpath),
+        ..SharedWrites::default()
+    };
     scan.expr(expr);
     for id in &scan.captured {
         if let Some(local) = locals.get_mut(*id as usize)
@@ -635,7 +648,7 @@ pub fn refuse_shared_member_writes(
     scan.check(&[])
 }
 
-impl SharedWrites {
+impl SharedWrites<'_> {
     /// Refuses a write to a captured local that is not a shared one (its kind is not lowered).
     fn check(&self, locals: &[Local]) -> Result<(), String> {
         match self.writes.iter().find(|(id, _)| {
@@ -777,8 +790,13 @@ impl SharedWrites {
                             .params
                             .get(index)
                             .is_some_and(|parameter| !parameter.noinline);
+                    // A lambda that the inline function copies into an object of its own is a closure
+                    // of the caller, which shares the `var`s it captures (row 15u21a1a).
+                    let copied = self
+                        .classpath
+                        .is_some_and(|classpath| classpath.copies_lambda(function, index));
                     match argument {
-                        Argument::Value(Expr::Lambda(lambda)) if inlined => {
+                        Argument::Value(Expr::Lambda(lambda)) if inlined && !copied => {
                             self.inline_depth += 1;
                             self.expr(&lambda.body);
                             self.inline_depth -= 1;
@@ -902,8 +920,11 @@ impl SharedWrites {
 
 /// Refuses an expression of a body whose non-inline closures capture a local that it writes (row
 /// 15r44b): an accessor or a constructor body, checked in the code around it.
-pub fn refuse_shared_writes_expr(expr: &Expr<'_>) -> Result<(), String> {
-    let mut scan = SharedWrites::default();
+pub fn refuse_shared_writes_expr(expr: &Expr<'_>, classpath: &Classpath) -> Result<(), String> {
+    let mut scan = SharedWrites {
+        classpath: Some(classpath),
+        ..SharedWrites::default()
+    };
     scan.expr(expr);
     scan.check(&[])
 }

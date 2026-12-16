@@ -47,6 +47,8 @@ pub struct Classpath {
     package_parts: HashMap<String, Vec<(usize, String)>>,
     /// The facades of each package (dot-separated), read on first use.
     facades: RefCell<HashMap<String, Rc<Vec<Facade>>>>,
+    /// Whether an inline library function copies a lambda parameter, by part, name and arity, read on first use.
+    copying: RefCell<HashMap<String, bool>>,
 }
 
 /// Kotlin metadata kinds of classes whose metadata is a `Package`: a file facade and a multifile part.
@@ -130,6 +132,7 @@ impl Classpath {
             builtin_packages,
             package_parts,
             facades: RefCell::new(HashMap::new()),
+            copying: RefCell::new(HashMap::new()),
         })
     }
 
@@ -226,6 +229,39 @@ impl Classpath {
         }))
     }
 
+    /// Whether the inline library function `function` hands its lambda argument `index` to an anonymous
+    /// object it makes, so kotlinc regenerates the object in the caller with the lambda inside it, and
+    /// the lambda's captured `var`s are read through `Ref` cells there (`groupingBy`). Read from the
+    /// function's body in its multifile part's class file.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/AnonymousObjectTransformer.kt:extractParametersMappingAndPatchConstructor
+    // (derived from kotlinc output: `groupingBy` is `aload_1; invokespecial CollectionsKt___CollectionsKt$groupingBy$1.<init>`).
+    pub fn copies_lambda(
+        &self,
+        function: &crate::symbols::FunctionSymbol<'_>,
+        index: usize,
+    ) -> bool {
+        let Some(part) = function.flags.body_class.as_deref() else {
+            return false;
+        };
+        let name = function
+            .jvm_name
+            .clone()
+            .unwrap_or_else(|| function.name.clone());
+        let receiver = usize::from(function.receiver.is_some());
+        let count = function.params.len() + receiver;
+        let position = index + receiver;
+        let key = format!("{part}.{name}/{count}/{position}");
+        if let Some(known) = self.copying.borrow().get(&key) {
+            return *known;
+        }
+        let copies = match self.class_file(part) {
+            Ok(Some(bytes)) => copies_lambda_in(&bytes, &name, count, position),
+            _ => false,
+        };
+        self.copying.borrow_mut().insert(key, copies);
+        copies
+    }
+
     /// The facades and multifile parts of a package, as its `.kotlin_module` entries list them
     /// (they may live in another JVM package, as `@file:JvmPackageName` allows).
     pub fn facades(&self, package: &str) -> Result<Rc<Vec<Facade>>, String> {
@@ -284,4 +320,87 @@ fn read_entry(jar: &Jar, name: &str) -> Result<Vec<u8>, String> {
     jar.read(name)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("{name}: missing"))
+}
+
+/// Whether a method of `bytes` named `name` with `count` parameters hands its function parameter at
+/// `position` to an anonymous object: `aload p; invokespecial C.<init>` with `C` anonymous.
+fn copies_lambda_in(bytes: &[u8], name: &str, count: usize, position: usize) -> bool {
+    let Ok(class) = kt_classfile::read_class(bytes) else {
+        return false;
+    };
+    class
+        .methods
+        .iter()
+        .filter(|method| method.name == name)
+        .filter_map(|method| {
+            let slots = parameter_slots(&method.descriptor);
+            let (slot, parameter) = slots.get(position)?;
+            (slots.len() == count && parameter.starts_with("Lkotlin/jvm/functions/Function"))
+                .then_some((method, *slot))
+        })
+        .any(|(method, slot)| {
+            let Ok(Some(code)) = kt_classfile::read_method_code(bytes, name, &method.descriptor)
+            else {
+                return false;
+            };
+            let ops: Vec<&kt_classfile::Op> = code.instructions.iter().map(|i| &i.op).collect();
+            ops.iter().enumerate().any(|(index, op)| {
+                matches!(op, kt_classfile::Op::Load(ALOAD, s) if u32::from(*s) == slot)
+                    && ops[index + 1..]
+                        .iter()
+                        .find(|next| !matches!(next, kt_classfile::Op::Load(..)))
+                        .is_some_and(|next| {
+                            matches!(next,
+                            kt_classfile::Op::Invoke(INVOKESPECIAL, member)
+                                if member.name == "<init>" && is_anonymous_class(&member.owner))
+                        })
+            })
+        })
+}
+
+const ALOAD: u8 = 0x19;
+const INVOKESPECIAL: u8 = 0xb7;
+
+/// The parameters of a method descriptor as `(slot, descriptor)`, for a static method.
+fn parameter_slots(descriptor: &str) -> Vec<(u32, String)> {
+    let mut parameters = Vec::new();
+    let mut chars = descriptor
+        .strip_prefix('(')
+        .unwrap_or("")
+        .chars()
+        .peekable();
+    let mut slot = 0;
+    while let Some(&first) = chars.peek() {
+        if first == ')' {
+            break;
+        }
+        let mut text = String::new();
+        while chars.peek() == Some(&'[') {
+            text.push(chars.next().unwrap_or('['));
+        }
+        match chars.next() {
+            Some('L') => {
+                text.push('L');
+                for c in chars.by_ref() {
+                    text.push(c);
+                    if c == ';' {
+                        break;
+                    }
+                }
+            }
+            Some(c) => text.push(c),
+            None => break,
+        }
+        let wide = text == "J" || text == "D";
+        parameters.push((slot, text));
+        slot += if wide { 2 } else { 1 };
+    }
+    parameters
+}
+
+/// Whether an internal class name is an anonymous class (`Outer$groupingBy$1`).
+fn is_anonymous_class(internal: &str) -> bool {
+    internal
+        .rsplit_once('$')
+        .is_some_and(|(_, number)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
