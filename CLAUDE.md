@@ -124,6 +124,11 @@ Notes:
 
 ## Things learned from kotlinc output (do not rediscover them)
 
+- `kotlinc -Xno-optimize <probe>.kt -d <dir>` writes the bytecode before kotlinc's optimization passes
+  (`OptimizationMethodVisitor`: null checks, casts, constant conditions, boxing, temporary vals, dead code,
+  in that order). Use it on a probe to see the slots and temporaries kotlinc allocated before
+  `removeUnusedLocalVariables` compacted them: a slot that no instruction or LVT entry uses anywhere in
+  the method is removed and the slots above shift down, so a final slot can depend on later code.
 - Constant pool order follows ASM: an entry is created when it is first requested, and a request
   creates the entries it depends on first (class before its name, Methodref after its class and
   name-and-type). Attribute names are created at serialization time, in this order per method:
