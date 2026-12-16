@@ -1427,7 +1427,11 @@ fn lower_value<'a>(
                     "a lambda that returns a value needs a value as its last statement".to_owned(),
                 );
             };
-            block_statements(code, facades, rest)?;
+            // The statements before the value are the body's: their `println` resets mark the next line too.
+            let saved = std::mem::replace(&mut code.in_inline_lambda_body, true);
+            let lowered = block_statements(code, facades, rest);
+            code.in_inline_lambda_body = saved;
+            lowered?;
             code.line(value.line());
             expression(code, facades, value)
         }
@@ -1451,8 +1455,10 @@ fn lower_discarded<'a>(
 ) -> Result<(), String> {
     match body {
         Expr::Block { statements, .. } => {
-            block_statements(code, facades, statements)?;
-            Ok(())
+            let saved = std::mem::replace(&mut code.in_inline_lambda_body, true);
+            let lowered = block_statements(code, facades, statements);
+            code.in_inline_lambda_body = saved;
+            lowered
         }
         other => {
             code.line(other.line());

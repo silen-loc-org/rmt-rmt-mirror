@@ -562,6 +562,9 @@ pub struct Code<'a> {
     /// The previous statement was a call of an inline function (`n.also { }`), whose expansion ended on its line:
     /// the next statement marks its line again, even on the same line (derived from kotlinc output, row 15r35aq12b).
     pub(crate) after_inline_call: bool,
+    /// The statements being lowered are those of an inlined lambda's body (`run { println(1); println(2) }`): there
+    /// the `println` reset marks the next statement's line too.
+    pub(crate) in_inline_lambda_body: bool,
     /// The statement being lowered follows an inline call statement (see `after_inline_call`).
     pub(crate) statement_after_inline: bool,
     /// A line entry taken off a store that has no mark of its own, with the number of entries then:
@@ -30822,6 +30825,22 @@ where
     Ok(())
 }
 
+/// `block_statements` of an inlined lambda's body: a `println` reset marks the next statement's line
+/// (`in_inline_lambda_body`).
+pub fn lambda_statements<'a, 'b>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    list: impl IntoIterator<Item = &'b Statement<'a>>,
+) -> Result<(), String>
+where
+    'a: 'b,
+{
+    let saved = std::mem::replace(&mut code.in_inline_lambda_body, true);
+    let lowered = block_statements(code, facades, list);
+    code.in_inline_lambda_body = saved;
+    lowered
+}
+
 /// Lowers the statements of a body in order. `end_line` is the line of the body's closing brace, which is the line
 /// of the last statement's next instruction.
 pub fn statements_in_order<'a>(
@@ -30876,10 +30895,15 @@ pub fn statement<'a>(
     code.statement_after_inline = false;
     // `println` is an `@InlineOnly` intrinsic, lowered in place with no reset of the line: the next statement does not mark its line
     // (derived from kotlinc output, fixture `fin15u22f1`: the finally copy's `println("fin")` after `println("body")`).
+    // Inside an inlined lambda body (`run { println(1); println(2) }`) the `println` reset counts too: kotlinc writes
+    // the next statement's line again, and `line()` would drop it as a repeat of the line before it
+    // (derived from kotlinc output, probe `c`: `line 2: 12` at the second `iconst_2`).
+    let in_inline_body = code.in_inline_lambda_body;
     code.after_inline_call = matches!(
         statement,
         Statement::Expr(Expr::Call { function, .. })
-            if function.flags.inline && function.name != "println" && function.name != "print"
+            if function.flags.inline
+                && ((function.name != "println" && function.name != "print") || in_inline_body)
     );
     let stored = code.lateinit_writes - writes;
     if result.is_ok() && stored > 0 && !lateinit_stores_allowed(code, statement, stored) {
@@ -30915,6 +30939,20 @@ fn lateinit_stores_allowed(code: &Code<'_>, statement: &Statement<'_>, stored: u
     }
 }
 
+/// The property of a `Delegates.observable` or `vetoable` local delegate (`n$delegate` holding the call), whose
+/// inline markers are named `n` (row 15u35a1ab). Derived from kotlinc output (probe `obslocal15u35a1ab`).
+fn observable_delegate_local(name: Option<&String>, value: &Expr<'_>) -> Option<String> {
+    let property = name?.strip_suffix("$delegate")?;
+    let is_observable = matches!(
+        value,
+        Expr::Call { function, .. }
+            if matches!(function.name.as_str(), "observable" | "vetoable")
+                && matches!(&function.owner, Owner::Class(owner)
+                    if owner.package == "kotlin.properties" && owner.relative == "Delegates")
+    );
+    is_observable.then(|| property.to_owned())
+}
+
 fn statement_after<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -30939,6 +30977,7 @@ fn statement_after<'a>(
             line,
             user,
             map,
+            interface,
         } => {
             let method = crate::lambda::delegate_getter(
                 code,
@@ -30947,6 +30986,7 @@ fn statement_after<'a>(
                 *line,
                 user.as_ref(),
                 *map,
+                *interface,
             )?;
             code.lambdas.insert(code.delegate_getters, method);
             code.delegate_getters += 1;
@@ -30958,6 +30998,7 @@ fn statement_after<'a>(
             line,
             user,
             map,
+            interface,
         } => {
             let method = crate::lambda::delegate_setter(
                 code,
@@ -30966,6 +31007,7 @@ fn statement_after<'a>(
                 *line,
                 user.as_ref(),
                 *map,
+                *interface,
             )?;
             code.lambdas.insert(code.delegate_getters, method);
             code.delegate_getters += 1;
@@ -31295,6 +31337,13 @@ fn statement_after<'a>(
             };
             code.reference_local = reference_local;
             code.marker_local = code.names.get(id).cloned();
+            // A `Delegates.observable` local delegate names its inline markers after the property, and its first
+            // number is taken by the property reference (`$i$a$-observable-MainKt$main$n$2`, row 15u35a1ab).
+            if let Some(property) = observable_delegate_local(code.names.get(id), value) {
+                code.marker_local = Some(property);
+                let base = code.marker_base();
+                code.marker_counts.insert(base, 1);
+            }
             let reflect_value = inferred && matches!(value, Expr::CallableReference { .. });
             code.reference_reflect = reflect_value;
             // A `try` takes its temporary after the local's slot, as kotlinc allocates it. So does an
@@ -35548,10 +35597,13 @@ fn with_index_progression_shape(
         // A non-constant last: a `val` or a parameter is read in place, any other value (a `var`, `n..n + 2` (probe `nc`),
         // `0 until list.size`) is stored in a temporary after the counter (probes `vs`, `vd`, `vu`, `sz`). The order and the
         // stepped or unstepped test follow kotlinc's output; see `with_index_progression_loop`.
-        None => {
-            matches!(progression.kind, Kind::Up | Kind::Down | Kind::Until)
-                && stable_bound(facades, first)
-        }
+        // A stepped non-constant last (row 15u11a3bba): the last is read before the counter, as in the plain loop (probe `pv`),
+        // then `getProgressionLastElement(first, last, step)` is the bound.
+        None => match progression.kind {
+            Kind::Up | Kind::Down | Kind::Until => stable_bound(facades, first),
+            Kind::Step(by) => by != 0 && stable_bound(facades, first),
+            _ => false,
+        },
     }
 }
 
@@ -35611,6 +35663,7 @@ fn with_index_progression_loop<'a>(
         (Kind::Down, Some(last)) => (last - 1, -1),
         (Kind::Up | Kind::Until, None) => (0, 1),
         (Kind::Down, None) => (0, -1),
+        (Kind::Step(by), None) => (0, by),
         _ => unreachable!("a last is checked by with_index_progression_shape"),
     };
     let Some(first) = progression.first else {
@@ -35618,6 +35671,29 @@ fn with_index_progression_loop<'a>(
     };
     code.line(line);
     let scope = code.open_scope();
+    // A stepped non-constant last is read before the counter, as the plain `for (v in n..m step c)` does (probes `pv`,
+    // `wiExpr` in `target/probe-15u11a3bba`): a `val` or a parameter is read in place, any other value is a temporary.
+    // Derived from kotlinc output (`-Xno-optimize`: `iload_1; istore_2` for a `var`, then `iload_0; istore_3` for the counter).
+    let stepped_last = match (progression.kind, constant_last, last_expr) {
+        (Kind::Step(_), None, Expr::GetLocal { id, ty, .. })
+            if !code.var_locals.contains(id)
+                && !code.shared_locals.contains(id)
+                && descriptor(ty).is_ok_and(|d| d == "I") =>
+        {
+            Some(code.slot_of(*id)?.0)
+        }
+        (Kind::Step(_), None, other) => {
+            if expression(code, facades, other)? != "I" {
+                return Err(
+                    "a for loop over a progression of another type is not lowered yet (row 15r45c1)".to_owned(),
+                );
+            }
+            let slot = code.temporary("I");
+            code.store("I", slot);
+            Some(slot)
+        }
+        _ => None,
+    };
     if expression(code, facades, first)? != "I" {
         return Err(
             "a for loop over a progression of another type is not lowered yet (row 15r45c1)"
@@ -35634,6 +35710,25 @@ fn with_index_progression_loop<'a>(
         (Kind::Step(by), Some(last)) => {
             expression(code, facades, first)?;
             code.push_int(last);
+            code.push_int(by);
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/internal/ProgressionUtilKt".to_owned(),
+                "getProgressionLastElement".to_owned(),
+                "(III)I".to_owned(),
+                false,
+            ));
+            let slot = code.temporary("I");
+            code.store("I", slot);
+            Some(slot)
+        }
+        (Kind::Step(by), None) => {
+            let Some(last_slot) = stepped_last else {
+                unreachable!("a stepped non-constant last is stored before the counter")
+            };
+            // `getProgressionLastElement(first, last, step)`: the first is read again, the last is the stored value.
+            expression(code, facades, first)?;
+            code.load("I", last_slot);
             code.push_int(by);
             code.insn(Insn::Method(
                 op::INVOKESTATIC,
@@ -40826,8 +40921,8 @@ fn is_array_constructor(constructor: &FunctionSymbol<'_>) -> bool {
 enum ArrayInit<'a, 'b> {
     Lambda(&'b Lambda<'a>),
     /// A top-level function of one `Int` (`::f`) or an extension of `Int` without parameters (`Int::f`); the flag is
-    /// whether it is the extension.
-    Function(Rc<FunctionSymbol<'a>>, bool),
+    /// whether it is the extension. The type arguments are those of a generic `inline` function (empty otherwise).
+    Function(Rc<FunctionSymbol<'a>>, bool, Vec<Type>),
     /// A bound reference `bx::f` to a member of a `val` local with a non-null type: the receiver is read in place on
     /// each index (derived from kotlinc output, `aload_0; iload; invokevirtual Box.f`).
     /// The flag is whether the receiver is read in place: a `val` local is; a `var` local or a computed receiver is
@@ -40835,6 +40930,53 @@ enum ArrayInit<'a, 'b> {
     /// `aload_0; astore 4` after the array is created).
     Bound(Rc<FunctionSymbol<'a>>, Box<Expr<'a>>, bool),
     Value(&'b Expr<'a>),
+}
+
+/// The type arguments of a reference to a generic function, read from its function type (`KFunctionN<params..., R>`):
+/// each type parameter must be the declared type of the one parameter or of the result. `None` when one is not
+/// recovered this way.
+fn reference_type_args(function: &FunctionSymbol<'_>, ty: &Type) -> Option<Vec<Type>> {
+    let Type::Class { args, .. } = ty else {
+        return None;
+    };
+    let concrete: Vec<Type> = args
+        .iter()
+        .map(|arg| match arg {
+            TypeArg::Type(_, ty) => ty.clone(),
+            TypeArg::Star => Type::Error,
+        })
+        .collect();
+    let (result, params) = concrete.split_last()?;
+    if params.len() != function.params.len() || function.receiver.is_some() {
+        return None;
+    }
+    function
+        .type_params
+        .iter()
+        .map(|id| {
+            let is =
+                |declared: &Type| matches!(declared, Type::Param { id: other, .. } if other == id);
+            let found = function
+                .params
+                .iter()
+                .position(|p| is(&p.ty))
+                .map(|index| params[index].clone())
+                .or_else(|| is(&function.return_type).then(|| result.clone()));
+            found.filter(|found| !matches!(found, Type::Error))
+        })
+        .collect()
+}
+
+/// The type `ty` of a generic function's declaration with its type parameters replaced by `type_args` (in the order of
+/// `function.type_params`).
+fn substitute_reference(ty: &Type, function: &FunctionSymbol<'_>, type_args: &[Type]) -> Type {
+    let map: HashMap<TypeParamId, TypeArg> = function
+        .type_params
+        .iter()
+        .zip(type_args)
+        .map(|(id, argument)| (*id, TypeArg::Type(Variance::Invariant, argument.clone())))
+        .collect();
+    kt_front::session::substitute(ty, &map)
 }
 
 /// The local that the argument of a bound reference reads: an alias of the index of the array constructor's loop.
@@ -40856,6 +40998,7 @@ fn array_init<'a, 'b>(
             target: kt_front::fir::CallableTarget::Function(function),
             bound: None,
             sam: None,
+            ty,
             ..
         }) => {
             let function: &Rc<FunctionSymbol<'a>> = function;
@@ -40870,14 +41013,38 @@ fn array_init<'a, 'b>(
             // with no line entries of its own (see `Code::array_init_library_call`).
             let library_inline =
                 function.flags.inline && !matches!(function.origin, Origin::Source { .. });
+            // A generic `inline` function of this module (`inline fun <T> gi(i: T): T`) is expanded with the type
+            // arguments the reference's function type gives (`::gi` as `(Int) -> Int`); each type parameter must be
+            // the parameter's or the result's type (derived from kotlinc output, probe `g3`; `::gi<Int>` is a syntax
+            // error in this position, and `inline fun <T> gi(i: Int): Int` fails to infer T).
+            let generic = !function.type_params.is_empty();
+            let type_args = if generic {
+                reference_type_args(function, ty)
+            } else {
+                Some(Vec::new())
+            };
+            let generic_inline = generic
+                && function.flags.inline
+                && matches!(function.origin, Origin::Source { .. })
+                && function.receiver.is_none();
+            let param_ty = type_args.as_ref().and_then(|args| {
+                function
+                    .params
+                    .first()
+                    .map(|p| substitute_reference(&p.ty, function, args))
+            });
             let direct = matches!(function.owner, Owner::Package { .. })
                 && (library_inline
                     || matches!(function.origin, Origin::Source { .. }))
-                && function.type_params.is_empty()
+                && type_args.is_some()
+                && (!generic || generic_inline)
                 && (extension
                     || (function.receiver.is_none()
                         && function.params.len() == 1
-                        && is_int(&function.params[0].ty)?));
+                        && match &param_ty {
+                            Some(param) => is_int(param)?,
+                            None => false,
+                        }));
             if !direct {
                 // A library function is inlined by kotlinc with its own increment line (row 15u1a1a); an `inline`
                 // function with its SMAP and body line (row 15u1a1b).
@@ -40902,7 +41069,11 @@ fn array_init<'a, 'b>(
                     function.name
                 ));
             }
-            Ok(ArrayInit::Function(Rc::clone(function), extension))
+            Ok(ArrayInit::Function(
+                Rc::clone(function),
+                extension,
+                type_args.unwrap_or_default(),
+            ))
         }
         Argument::Value(
             value @ Expr::GetLocal {
@@ -41365,7 +41536,7 @@ fn array_constructor<'a>(
         // `init` is `::f` of a top-level `f(Int)`: `f(i)` is called on the index, as kotlinc inlines the reference
         // (derived from kotlinc output, `Array(3, ::sq)` is `aload; iload; iload; invokestatic sq; Integer.valueOf;
         // aastore`, with no line of its own).
-        ArrayInit::Function(function, extension) => {
+        ArrayInit::Function(function, extension, type_args) => {
             // The index is pushed, then the call reads it as its only argument, or as its receiver for an extension,
             // so `f(i)` / `i.f()` is lowered as a call is (derived from kotlinc output, `Array(3, ::sq)` is
             // `aload; iload; iload; invokestatic sq; Integer.valueOf; aastore`, with no line of its own).
@@ -41383,7 +41554,11 @@ fn array_constructor<'a>(
                 (Vec::new(), Some(Box::new(stacked(receiver))))
             } else {
                 (
-                    vec![Argument::Value(stacked(function.params[0].ty.clone()))],
+                    vec![Argument::Value(stacked(substitute_reference(
+                        &function.params[0].ty,
+                        function,
+                        type_args,
+                    )))],
                     None,
                 )
             };
@@ -41391,7 +41566,7 @@ fn array_constructor<'a>(
                 function: Rc::clone(function),
                 dispatch: None,
                 extension: extension_arg,
-                type_args: Vec::new(),
+                type_args: type_args.clone(),
                 args,
                 safe: false,
                 in_operator: false,

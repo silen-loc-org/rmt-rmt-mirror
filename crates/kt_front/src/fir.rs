@@ -514,6 +514,9 @@ pub enum Statement<'a> {
         /// A `val` `Map` delegate: the getter reads the map through `MapsKt.getOrImplicitDefaultNullable`, with
         /// the property reference at this `$$delegatedProperties` index (row 15u35a1a).
         map: Option<usize>,
+        /// A `Delegates.observable` `ReadWriteProperty` (row 15u35a1ab): the getter calls `getValue` through the
+        /// interface, at this `$$delegatedProperties` index.
+        interface: Option<usize>,
     },
     /// The setter of a local delegated `var` (row 15u35a1): a private static method that takes the delegate
     /// and the value, and calls the delegate's `setValue` with the property reference.
@@ -525,6 +528,9 @@ pub enum Statement<'a> {
         /// A `var` `MutableMap` delegate: the setter calls `Map.put` with the property's name, at this
         /// `$$delegatedProperties` index (row 15u35a1aa).
         map: Option<usize>,
+        /// A `Delegates.observable` `ReadWriteProperty` (row 15u35a1ab): the setter calls `setValue` through the
+        /// interface, at this `$$delegatedProperties` index.
+        interface: Option<usize>,
     },
     /// `val (a, b) = value`: the temporary holding the value and the `componentN` calls on it.
     Destructuring {

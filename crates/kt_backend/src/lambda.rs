@@ -823,6 +823,7 @@ pub fn delegate_getter<'a>(
     line: u32,
     user: Option<&LocalAccessor<'a>>,
     map: Option<usize>,
+    interface: Option<usize>,
 ) -> Result<MethodNode, String> {
     // A getter in an inlined lambda is named after the lambda's base and its next number, after the lambdas it
     // numbers before (`main$lambda$0$1` after the `lazy` lambda `main$lambda$0$0`). Derived from kotlinc output,
@@ -858,18 +859,23 @@ pub fn delegate_getter<'a>(
     body.anonymous_parameter(&parameter.name, &lazy, start);
     body.line(line);
     body.insn(Insn::Var(op::ALOAD, 0));
-    match (map, user) {
-        // A `Map` delegate (row 15u35a1a): the map is copied to a temporary, and `$$delegatedProperties[index]`
-        // is the key's property (derived from kotlinc output, probe `maplocal15u35a1a`: `main$lambda$0(Map)I`).
-        (Some(index), _) => map_delegate_read(&mut body, line, index, &descriptor)?,
-        // A user delegate's `getValue(null, $$delegatedProperties[index])` (row 15u35a1), derived from kotlinc output
-        // (probe `v`: `main$lambda$0(D)I` calls `D.getValue` with `aconst_null` and the `aaload` of the array).
-        (None, Some(user)) => {
-            user_delegate_load(&mut body, &code.owner, user);
-            user_delegate_invoke(&mut body, &lazy, user)?;
-            body.return_value(&descriptor);
+    if let Some(index) = interface {
+        interface_delegate_read(&mut body, &code.owner, index, &descriptor)?;
+        body.return_value(&descriptor);
+    } else {
+        match (map, user) {
+            // A `Map` delegate (row 15u35a1a): the map is copied to a temporary, and `$$delegatedProperties[index]`
+            // is the key's property (derived from kotlinc output, probe `maplocal15u35a1a`: `main$lambda$0(Map)I`).
+            (Some(index), _) => map_delegate_read(&mut body, line, index, &descriptor)?,
+            // A user delegate's `getValue(null, $$delegatedProperties[index])` (row 15u35a1), derived from kotlinc output
+            // (probe `v`: `main$lambda$0(D)I` calls `D.getValue` with `aconst_null` and the `aaload` of the array).
+            (None, Some(user)) => {
+                user_delegate_load(&mut body, &code.owner, user);
+                user_delegate_invoke(&mut body, &lazy, user)?;
+                body.return_value(&descriptor);
+            }
+            (None, None) => crate::class::delegate_value(&mut body, line, &descriptor, None),
         }
-        (None, None) => crate::class::delegate_value(&mut body, line, &descriptor, None),
     }
     let end = body.new_label();
     body.mark(end);
@@ -1037,6 +1043,69 @@ fn map_delegate_write(
     Ok(())
 }
 
+/// The getter of a local `Delegates.observable` `var` (row 15u35a1ab): `getValue(null, $$delegatedProperties[index])`
+/// through the `ReadWriteProperty` interface, the `Object` result cast and unboxed as the property's type. The
+/// interface's parameters are erased, so the result is `Object`. Derived from kotlinc output (probe `obslocal15u35a1ab`:
+/// `main$lambda$1(ReadWriteProperty)I`). The delegate is the parameter, loaded by the caller.
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LocalDelegatedPropertiesLowering.kt
+fn interface_delegate_read(
+    body: &mut Code<'_>,
+    facade: &str,
+    index: usize,
+    descriptor: &str,
+) -> Result<(), String> {
+    crate::class::interface_value_cast("a local `Delegates` property", descriptor)?;
+    interface_property_load(body, facade, index);
+    body.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        "kotlin/properties/ReadWriteProperty".to_owned(),
+        "getValue".to_owned(),
+        "(Ljava/lang/Object;Lkotlin/reflect/KProperty;)Ljava/lang/Object;".to_owned(),
+        true,
+    ));
+    unbox_result(body, descriptor)?;
+    Ok(())
+}
+
+/// The setter of a local `Delegates.observable` `var` (row 15u35a1ab): `setValue(null, $$delegatedProperties[index],
+/// boxed value)` through the `ReadWriteProperty` interface. Derived from kotlinc output (probe `obslocal15u35a1ab`:
+/// `main$lambda$2(ReadWriteProperty, I)V`).
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LocalDelegatedPropertiesLowering.kt
+fn interface_delegate_write(
+    body: &mut Code<'_>,
+    facade: &str,
+    index: usize,
+    value_descriptor: &str,
+    slot: u16,
+) -> Result<(), String> {
+    crate::class::interface_value_cast("a local `Delegates` property", value_descriptor)?;
+    body.insn(Insn::Var(op::ALOAD, 0));
+    interface_property_load(body, facade, index);
+    body.load(value_descriptor, slot);
+    box_value(body, value_descriptor);
+    body.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        "kotlin/properties/ReadWriteProperty".to_owned(),
+        "setValue".to_owned(),
+        "(Ljava/lang/Object;Lkotlin/reflect/KProperty;Ljava/lang/Object;)V".to_owned(),
+        true,
+    ));
+    Ok(())
+}
+
+/// Pushes `null` as `thisRef` and `$$delegatedProperties[index]` for an interface accessor (row 15u35a1ab).
+fn interface_property_load(body: &mut Code<'_>, facade: &str, index: usize) {
+    body.op(op::ACONST_NULL);
+    body.insn(Insn::Field(
+        op::GETSTATIC,
+        facade.to_owned(),
+        "$$delegatedProperties".to_owned(),
+        "[Lkotlin/reflect/KProperty;".to_owned(),
+    ));
+    body.push_int(index as i32);
+    body.op(op::AALOAD);
+}
+
 /// The accessor's `invokevirtual` on the delegate's class (`delegate`, a descriptor), with the erased descriptor
 /// of the accessor (`(Ljava/lang/Object;Lkotlin/reflect/KProperty;)I` for `getValue`).
 fn user_delegate_invoke(
@@ -1070,6 +1139,7 @@ pub fn delegate_setter<'a>(
     line: u32,
     user: Option<&LocalAccessor<'a>>,
     map: Option<usize>,
+    interface: Option<usize>,
 ) -> Result<MethodNode, String> {
     let mut body = Code::default();
     body.owner = code.owner.clone();
@@ -1082,28 +1152,32 @@ pub fn delegate_setter<'a>(
     body.anonymous_parameter(&delegate.name, &delegate_descriptor, start);
     let slot = body.anonymous_parameter(&value.name, &value_descriptor, start);
     body.line(line);
-    match (map, user) {
-        // A `var` `Map` delegate (row 15u35a1aa): `Map.put` through the map, as the member setter
-        // (`delegated_map_setter`), with the map and the property held in temporaries.
-        (Some(index), _) => map_delegate_write(
-            &mut body,
-            line,
-            index,
-            &delegate_descriptor,
-            &value_descriptor,
-            slot,
-        )?,
-        (None, Some(user)) => {
-            body.insn(Insn::Var(op::ALOAD, 0));
-            user_delegate_load(&mut body, &code.owner, user);
-            body.load(&value_descriptor, slot);
-            user_delegate_invoke(&mut body, &delegate_descriptor, user)?;
-        }
-        (None, None) => {
-            return Err(format!(
-                "{}: a local delegated `var` without a setter is not lowered yet (row 15u35a1aa)",
-                function.name
-            ));
+    if let Some(index) = interface {
+        interface_delegate_write(&mut body, &code.owner, index, &value_descriptor, slot)?;
+    } else {
+        match (map, user) {
+            // A `var` `Map` delegate (row 15u35a1aa): `Map.put` through the map, as the member setter
+            // (`delegated_map_setter`), with the map and the property held in temporaries.
+            (Some(index), _) => map_delegate_write(
+                &mut body,
+                line,
+                index,
+                &delegate_descriptor,
+                &value_descriptor,
+                slot,
+            )?,
+            (None, Some(user)) => {
+                body.insn(Insn::Var(op::ALOAD, 0));
+                user_delegate_load(&mut body, &code.owner, user);
+                body.load(&value_descriptor, slot);
+                user_delegate_invoke(&mut body, &delegate_descriptor, user)?;
+            }
+            (None, None) => {
+                return Err(format!(
+                    "{}: a local delegated `var` without a setter is not lowered yet (row 15u35a1aa)",
+                    function.name
+                ));
+            }
         }
     }
     body.return_value("V");

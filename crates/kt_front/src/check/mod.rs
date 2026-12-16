@@ -313,6 +313,9 @@ pub struct DelegatePending<'a> {
     pub set: Option<LocalAccessor<'a>>,
     /// A `var` `Map` delegate: its setter calls `Map.put` at this `$$delegatedProperties` index (row 15u35a1aa).
     pub set_map: Option<usize>,
+    /// A `Delegates.observable` delegate (row 15u35a1ab): its getter and setter call the `ReadWriteProperty`
+    /// through the interface, at this `$$delegatedProperties` index.
+    pub interface: Option<usize>,
 }
 
 pub struct Checker<'s, 'a> {
@@ -3588,7 +3591,7 @@ pub struct LoopFlow {
 /// Whether a delegate is `Delegates.observable(x)` or `vetoable(x)` with one initial value, whose type argument
 /// is inferred from the property's declared type, not from the value (rows 15r44a1a2e, 15r44a1a2b1: `observable(1)`
 /// of a `Byte` is a `Byte`, `observable("x")` of an `Any` is an `ObservableProperty<Object>`).
-fn is_observable_call(delegate: &kt_parse::ast::Expr) -> bool {
+pub(crate) fn is_observable_call(delegate: &kt_parse::ast::Expr) -> bool {
     use kt_parse::ast::Expr as Ast;
     let Ast::Call {
         callee, arguments, ..
@@ -3606,7 +3609,7 @@ fn is_observable_call(delegate: &kt_parse::ast::Expr) -> bool {
 
 /// Whether a delegate expression is a call of `Delegates.observable` or `Delegates.vetoable`, the inline
 /// functions that kotlinc copies into the class (row 15r44a1a2).
-fn is_delegates_inline(delegate: &Expr<'_>) -> bool {
+pub(crate) fn is_delegates_inline(delegate: &Expr<'_>) -> bool {
     matches!(
         delegate,
         Expr::Call { function, .. }

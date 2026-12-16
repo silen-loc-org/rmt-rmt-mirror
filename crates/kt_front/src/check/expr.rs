@@ -2904,9 +2904,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                     line: pending.line,
                     user: pending.user.clone(),
                     map: pending.map,
+                    interface: pending.interface,
                 });
                 // The setter of a local `var` follows its getter (row 15u35a1).
-                if pending.set.is_some() || pending.set_map.is_some() {
+                if pending.set.is_some() || pending.set_map.is_some() || pending.interface.is_some()
+                {
                     let function = self.delegate_setter(&pending);
                     self.delegated_setters.insert(
                         pending.getter,
@@ -2921,6 +2923,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         line: pending.line,
                         user: pending.set.clone(),
                         map: pending.set_map,
+                        interface: pending.interface,
                     });
                 }
             }
@@ -3005,7 +3008,25 @@ impl<'s, 'a> Checker<'s, 'a> {
                             let count = self.anonymous_count.entry(prefix).or_insert(0);
                             *count = (*count).max(1);
                         }
-                        let checked = self.expr(delegate, None);
+                        // `Delegates.observable(null)` of a declared `var` takes its type argument from the declared type, as a
+                        // class property does (row 15u35a1ab; `check/mod.rs` `expected_delegate`, row 15r44a1a2e).
+                        let expected = (property.mutable
+                            && declared.is_some()
+                            && super::is_observable_call(delegate))
+                        .then(|| Type::Class {
+                            id: ClassId::new("kotlin.properties", "ReadWriteProperty"),
+                            args: vec![
+                                TypeArg::Star,
+                                TypeArg::Type(
+                                    Variance::Invariant,
+                                    declared.clone().unwrap_or(Type::Error),
+                                ),
+                            ],
+                            nullable: false,
+                            extension: false,
+                            meta: Default::default(),
+                        });
+                        let checked = self.expr(delegate, expected.as_ref());
                         self.name_path.pop();
                         let checked = checked?;
                         // A user class delegate (`var n by D()`) is read through its `getValue` and written through its
@@ -3015,7 +3036,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             &checked.ty(),
                             property.mutable,
                             property.line,
-                            false,
+                            crate::check::is_delegates_inline(&checked),
                         )?;
                         let value_type = declared.clone().unwrap_or(value_type);
                         // A member function's user delegates index the class's `$$delegatedProperties` (row 15u35a2b),
@@ -3035,6 +3056,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                         // A `var` `Map` delegate is written with `Map.put` (row 15u35a1aa), so its setter is `set_map`.
                         let map = accessors.as_ref().is_some_and(|accessors| accessors.map);
                         let set_map = (map && property.mutable).then_some(index);
+                        // A `Delegates.observable` delegate is read and written through its `ReadWriteProperty`
+                        // (row 15u35a1ab), with the property reference at the same index.
+                        let interface = accessors
+                            .as_ref()
+                            .is_some_and(|accessors| accessors.interface);
                         let (user, set) = match accessors {
                             None => {
                                 if property.mutable && !matches!(value_type, Type::Error) {
@@ -3051,17 +3077,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                             // A `Map` delegate has no accessors: its getter reads the map and its `var` setter `Map.put`s
                             // (row 15u35a1a, row 15u35a1aa).
                             Some(_) if map => (None, None),
-                            // `Delegates.observable` is a child row (row 15u35a1ab).
-                            Some(accessors) if accessors.interface => {
-                                self.error(
-                                    property.line,
-                                    format!(
-                                        "a local delegated property `{}` with a `kotlin.properties` delegate is not lowered yet (row 15u35a1ab)",
-                                        property.name
-                                    ),
-                                );
-                                (None, None)
-                            }
+                            // `Delegates.observable`: no accessor, the interface is called (row 15u35a1ab).
+                            Some(accessors) if accessors.interface => (None, None),
                             Some(accessors) => (
                                 accessors
                                     .get
@@ -3089,7 +3106,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         let local = crate::check::LocalDelegate {
                             name: property.name.clone(),
                             ty: value_type.clone(),
-                            user: user.is_some() || map,
+                            user: user.is_some() || map || interface,
                             mutable: property.mutable,
                         };
                         if member {
@@ -3107,6 +3124,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             map: map.then_some(index),
                             set,
                             set_map,
+                            interface: interface.then_some(index),
                         });
                         return Ok(Statement::Local {
                             id: delegate_id,

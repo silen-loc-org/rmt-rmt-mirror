@@ -11911,7 +11911,7 @@ fn lambda_body_value<'a>(
             // (`pop2`), with no `nop` after it, as kotlinc has it (derived from kotlinc output, probes `c4l`, `c4dt`, `c4lp`).
             let wide_tail = discarded_tail
                 && matches!(value, Expr::IncDec { ty, .. } if matches!(crate::code::descriptor(ty).as_deref(), Ok("J" | "D")));
-            block_statements(code, facades, rest)?;
+            code::lambda_statements(code, facades, rest)?;
             // The last statement of the body follows an inline call (`it[0] = 0L; it[1] = seed` in `also`): the
             // expansion reset the line, so the value's line is written again at its position.
             let after_inline = std::mem::take(&mut code.after_inline_call) && !rest.is_empty();
