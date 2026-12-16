@@ -5955,7 +5955,56 @@ fn expand_call<'a>(
     // The width of the values spilled under a call inside an inlined lambda, which take the slots
     // right after the arguments: the body's own locals follow them.
     let spill_shift = std::cell::Cell::new(0u32);
+    // Without an inlined lambda, the body's own locals are numbered as kotlinc's `LocalVariablesSorter` meets them in
+    // the body's code, not by their index: `runningFold`'s `result` (index 5) is first stored after the `apply`
+    // temporaries (indices 6..8), so it takes the slot after them (derived from kotlinc output, `tests/pending/runfold15u47cb`).
+    let first_visit: HashMap<u32, u32> = if remapped.is_empty() {
+        let mut ranks = HashMap::new();
+        let mut cursor = 0u32;
+        for insn in &library.code.insns {
+            if let Insn::Var(opcode, slot) = insn {
+                let slot = *slot as u32;
+                if slot >= next_parameter && !ranks.contains_key(&slot) {
+                    ranks.insert(slot, cursor);
+                    cursor += if matches!(*opcode, op::LLOAD | op::LSTORE | op::DLOAD | op::DSTORE)
+                    {
+                        2
+                    } else {
+                        1
+                    };
+                }
+            }
+        }
+        // A local the code never stores or loads keeps its index order, after the others.
+        for slot in next_parameter..local_count(&library.code) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = ranks.entry(slot) {
+                entry.insert(cursor);
+                cursor += 1;
+            }
+        }
+        ranks
+    } else {
+        HashMap::new()
+    };
     let new_slot_base = |old: u32| -> u16 {
+        if let Some(rank) = first_visit.get(&old) {
+            let shift = if old >= next_parameter {
+                spill_shift.get()
+            } else {
+                0
+            };
+            let param_offset = next_parameter
+                - lambda_slots
+                    .keys()
+                    .filter(|slot| **slot < next_parameter)
+                    .count() as u32
+                - remapped
+                    .iter()
+                    .filter(|(slot, _)| **slot < next_parameter)
+                    .map(|(_, width)| *width)
+                    .sum::<u32>();
+            return past_holes(base + param_offset + rank + shift);
+        }
         let lambdas_below = lambda_slots.keys().filter(|slot| **slot < old).count() as u32;
         let remapped_below: u32 = remapped
             .iter()

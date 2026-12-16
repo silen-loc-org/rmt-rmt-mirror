@@ -724,6 +724,9 @@ pub struct Code<'a> {
     /// Whether the safe read lowered next is an underlying read of a value class over a chain link (`e?.id?.seq`), whose
     /// receiver link leaves its value raw (`raw_link_out`). Taken by `safe_access_link`.
     pub(crate) raw_chain_consumer: bool,
+    /// Whether the safe call lowered next is a call on a primitive value of a safe link (`a?.area()?.toInt()`): the
+    /// link before it leaves its primitive raw, and the call tests nothing (the value is not null). Taken by `safe_access_link`.
+    pub(crate) primitive_chain_consumer: bool,
     /// Whether the chain link lowered next leaves its value raw, as the underlying read after it takes the primitive.
     pub(crate) raw_link_out: bool,
     /// Whether the call being lowered is the value of a statement, whose value is discarded.
@@ -8208,6 +8211,17 @@ fn expression_inner<'a>(
                 }
                 // A boxed value that is known to be non-null is unboxed to its primitive, by its
                 // wrapper's own accessor when it is that wrapper (`Long?` is `Long.longValue`).
+                // A `var` `Int?` local smart cast to `Int` inside an inlined lambda is read through `Number`, not its
+                // wrapper: kotlinc has the local as an erased `Object` there (`aload_0; checkcast Number; intValue`
+                // for `var y: Int? = null; y = 4; run { println(y + 1) }`). Derived from kotlinc output, row 15u47ada
+                // (sweep `s15u12c`). A `val` and a read outside the lambda keep the wrapper's accessor.
+                if wanted == "I"
+                    && code.inline_lambda_depth > 0
+                    && matches!(operand.as_ref(), Expr::GetLocal { id, .. } if code.var_locals.contains(id))
+                    && crate::lambda::boxed(&wanted) == pushed
+                {
+                    return crate::lambda::unbox_result(code, &wanted);
+                }
                 if crate::lambda::boxed(&wanted) == pushed {
                     let length = code.insns.len();
                     unbox_wrapper(code, &wanted);
@@ -22569,9 +22583,16 @@ fn call_static_extension<'a>(
         && matches!(receiver_type, Type::Param { .. })
         && wanted == OBJECT_DESCRIPTOR)
     .then(|| std::ptr::from_ref(receiver) as usize);
+    // A platform wrapper local (a destructured `Map.Entry` value kept boxed, `mark_platform_component`) given as the erased
+    // receiver (`v to k`) is passed as its wrapper, with no unboxing and reboxing (derived from kotlinc output, probe
+    // `target/probe-15u19aaaaa/p1`: `aload 14; aload 13; invokestatic TuplesKt.to`).
+    code.keep_platform_wrapper = matches!(receiver, Expr::GetLocal { id, .. } if code.platform_parameters.contains(id))
+        && matches!(receiver_type, Type::Param { .. })
+        && wanted == OBJECT_DESCRIPTOR;
     code.call_nesting += 1;
     let pushed = expression(code, facades, receiver);
     code.call_nesting -= 1;
+    code.keep_platform_wrapper = false;
     code.raw_generic_argument = None;
     code.erased_array_receiver = 0;
     if let Some(saved) = check_slots {
@@ -31191,14 +31212,74 @@ fn statement_after<'a>(
                 facades.note_source_reference(&code.owner, internal);
             }
             let entry = code.slot_of(*temporary)?;
+            // A destructured parameter that is a platform entry (`entries` of a Java map, `platform_entries_receiver`):
+            // kotlinc checks the entry once, then each component as the inline `getKey`/`getValue` is checked, and keeps
+            // a primitive value boxed. Derived from kotlinc output, probe `target/probe-15u19aaaaa/p1` (`associate { (k, v) -> }`
+            // over a `LinkedHashMap`): `aload; checkNotNull; aload; getKey; dup; ldc "component1(...)";
+            // checkNotNullExpressionValue; checkcast String; astore`, and `getValue` the same with `checkcast Integer`.
+            let platform_entry = value.line() == 0
+                && matches!(value, Expr::GetLocal { id, .. } if code.platform_entry_locals.contains(id))
+                && descriptor(&value.ty())? == "Ljava/util/Map$Entry;";
+            if platform_entry {
+                code.load("Ljava/util/Map$Entry;", entry.0);
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "kotlin/jvm/internal/Intrinsics".to_owned(),
+                    "checkNotNull".to_owned(),
+                    "(Ljava/lang/Object;)V".to_owned(),
+                    false,
+                ));
+            }
             for (index, (id, call)) in components.iter().enumerate() {
                 let reserved = if index == 0 {
                     first_component.take()
                 } else {
                     None
                 };
-                // A component of a `Map.Entry` is inline (`map_entry_component`).
-                if !map_entry_component(code, entry.clone(), call)? {
+                // The wrapper of a primitive `getValue` component, kept as the local's type (`mark_platform_component`).
+                let mut stored_wrapper: Option<String> = None;
+                if platform_entry
+                    && let Expr::Call { function, .. } = call
+                    && matches!(function.name.as_str(), "component1" | "component2")
+                {
+                    let method = if function.name == "component1" {
+                        "getKey"
+                    } else {
+                        "getValue"
+                    };
+                    code.load("Ljava/util/Map$Entry;", entry.0);
+                    code.insn(Insn::Method(
+                        op::INVOKEINTERFACE,
+                        "java/util/Map$Entry".to_owned(),
+                        method.to_owned(),
+                        "()Ljava/lang/Object;".to_owned(),
+                        true,
+                    ));
+                    code.op(op::DUP);
+                    code.insn(Insn::Ldc(Constant::String(format!(
+                        "{}(...)",
+                        function.name
+                    ))));
+                    code.insn(Insn::Method(
+                        op::INVOKESTATIC,
+                        "kotlin/jvm/internal/Intrinsics".to_owned(),
+                        "checkNotNullExpressionValue".to_owned(),
+                        "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                        false,
+                    ));
+                    let saved = std::mem::replace(&mut code.platform_entry_values, true);
+                    let cast = platform_entry_wrapper(code, method, call);
+                    code.platform_entry_values = saved;
+                    let cast = cast?;
+                    match &cast {
+                        Some(wrapper) => code.insn(Insn::Type(
+                            op::CHECKCAST,
+                            wrapper[1..wrapper.len() - 1].to_owned(),
+                        )),
+                        None => element_cast(code, &descriptor(&call.ty())?)?,
+                    }
+                    stored_wrapper = cast;
+                } else if !map_entry_component(code, entry.clone(), call)? {
                     // A component that is an inline call (`List.component1()`) is a variable's initializer for kotlinc's
                     // line marks, as a local's is.
                     code.initializer_expansion =
@@ -31209,7 +31290,9 @@ fn statement_after<'a>(
                     // A generic component (`K` of a `Map.Entry`) is cast to its type, as it is stored.
                     checkcast_parameter(code, call, &pushed, &call.ty())?;
                 }
-                let descriptor = descriptor(&call.ty())?;
+                let descriptor = stored_wrapper
+                    .clone()
+                    .map_or_else(|| descriptor(&call.ty()), Ok)?;
                 let slot = reserved.unwrap_or_else(|| code.next_slot());
                 code.store(&descriptor, slot);
                 let start = code.here();
@@ -31220,6 +31303,7 @@ fn statement_after<'a>(
                         code.declare(*id, &descriptor, start, false);
                     }
                 }
+                mark_platform_component(code, *id, stored_wrapper.is_some());
             }
             if let Some(before) = lines_before {
                 code.lines.truncate(before);
@@ -37184,6 +37268,43 @@ fn has_earlier_jump(code: &Code<'_>) -> bool {
 }
 
 /// Whether a safe-call receiver is a link of a chain (a safe call or safe read, through smart casts).
+/// Whether a safe call is a non-inline call on the value of a safe call of a non-inline function that returns a
+/// primitive (`a?.area()?.toInt()` with `area(): Double`): the link before it can leave its value raw.
+fn primitive_link_receiver(expr: &Expr<'_>) -> bool {
+    let Expr::Call {
+        function,
+        dispatch,
+        extension,
+        ..
+    } = expr
+    else {
+        return false;
+    };
+    if function.flags.inline {
+        return false;
+    }
+    let mut receiver = extension.as_deref().or(dispatch.as_deref());
+    while let Some(Expr::TypeOp {
+        operator: kt_front::fir::TypeOperator::SmartCast,
+        operand,
+        ..
+    }) = receiver
+    {
+        receiver = Some(operand);
+    }
+    let Some(Expr::Call {
+        function: inner,
+        safe: true,
+        ..
+    }) = receiver
+    else {
+        return false;
+    };
+    !inner.flags.inline
+        && descriptor(&inner.return_type)
+            .is_ok_and(|d| matches!(d.as_str(), "Z" | "C" | "B" | "S" | "I" | "J" | "F" | "D"))
+}
+
 fn is_chain_link(receiver: &Expr<'_>) -> bool {
     let mut link = receiver;
     while let Expr::TypeOp {
@@ -37250,6 +37371,7 @@ fn safe_access_link<'a>(
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt
     // (derived from kotlinc output, probe `e?.id?.seq`: the inner link's value is never boxed, the underlying read takes it raw).
     let raw_consumer = std::mem::take(&mut code.raw_chain_consumer);
+    let primitive_consumer = std::mem::take(&mut code.primitive_chain_consumer);
     let raw_out = std::mem::take(&mut code.raw_link_out);
     let chain_null = code.chain_null.take();
     let chain_builder = std::mem::take(&mut code.chain_builder);
@@ -37494,7 +37616,7 @@ fn safe_access_link<'a>(
         }
         other => other,
     };
-    code.raw_link_out = raw_consumer && is_chain_link(receiver);
+    code.raw_link_out = (raw_consumer || primitive_consumer) && is_chain_link(receiver);
     let receiver_descriptor = expression(code, facades, receiver_call);
     code.raw_link_out = false;
     code.chain_builder = false;
@@ -37708,7 +37830,10 @@ fn safe_access_link<'a>(
         // one: only the receiver's own test is kept (derived from kotlinc output, row 15u39e10i9b2a).
         // A raw receiver (the underlying value of a link read by an underlying read) is non-null as its box is.
         let raw_receiver = raw_consumer && is_chain_link(receiver);
-        if !(chained
+        if primitive_consumer && chained && !receiver_descriptor.starts_with('L') {
+            // A primitive link value is never null: its call is not tested (kotlinc's `dup; ifnull` of the outer
+            // link is the inner link's own test).
+        } else if !(chained
             && (receiver_descriptor.starts_with('L') || raw_receiver)
             && declared_non_null_value_link(link))
         {
@@ -37916,7 +38041,11 @@ fn safe_access_link<'a>(
         // `unbox-impl`, derived from kotlinc output, `s15u39e10a2b1n`).
         let raw_value = raw_out
             && !result.starts_with('L')
-            && matches!(plain.ty(), Type::Class { id, .. } if value_class_underlying(&id).as_deref() == Some(result.as_str()));
+            && (matches!(plain.ty(), Type::Class { id, .. } if value_class_underlying(&id).as_deref() == Some(result.as_str()))
+                // A call's primitive result, read by a call on its boxed value (`a?.area()?.toInt()`): kept raw.
+                || (matches!(plain, Expr::Call { .. })
+                    && matches!(plain.ty(), Type::Class { nullable: true, .. })
+                    && !is_module_value_class(&plain.ty())));
         let result = if raw_value || nullable_reference_value_class(&plain.ty(), &result) {
             result
         } else {
@@ -38708,6 +38837,11 @@ fn safe_call_with<'a>(
     }
     let phantom_on = code.save_slots() != phantom_saved;
     code.keep_platform_wrapper = platform_local;
+    // A call on the primitive value of a safe link (`largest()?.area()?.toInt()`): kotlinc folds the two tests
+    // into one, and the link before leaves its `Double` raw (no `Double.valueOf`, no second `dup; ifnull`).
+    // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt
+    // (derived from kotlinc output, sweep `c37`, row 15u47cab: `dup; ifnull; area; d2i; Integer.valueOf`).
+    code.primitive_chain_consumer = primitive_link_receiver(expr);
     let result = safe_access(code, facades, receiver, smart, fallback, *line, |stacked| {
         let stacked = Box::new(stacked);
         let (dispatch, extension) = if on_dispatch {
