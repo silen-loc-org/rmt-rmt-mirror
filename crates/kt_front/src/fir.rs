@@ -511,6 +511,9 @@ pub enum Statement<'a> {
         /// The delegate's `getValue` of a user class (`var n by D()`), called with the property reference
         /// (row 15u35a1); `None` for `lazy`, whose getter calls the `Lazy`'s `getValue`.
         user: Option<LocalAccessor<'a>>,
+        /// A `val` `Map` delegate: the getter reads the map through `MapsKt.getOrImplicitDefaultNullable`, with
+        /// the property reference at this `$$delegatedProperties` index (row 15u35a1a).
+        map: Option<usize>,
     },
     /// The setter of a local delegated `var` (row 15u35a1): a private static method that takes the delegate
     /// and the value, and calls the delegate's `setValue` with the property reference.

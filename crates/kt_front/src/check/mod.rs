@@ -303,6 +303,9 @@ pub struct DelegatePending<'a> {
     pub line: u32,
     /// The user delegate's `getValue` (row 15u35a1); `None` for `lazy`.
     pub user: Option<LocalAccessor<'a>>,
+    /// A `val` `Map` delegate (`val n: Int by m`): its getter calls `MapsKt.getOrImplicitDefaultNullable`
+    /// on the map, with the property's name, at this `$$delegatedProperties` index (row 15u35a1a).
+    pub map: Option<usize>,
     /// The user delegate's `setValue` of a `var` (row 15u35a1).
     pub set: Option<LocalAccessor<'a>>,
 }

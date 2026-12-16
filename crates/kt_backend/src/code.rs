@@ -546,8 +546,9 @@ pub struct Code<'a> {
     /// Set by a call with an inline receiver just before its arguments are generated; taken by
     /// `arguments_with_lines` (row 15s7g4).
     pub(crate) args_after_inline: bool,
-    /// Set by an array constructor's direct call to a library `@InlineOnly` function just before the call is
-    /// generated; taken by `expand_call`, whose expansion then writes no line at its return (row 15u1a1a).
+    /// Set by an array constructor's direct call to an `inline` function (a library `@InlineOnly` one, row 15u1a1a,
+    /// or a user one, row 15u1a1b) just before the call is generated; taken by `expand_call` (library) or
+    /// `inline::expand_with` (user), whose expansion then writes no line at its return.
     pub(crate) array_init_library_call: bool,
     /// The number of line entries when the last `Char.code` expansion ended (see `line_return`).
     pub(crate) char_code_reset_at: Option<usize>,
@@ -30852,9 +30853,16 @@ fn statement_after<'a>(
             function,
             line,
             user,
+            map,
         } => {
-            let method =
-                crate::lambda::delegate_getter(code, facades, function, *line, user.as_ref())?;
+            let method = crate::lambda::delegate_getter(
+                code,
+                facades,
+                function,
+                *line,
+                user.as_ref(),
+                *map,
+            )?;
             code.lambdas.insert(code.delegate_getters, method);
             code.delegate_getters += 1;
             Ok(())
@@ -31426,16 +31434,18 @@ fn statement_after<'a>(
                     }) && matches!(unwrap_smart_cast(value), Expr::GetLocal { id: read, .. } if code.platform_parameters.contains(read));
                     // A primitive `apply`/`with` stored in a reference local (`val r: Any = 7.apply { }`) is boxed
                     // twice by this lowering (a VerifyError or a wrong box); not lowered (row 15u22c6c).
+                    // A `Long` or `Double` receiver stored in a reference local keeps its wide slot, where kotlinc boxes it
+                    // first (row 15u22c6ca); `Int` and `Char` receivers are lowered (row 15u22c6c).
                     if let Expr::Call { function, .. } = value
                         && function.flags.inline
                         && matches!(function.name.as_str(), "apply" | "with")
                         && code.types.get(id).is_some_and(|declared| {
                             descriptor(declared).is_ok_and(|d| d.starts_with('L'))
                         })
-                        && descriptor(&value.ty()).is_ok_and(|d| !d.starts_with(['L', '[']))
+                        && descriptor(&value.ty()).is_ok_and(|d| matches!(d.as_str(), "J" | "D"))
                     {
                         return Err(format!(
-                            "a primitive `{}` stored in a reference local is not lowered yet (row 15u22c6c)",
+                            "a primitive `{}` stored in a reference local is not lowered yet (row 15u22c6ca)",
                             function.name
                         ));
                     }
@@ -31638,6 +31648,19 @@ fn statement_after<'a>(
                 pushed = box_for(code, &pushed, &value.ty());
             }
             // A local of a supertype of the value's class is checked to that type, and has it.
+            // An inline `apply` on a primitive receiver leaves the receiver's box on the stack (the expansion loads the
+            // box stored in its `$this$apply` slot), so a reference local takes it as it is, with no second box
+            // (derived from kotlinc output, probe `e1` of row 15u22c6c: `val r: Any = 7.apply { }` is `aload_1; astore_0`).
+            if matches!(value, Expr::Call { function, .. } if function.flags.inline && function.name == "apply")
+                && matches!(pushed.as_str(), "I" | "C")
+                && code
+                    .types
+                    .get(id)
+                    .and_then(|ty| descriptor(ty).ok())
+                    .is_some_and(|d| d.starts_with('L'))
+            {
+                pushed = crate::lambda::boxed(&pushed);
+            }
             let descriptor = match code.types.get(id).cloned() {
                 _ if reflect_value => pushed,
                 // A value class of the module stored in a local of another reference type is boxed by its `box-impl`
@@ -31661,7 +31684,34 @@ fn statement_after<'a>(
                         && descriptor(&declared)?.starts_with('L') =>
                 {
                     // A value class of the module is boxed by its `box-impl` (`val boxed: Any = cents`).
+                    // An inline `with` on a primitive is boxed before the expansion's trailing `nop` (derived from kotlinc
+                    // output, probe `e2` of row 15u22c6c: `iadd; Integer.valueOf; nop; astore_0`), so the `nop` is taken off,
+                    // the box is written, and the `nop` is put back.
+                    // An inline `with` on a primitive is boxed before the expansion's trailing `nop` (derived from kotlinc
+                    // output, probe `e2` of row 15u22c6c: `iadd; Integer.valueOf; nop; astore_0`): the `nop` is split off,
+                    // the box is written, and the `nop` follows it again.
+                    let nop_at = code
+                        .insns()
+                        .iter()
+                        .rposition(|insn| !matches!(insn, Insn::Label(_)))
+                        .filter(|&at| {
+                            matches!(&code.insns()[at], Insn::Op(op) if *op == op::NOP || *op == OPTIONAL_NOP)
+                        })
+                        .filter(|_| matches!(value, Expr::Call { function, .. } if function.flags.inline && function.name == "with"));
+                    // The label just before the `nop` is the value's line, which kotlinc marks after the box; the scope
+                    // ends before it (derived from kotlinc output, probe `e2`: LVT `$this$with` ends at the box).
+                    let tail = nop_at.map(|at| {
+                        let start = if at > 0 && matches!(code.insns()[at - 1], Insn::Label(_)) {
+                            at - 1
+                        } else {
+                            at
+                        };
+                        code.insns.split_off(start)
+                    });
                     box_checked(code, &pushed, &value.ty());
+                    if let Some(tail) = tail {
+                        code.insns.extend(tail);
+                    }
                     descriptor(&declared)?
                 }
                 Some(declared)
@@ -40690,7 +40740,7 @@ fn array_init<'a, 'b>(
                 function.flags.inline && !matches!(function.origin, Origin::Source { .. });
             let direct = matches!(function.owner, Owner::Package { .. })
                 && (library_inline
-                    || (matches!(function.origin, Origin::Source { .. }) && !function.flags.inline))
+                    || matches!(function.origin, Origin::Source { .. }))
                 && function.type_params.is_empty()
                 && (extension
                     || (function.receiver.is_none()
@@ -40701,8 +40751,10 @@ fn array_init<'a, 'b>(
                 // function with its SMAP and body line (row 15u1a1b).
                 let row = if !matches!(function.origin, Origin::Source { .. }) {
                     "15u1a1a"
-                } else if function.flags.inline {
+                } else if function.flags.inline && function.type_params.is_empty() {
                     "15u1a1b"
+                } else if function.flags.inline {
+                    "15u1a1ba"
                 } else {
                     "15u1a1"
                 };
@@ -41164,8 +41216,7 @@ fn array_constructor<'a>(
                 end_line: line,
             };
             // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
-            let library_call =
-                !matches!(function.origin, Origin::Source { .. }) && function.flags.inline;
+            let library_call = function.flags.inline;
             code.array_init_library_call = library_call;
             let value = expression(code, facades, &call);
             code.array_init_library_call = false;

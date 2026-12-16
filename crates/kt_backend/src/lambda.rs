@@ -822,6 +822,7 @@ pub fn delegate_getter<'a>(
     function: &FunctionSymbol<'a>,
     line: u32,
     user: Option<&LocalAccessor<'a>>,
+    map: Option<usize>,
 ) -> Result<MethodNode, String> {
     let mut body = Code::default();
     body.owner = code.owner.clone();
@@ -833,15 +834,18 @@ pub fn delegate_getter<'a>(
     body.anonymous_parameter(&parameter.name, &lazy, start);
     body.line(line);
     body.insn(Insn::Var(op::ALOAD, 0));
-    match user {
+    match (map, user) {
+        // A `Map` delegate (row 15u35a1a): the map is copied to a temporary, and `$$delegatedProperties[index]`
+        // is the key's property (derived from kotlinc output, probe `maplocal15u35a1a`: `main$lambda$0(Map)I`).
+        (Some(index), _) => map_delegate_read(&mut body, line, index, &descriptor)?,
         // A user delegate's `getValue(null, $$delegatedProperties[index])` (row 15u35a1), derived from kotlinc output
         // (probe `v`: `main$lambda$0(D)I` calls `D.getValue` with `aconst_null` and the `aaload` of the array).
-        Some(user) => {
+        (None, Some(user)) => {
             user_delegate_load(&mut body, &code.owner, user);
             user_delegate_invoke(&mut body, &lazy, user)?;
             body.return_value(&descriptor);
         }
-        None => crate::class::delegate_value(&mut body, line, &descriptor, None),
+        (None, None) => crate::class::delegate_value(&mut body, line, &descriptor, None),
     }
     let end = body.new_label();
     body.mark(end);
@@ -883,6 +887,59 @@ fn user_delegate_load(body: &mut Code<'_>, facade: &str, user: &LocalAccessor<'_
     ));
     body.push_int(user.index as i32);
     body.op(op::AALOAD);
+}
+
+/// The body of a `val` `Map` delegate's getter (row 15u35a1a), after `aload_0` of the map parameter: the map is
+/// copied to a temporary, then `MapsKt.getOrImplicitDefaultNullable(map, $$delegatedProperties[index].getName())`,
+/// cast and unboxed as the property's type. The line is set again at the return.
+/// Derived from kotlinc output (probe `maplocal15u35a1a`: `main$lambda$0(Map)I` and `labels$lambda$0(Map)String`).
+// Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LocalDelegatedPropertiesLowering.kt
+fn map_delegate_read(
+    body: &mut Code<'_>,
+    line: u32,
+    index: usize,
+    descriptor: &str,
+) -> Result<(), String> {
+    let (unbox, cast) = crate::class::map_value_cast("a local `Map` delegate", descriptor)?;
+    let map = body.temporary("Ljava/util/Map;");
+    body.store("Ljava/util/Map;", map);
+    body.insn(Insn::Field(
+        op::GETSTATIC,
+        body.owner.clone(),
+        "$$delegatedProperties".to_owned(),
+        "[Lkotlin/reflect/KProperty;".to_owned(),
+    ));
+    body.push_int(index as i32);
+    body.op(op::AALOAD);
+    body.load("Ljava/util/Map;", map);
+    body.op(op::SWAP);
+    body.insn(Insn::Method(
+        op::INVOKEINTERFACE,
+        "kotlin/reflect/KProperty".to_owned(),
+        "getName".to_owned(),
+        "()Ljava/lang/String;".to_owned(),
+        true,
+    ));
+    body.insn(Insn::Method(
+        op::INVOKESTATIC,
+        "kotlin/collections/MapsKt".to_owned(),
+        "getOrImplicitDefaultNullable".to_owned(),
+        "(Ljava/util/Map;Ljava/lang/Object;)Ljava/lang/Object;".to_owned(),
+        false,
+    ));
+    body.insn(Insn::Type(op::CHECKCAST, cast));
+    if let Some((owner, method, unbox_descriptor)) = unbox {
+        body.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            owner.to_owned(),
+            method.to_owned(),
+            unbox_descriptor.to_owned(),
+            false,
+        ));
+    }
+    body.line_again(line);
+    body.return_value(descriptor);
+    Ok(())
 }
 
 /// The accessor's `invokevirtual` on the delegate's class (`delegate`, a descriptor), with the erased descriptor

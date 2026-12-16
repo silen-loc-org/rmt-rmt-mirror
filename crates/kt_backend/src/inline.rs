@@ -69,6 +69,9 @@ fn expand_with<'a>(
     // The call's value is taken as the same module value class (`takeS(id(s))`), see `inline_value_sink`.
     let sink_value = std::mem::take(&mut code.inline_value_sink);
     let sink_object = std::mem::take(&mut code.inline_object_sink);
+    // The expansion is an array constructor's `init` (`Array(3, ::ti2)`): it writes no line at its end, as a
+    // library `@InlineOnly` one does (see `Code::array_init_library_call`).
+    let array_init_call = std::mem::take(&mut code.array_init_library_call);
     // Set by the refusal block below: each value argument of the body is boxed at its store (`box-impl`).
     let mut store_boxed = false;
     let body = facades
@@ -767,7 +770,7 @@ fn expand_with<'a>(
     code.params = frame.params;
     code.reified = outer_reified;
     code.reference_ordinal = outer_ordinal;
-    if !with_lambda && !defer_call_line && !unit_nop {
+    if !with_lambda && !defer_call_line && !unit_nop && !array_init_call {
         code.line_again(call_line);
     }
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded

@@ -2899,6 +2899,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     function,
                     line: pending.line,
                     user: pending.user.clone(),
+                    map: pending.map,
                 });
                 // The setter of a local `var` follows its getter (row 15u35a1).
                 if let Some(set) = pending.set.clone() {
@@ -3020,6 +3021,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                             .iter()
                             .filter(|local| local.user)
                             .count();
+                        // A `val` `Map` delegate is a user delegate with no accessor: its reference is in
+                        // `$$delegatedProperties`, and its getter reads the map (row 15u35a1a).
+                        let map = !property.mutable
+                            && accessors.as_ref().is_some_and(|accessors| accessors.map);
                         let (user, set) = match accessors {
                             None => {
                                 if property.mutable && !matches!(value_type, Type::Error) {
@@ -3033,11 +3038,19 @@ impl<'s, 'a> Checker<'s, 'a> {
                                 }
                                 (None, None)
                             }
+                            Some(_) if map => (None, None),
+                            // A `var` `Map` delegate (`MutableMap`, `Map.put` setter) is a child row (row 15u35a1aa);
+                            // `Delegates.observable` is a child row too (row 15u35a1ab).
                             Some(accessors) if accessors.map || accessors.interface => {
+                                let row = if accessors.map {
+                                    "row 15u35a1aa"
+                                } else {
+                                    "row 15u35a1ab"
+                                };
                                 self.error(
                                     property.line,
                                     format!(
-                                        "a local delegated property `{}` with a `Map` or `kotlin.properties` delegate is not lowered yet (row 15u35a1a)",
+                                        "a local delegated property `{}` with a `Map` or `kotlin.properties` delegate is not lowered yet ({row})",
                                         property.name
                                     ),
                                 );
@@ -3068,7 +3081,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         self.local_delegates.push(crate::check::LocalDelegate {
                             name: property.name.clone(),
                             ty: value_type.clone(),
-                            user: user.is_some(),
+                            user: user.is_some() || map,
                             mutable: property.mutable,
                         });
                         self.delegate_pending = Some(crate::check::DelegatePending {
@@ -3078,6 +3091,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             value: value_type,
                             line: property.line,
                             user,
+                            map: map.then_some(index),
                             set,
                         });
                         return Ok(Statement::Local {

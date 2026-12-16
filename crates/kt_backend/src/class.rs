@@ -4455,10 +4455,10 @@ fn delegated_interface_setter(
 /// The unboxing of a `Map` value read as a property's type: `checkcast Number; intValue` for an `Int`,
 /// `longValue` for a `Long`, `checkcast` of the class for a reference type. Other types are refused
 /// The unboxing of a `Map` value: the owner, method and descriptor of its call, if any, and the cast's class.
-type MapValueCast = (Option<(&'static str, &'static str, &'static str)>, String);
+pub(crate) type MapValueCast = (Option<(&'static str, &'static str, &'static str)>, String);
 
 /// (row 15r44a1a3). Derived from kotlinc output (fixture `delegprop15r44a1a3`).
-fn map_value_cast(name: &str, descriptor: &str) -> Result<MapValueCast, String> {
+pub(crate) fn map_value_cast(name: &str, descriptor: &str) -> Result<MapValueCast, String> {
     let refuse =
         format!("{name}: a `Map` delegate of this type is not lowered yet (row 15r44a1a3b)");
     match descriptor {
