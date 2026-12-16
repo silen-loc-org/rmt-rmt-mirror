@@ -772,7 +772,7 @@ impl<'a> Session<'a> {
         let type_params = self.meta_type_params(&function.type_parameters, &mut scope);
         let flags = function.flags;
         // A function with a reified type parameter is inline: kotlinc rejects `reified` elsewhere, and
-        // a library's `isArrayOf` is stored without the inline flag (row 15u24).
+        // a library's reified function is stored without the inline flag (row 15u24), except `isArrayOf`, below.
         let reified = type_params.iter().any(|id| self.type_param(*id).reified);
         FunctionSymbol {
             name: function.name.clone(),
@@ -792,7 +792,9 @@ impl<'a> Session<'a> {
             modality: modality_of(m::modality(flags)),
             flags: FunctionFlags {
                 return_value_status: m::function_flags::return_value_status(flags) as u8,
-                inline: m::function_flags::is_inline(flags) || reified,
+                // `isArrayOf` is not inline: kotlinc lowers it as an `instanceof` intrinsic (`is_array_of_intrinsic`).
+                inline: m::function_flags::is_inline(flags)
+                    || (reified && function.name != "isArrayOf"),
                 operator: m::function_flags::is_operator(flags),
                 infix: m::function_flags::is_infix(flags),
                 suspend: m::function_flags::is_suspend(flags),

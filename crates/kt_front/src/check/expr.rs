@@ -1996,9 +1996,14 @@ impl<'s, 'a> Checker<'s, 'a> {
                 // (`println(tryOr(null) { abort() } ?: "none")`: kotlinc fixes `T` to `String?`, with a `checkcast String`
                 // on the call, derived from kotlinc output, fixture `elvisnothing15u49abaaa`). Only a string literal on the
                 // right is typed first: a right call such as `emptyMap()` needs the left type (`safechain15s4`).
+                // A right call with explicit type arguments and no arguments (`emptyList<String>()`) has its type without
+                // the left side, so it is typed first too (derived from kotlinc output, fixture `elvisjoint15u49abaaaa`:
+                // kotlinc fixes `T` to `List<String>?` and casts the left call's result to `List`).
+                let right_typed_call = matches!(right, ast::Expr::Call { type_arguments, arguments, trailing_lambda: None, .. }
+                    if !type_arguments.is_empty() && arguments.is_empty());
                 let (left, right) = if expected.is_none()
                     && matches!(left, ast::Expr::Call { .. })
-                    && matches!(right, ast::Expr::String { .. })
+                    && (matches!(right, ast::Expr::String { .. }) || right_typed_call)
                 {
                     let keep_safe = std::mem::replace(&mut self.keep_safe_access, false);
                     let right = self.expr(right, None)?;

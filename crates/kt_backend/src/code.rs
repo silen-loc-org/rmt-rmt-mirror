@@ -7290,6 +7290,22 @@ fn expression_inner<'a>(
         {
             enum_values(code, type_args, args)
         }
+        // `array.isArrayOf<T>()` (stdlib reified, a JVM intrinsic): the receiver is tested with `instanceof` of
+        // `T[]`, with the receiver read in place, as kotlinc does, so a not-null receiver's test folds
+        // (`iconst_1` for `ys.isArrayOf<Int>()` on `arrayOf(1, 2, 3)`). Derived from kotlinc output (sweep
+        // `s15u24b`: `instanceof [Ljava/lang/Integer;`, `instanceof [Ljava/lang/String;`).
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/IsArrayOf.kt:toCallable
+        Expr::Call {
+            function,
+            dispatch: None,
+            extension: Some(receiver),
+            type_args,
+            args,
+            ..
+        } if args.is_empty() && is_array_of_intrinsic(function) =>
+        {
+            is_array_of(code, facades, receiver, type_args)
+        }
         Expr::Call {
             function,
             dispatch: None,
@@ -9434,7 +9450,8 @@ fn expression_inner<'a>(
             safe_primitive_equality(code, facades, left, right, *line)
         }
         // `b == true` of a `Boolean?` is the value of `Intrinsics.areEqual` with the boxed
-        // primitive, as kotlinc has it.
+        // primitive, as kotlinc has it. A reference `==` a primitive of any type (`x == 'c'`, `x: Any`) is the
+        // `areEqual` value too, not an `if` form (derived from kotlinc output, fixture eq15u49aabbb).
         Expr::Equality {
             operator: kt_front::fir::EqualityOperator::Equals,
             left,
@@ -9442,10 +9459,7 @@ fn expression_inner<'a>(
             ..
         } if is_mixed_equality(left, right)
             && !is_null_constant(left)
-            && !is_null_constant(right)
-            && [left, right]
-                .iter()
-                .any(|side| descriptor(&side.ty()).is_ok_and(|d| d == "Z")) =>
+            && !is_null_constant(right) =>
         {
             // The equality is a call: a constant or local operand marks its own line, and the call
             // marks its start line again before `areEqual` (derived from kotlinc output: `(a ?: b)
@@ -14656,6 +14670,42 @@ fn enum_value_of<'a>(
     } else {
         descriptor(ty)?
     })
+}
+
+/// Whether the function is the stdlib's `kotlin.jvm.isArrayOf` (in `JvmClassMapping.kt`), lowered as an intrinsic.
+fn is_array_of_intrinsic(function: &FunctionSymbol<'_>) -> bool {
+    function.name == "isArrayOf"
+        && matches!(&function.owner, Owner::Package { package, facade: Some(facade) }
+            if package == "kotlin.jvm" && facade == "kotlin/jvm/JvmClassMappingKt")
+}
+
+/// `receiver.isArrayOf<T>()`: `instanceof` of the array class `T[]` on the receiver, read in place.
+/// The element class of `T` is its boxed class (`Int` is `[Ljava/lang/Integer;`); a reified `T` is
+/// the class of the call's type argument.
+fn is_array_of<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    receiver: &Expr<'a>,
+    type_args: &[Type],
+) -> Result<String, String> {
+    let [argument] = type_args else {
+        return Err("isArrayOf takes one type argument".to_owned());
+    };
+    // A type parameter that is not reified here (the function's own method body) is its erasure, as kotlinc
+    // tests it (derived from kotlinc output, sweep `s15u48ca`: `check<T>` tests `Object[]`, folded to `iconst_1`).
+    let element = match argument {
+        Type::Param { id, .. } => code
+            .reified
+            .iter()
+            .find(|(param, _)| param == id)
+            .map(|(_, argument)| argument.clone())
+            .unwrap_or_else(|| argument.clone()),
+        other => other.clone(),
+    };
+    let array = format!("[{}", crate::lambda::boxed(&descriptor(&element)?));
+    expression(code, facades, receiver)?;
+    code.insn(Insn::Type(op::INSTANCEOF, array));
+    Ok("Z".to_owned())
 }
 
 /// `enumValues<T>()`: the `values()` of the enum class of `T`. In a method, the class is kotlinc's
@@ -27080,6 +27130,7 @@ fn if_value<'a>(
 fn is_source_expansion(facades: &Module<'_>, value: &Expr<'_>) -> bool {
     matches!(value, Expr::Call { function, .. }
     if facades.inline(function).is_some()
+        && !is_array_of_intrinsic(function)
         && !function.params.iter().any(|parameter| {
             crate::lambda::is_function_type(&parameter.ty) && !parameter.noinline
         }))
