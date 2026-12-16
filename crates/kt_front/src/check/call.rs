@@ -3374,6 +3374,10 @@ fn map_arguments(params: &[ValueParam], args: &[PreArg<'_>], java: bool) -> Opti
             if mapping[param].is_some() {
                 return None;
             }
+            // A spread argument only matches a `vararg` parameter (row 15u48cabbaa).
+            if arg.spread && params[param].vararg_element.is_none() {
+                return None;
+            }
             mapping[param] = Some(if params[param].vararg_element.is_some() {
                 Mapped::Vararg(vec![index])
             } else {
@@ -3404,6 +3408,10 @@ fn map_arguments(params: &[ValueParam], args: &[PreArg<'_>], java: bool) -> Opti
                 slot => *slot = Some(Mapped::Vararg(vec![index])),
             }
             continue;
+        }
+        // Kotlin: spread operator; a spread argument only matches a `vararg` parameter (row 15u48cabbaa).
+        if arg.spread {
+            return None;
         }
         mapping[position] = Some(Mapped::Single(index));
         position += 1;

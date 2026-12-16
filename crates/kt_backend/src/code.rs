@@ -550,6 +550,8 @@ pub struct Code<'a> {
     pub(crate) char_code_reset_at: Option<usize>,
     /// The address of the value of the `return` being lowered (`Char.code` of an inline call there gets a `nop`).
     pub(crate) return_value_at: usize,
+    /// The address of the `!!` that initializes a local, and the local's descriptor (row 15u49aabbaaaa).
+    pub(crate) not_null_store: Option<(usize, String)>,
     /// The number of line entries when a statement's inline call with a value that is discarded was popped; the
     /// next statement on the same line marks its line again (derived from kotlinc output, probe `a3i`).
     pub(crate) discarded_expansion_at: Option<usize>,
@@ -4829,10 +4831,11 @@ fn eliminate_handler_result_temporaries(
         let Some(&entry) = label_at.get(&handler.handler) else {
             continue;
         };
-        // The body before the handler ends in `athrow`.
+        // The body before the handler ends in `athrow`. A `nop` left by the finally body is skipped (kotlinc's
+        // `RedundantNopsCleanup` removes it; derived from kotlinc output, probe finallyres15u49dbaba).
         let before = insns[..entry]
             .iter()
-            .rposition(|insn| !matches!(insn, Insn::Label(_)));
+            .rposition(|insn| !matches!(insn, Insn::Label(_) | Insn::Op(op::NOP)));
         if !matches!(before.map(|at| &insns[at]), Some(Insn::Op(op::ATHROW))) {
             continue;
         }
@@ -10084,6 +10087,36 @@ fn expression_inner<'a>(
             code.boxed_store = false;
             code.keep_platform_wrapper = false;
             let pushed = pushed?;
+            // A `!!` of an erased generic call that initializes a local of a supertype (`val first: CharSequence =
+            // xs.firstOrNull { .. }!!` over `String`): the erased value's cast to the inferred type is dropped, the value
+            // is checked and cast to the local's type, with no cast before the check. Derived from kotlinc output (row
+            // 15u49aabbaaaa, probe `a.kt`: `dup; checkNotNull; checkcast CharSequence`, no `checkcast String` first).
+            if let Some((at, wanted)) = code.not_null_store.clone()
+                && std::ptr::from_ref::<Expr<'_>>(expr) as usize == at
+                && wanted.starts_with('L')
+                && matches!(operand.as_ref(), Expr::Call { function, .. } if matches!(function.return_type, Type::Param { .. }))
+                && let Some(last) = code.insns().iter().rposition(|insn| !matches!(insn, Insn::Label(_)))
+                && matches!(&code.insns()[last], Insn::Type(op::CHECKCAST, _))
+                && descriptor(&expr.ty()).is_ok_and(|own| own.starts_with('L') && own != wanted)
+            {
+                code.insns.remove(last);
+                code.op(op::DUP);
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "kotlin/jvm/internal/Intrinsics".to_owned(),
+                    "checkNotNull".to_owned(),
+                    "(Ljava/lang/Object;)V".to_owned(),
+                    false,
+                ));
+                // An `Object` local takes the checked value uncast (`val first: Any = ..!!`, sweep s15u49aabbaaaa).
+                if wanted != OBJECT_DESCRIPTOR {
+                    code.insn(Insn::Type(
+                        op::CHECKCAST,
+                        wanted[1..wanted.len() - 1].to_owned(),
+                    ));
+                }
+                return Ok(wanted);
+            }
             // A platform `Int!` value is read as its primitive with the call's own `checkNotNullExpressionValue`
             // (its message is the call's text), so the `!!` has no check of its own here. kotlinc checks the
             // `Integer` with `checkNotNull(Object)` and no message (probe `b1`, found by row 15r35aq17a): refused.
@@ -20256,6 +20289,13 @@ fn checkcast_array_parameter<'a>(
         && pushed == OBJECT_DESCRIPTOR
         && (is_erased_property(value) || is_erased_call(value))
     {
+        code.insn(Insn::Type(op::CHECKCAST, target.to_owned()));
+        return Ok(());
+    }
+    // An `Array<Array<T>>` (`[[`) given as an `Array<out T>` receiver (`arrayOf(arrayOf("a")).toList()`) is cast to its
+    // erasure `Object[]` first (derived from kotlinc output, probe `p4` c1/c4; same rule as `library.rs` for inline
+    // extensions).
+    if target == "[Ljava/lang/Object;" && pushed.starts_with("[[") {
         code.insn(Insn::Type(op::CHECKCAST, target.to_owned()));
         return Ok(());
     }
@@ -31079,8 +31119,15 @@ fn statement_after<'a>(
                         // probe `s15u40e4a`: `val o: Any = it` is `aload_0; astore_1`).
                         Ok(push_lambda_box(code, value))
                     } else {
-                        expression(code, facades, value)
-                            .and_then(|pushed| cast_erased_array_call(code, value, pushed))
+                        code.not_null_store = code
+                            .types
+                            .get(id)
+                            .and_then(|ty| descriptor(ty).ok())
+                            .map(|d| (std::ptr::from_ref::<Expr<'_>>(value) as usize, d));
+                        let lowered = expression(code, facades, value)
+                            .and_then(|pushed| cast_erased_array_call(code, value, pushed));
+                        code.not_null_store = None;
+                        lowered
                     };
                     code.inline_value_sink = false;
                     code.local_initializer = false;
