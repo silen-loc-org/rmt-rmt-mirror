@@ -30527,7 +30527,26 @@ fn statement_after<'a>(
                 {
                     code.drop_line_at_end(line);
                 }
-                discard(code, &pushed);
+                // A discarded user inline call whose expansion ends with a pure load of a narrow value (`return this`,
+                // `aload_1`) is `nop` for the load and no `pop`: kotlinc's TemporaryVariablesElimination turns `aload; pop`
+                // into `nop` (simplifyTrivialInstructions), and PopBackwardPropagation's combineWithPop is the same
+                // pure-push rule. Derived from kotlinc output, probe `v11` of row 15u48bba (`x.tap { it.show("a") }`
+                // as a statement, `tap` returns its receiver). The `nop` stays only where the debugger range needs it
+                // (RedundantNopsCleanup), which the nop before the `return` keeps here.
+                let pure_load = pushed != "V"
+                    && !matches!(pushed.as_str(), "J" | "D")
+                    && matches!(expr, Expr::Call { function, .. } if function.flags.inline);
+                if pure_load
+                    && let Some(index) = code
+                        .insns()
+                        .iter()
+                        .rposition(|insn| !matches!(insn, Insn::Label(_)))
+                    && matches!(code.insns()[index], Insn::Var(op::ALOAD | op::ILOAD, _))
+                {
+                    code.replace_insn(index, Insn::Op(op::NOP));
+                } else {
+                    discard(code, &pushed);
+                }
                 if pushed != "V"
                     && matches!(expr, Expr::Call { function, .. } if function.flags.inline)
                 {
