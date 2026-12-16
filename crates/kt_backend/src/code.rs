@@ -19869,7 +19869,12 @@ fn spread_array<'a>(
 ) -> Result<(), String> {
     // A primitive element (`I`, `J`, ...) has a `kotlin/jvm/internal/<Type>SpreadBuilder` and a primitive array.
     let primitive = element_descriptor.len() == 1;
-    if !primitive && !element_descriptor.starts_with('L') {
+    // A single spread of an array of arrays is a copy too (`Arrays.copyOf`, as for references); only several
+    // arguments through the `SpreadBuilder` still need the reference element. Derived from kotlinc output
+    // (probe `target/probe-15u48cabbaaba/p1.kt`, fixture `nestedspread15u48cabbaaba`: `copyOf`, no `checkcast`
+    // for `listOf` of `T`), upstream path not read.
+    let single_spread = matches!(elements, [(true, _)]);
+    if !primitive && !element_descriptor.starts_with('L') && !single_spread {
         return Err("a spread of an array of arrays is not lowered yet".to_owned());
     }
     if let [(true, value)] = elements {
@@ -19880,9 +19885,19 @@ fn spread_array<'a>(
         }
         // The array is pushed twice, for its length, as kotlinc pushes it. A computed array is first
         // stored in a local, which is then pushed.
+        // An array of arrays is pushed as `Object[]` each time (`checkcast [Ljava/lang/Object;` after the load, before
+        // `arraylength` and before `copyOf`). Derived from kotlinc output (fixture `nestedspread15u48cabbaaba`: `aload_0;
+        // checkcast; aload_0; checkcast; arraylength`), upstream path not read.
+        let as_object_array = element_descriptor.starts_with('[');
         if matches!(value, Expr::GetLocal { .. }) {
             expression(code, facades, value)?;
+            if as_object_array {
+                code.insn(Insn::Type(op::CHECKCAST, "[Ljava/lang/Object;".to_owned()));
+            }
             expression(code, facades, value)?;
+            if as_object_array {
+                code.insn(Insn::Type(op::CHECKCAST, "[Ljava/lang/Object;".to_owned()));
+            }
         } else {
             // The local of the spread array is numbered before the value's own locals (derived from kotlinc
             // output: `count(*list.map { }.toTypedArray())` keeps slot 1 for the array).
@@ -31148,6 +31163,31 @@ fn statement_after<'a>(
                         // A lambda's box stored in an `Object` local is stored as it is (derived from kotlinc output,
                         // probe `s15u40e4a`: `val o: Any = it` is `aload_0; astore_1`).
                         Ok(push_lambda_box(code, value))
+                    } else if matches!(value, Expr::Call { function, .. } if matches!(function.return_type, Type::Param { .. }))
+                        && code
+                            .types
+                            .get(id)
+                            .and_then(|ty| descriptor(ty).ok())
+                            .as_deref()
+                            == Some(OBJECT_DESCRIPTOR)
+                    {
+                        // A generic call's erased result stored in an `Object` local gets no cast to its inferred type
+                        // (derived from kotlinc output, probe `a.kt` of row 15u49aabbaaab: `val first: Any? =
+                        // xs.filterIsInstance<String>().firstOrNull { .. }` is `aload 5; goto; aconst_null; astore_1`).
+                        let pushed = expression(code, facades, value)
+                            .and_then(|pushed| cast_erased_array_call(code, value, pushed));
+                        if pushed.is_ok()
+                            && let Some(last) = code
+                                .insns()
+                                .iter()
+                                .rposition(|insn| !matches!(insn, Insn::Label(_)))
+                            && matches!(&code.insns()[last], Insn::Type(op::CHECKCAST, _))
+                            && descriptor(&value.ty())
+                                .is_ok_and(|own| own.starts_with('L') && own != OBJECT_DESCRIPTOR)
+                        {
+                            code.insns.remove(last);
+                        }
+                        pushed
                     } else {
                         code.not_null_store = code
                             .types

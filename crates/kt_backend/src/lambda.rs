@@ -1233,7 +1233,8 @@ fn lambda_with<'a>(
             .map_or_else(|| "<this>".to_owned(), |name| format!("$this${name}"));
         let slot = body.anonymous_parameter(&receiver_name, &descriptor, start);
         body.receiver = Some(slot);
-        if descriptor.starts_with('L') && !code::is_nullable(receiver) {
+        // An array receiver (`Array<String>.() -> Int`, descriptor `[`) is a reference too (probe 15u48cabbabaa/rcv).
+        if descriptor.starts_with(['L', '[']) && !code::is_nullable(receiver) {
             body.insn(Insn::Var(op::ALOAD, i32::from(slot)));
             body.insn(Insn::Ldc(Constant::String(receiver_name.clone())));
             body.insn(Insn::Method(
