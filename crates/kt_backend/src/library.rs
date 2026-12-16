@@ -10315,6 +10315,20 @@ fn inline_lambda<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A top-level inlined lambda whose body returns from the enclosing function (`?: return null`) keeps its
+/// spilled values' slots after it (kotlinc keeps the `map` destination in its slot, so the next top-level
+/// spill starts above it, `getorelse15u48dca`): the spill base moves past them for the rest of the method.
+/// A body without such a return (`spill15g7b`) frees them. Only inside a library inline (`code.library_depth > 0`).
+// Derived from kotlinc output (`getorelse15u48dca`, `spill15g7b`); no upstream rule is cited.
+fn keep_top_level_spills(code: &mut Code<'_>, spills: &[(u16, Kind)], spilled_from: usize) {
+    if code.library_depth > 0 && code.returns_since(spilled_from) {
+        code.spill_depth += spills
+            .iter()
+            .map(|(_, kind)| if kind.wide() { 2 } else { 1 })
+            .sum::<u16>();
+    }
+}
+
 fn inline_lambda_body<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -10693,6 +10707,7 @@ fn inline_lambda_body<'a>(
     {
         code.line_forced(virt);
     }
+    let spilled_from = code.insn_count();
     for (at, (slot, kind)) in spills.iter().enumerate().rev() {
         if top_level {
             let index = code.insn_count();
@@ -11109,7 +11124,9 @@ fn inline_lambda_body<'a>(
         if !discarded_unit {
             let body_end = code.scope_body_end();
             code.close_lambda_scope(scope, body_end, parameter_start);
-            if !top_level && !placeholder && code.library_depth > 0 {
+            if top_level {
+                keep_top_level_spills(code, &spills, spilled_from);
+            } else if !placeholder && code.library_depth > 0 {
                 for (slot, kind) in &spills {
                     code.reserve_spilled(*slot, if kind.wide() { 2 } else { 1 });
                 }
@@ -11394,7 +11411,9 @@ fn inline_lambda_body<'a>(
             raw_line(code, line);
             code.insn(cast);
         }
-        if !top_level && !placeholder && code.library_depth > 0 {
+        if top_level {
+            keep_top_level_spills(code, &spills, spilled_from);
+        } else if !placeholder && code.library_depth > 0 {
             for (slot, kind) in &spills {
                 code.reserve_spilled(*slot, if kind.wide() { 2 } else { 1 });
             }
@@ -11717,6 +11736,9 @@ fn lambda_body_value<'a>(
             let wide_tail = discarded_tail
                 && matches!(value, Expr::IncDec { ty, .. } if matches!(crate::code::descriptor(ty).as_deref(), Ok("J" | "D")));
             block_statements(code, facades, rest)?;
+            // The last statement of the body follows an inline call (`it[0] = 0L; it[1] = seed` in `also`): the
+            // expansion reset the line, so the value's line is written again at its position.
+            let after_inline = std::mem::take(&mut code.after_inline_call) && !rest.is_empty();
             if wide_tail {
                 code.line(value.line());
                 code.inline_tail_increment = true;
@@ -11772,6 +11794,10 @@ fn lambda_body_value<'a>(
             // call's own entry; after a `val` it does not). Derived from kotlinc output, probes `p1` (A2, A4, A6 vs A5).
             if code.line_map.is_some() && matches!(rest.last(), Some(Statement::Expr(_))) {
                 code.line_again(value.line());
+            } else if after_inline {
+                // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
+                let mapped = code.map_line(value.line());
+                code.line_replace_here(mapped);
             } else {
                 code.line(value.line());
             }

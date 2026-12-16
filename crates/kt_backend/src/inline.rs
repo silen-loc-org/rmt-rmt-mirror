@@ -922,6 +922,20 @@ fn is_class_value(value: &Expr<'_>) -> bool {
     matches!(value, Expr::ClassLiteral { bound: None, .. })
 }
 
+/// The suffix of an inline lambda's marker, numbered once per lambda (`Code::lambda_markers`).
+fn lambda_marker(
+    code: &mut Code<'_>,
+    lambda_key: usize,
+    pending: &crate::code::PendingMarker,
+) -> String {
+    if let Some(suffix) = code.lambda_markers.get(&lambda_key) {
+        return suffix.clone();
+    }
+    let (suffix, _) = code.number_marker(pending);
+    code.lambda_markers.insert(lambda_key, suffix.clone());
+    suffix
+}
+
 /// A call of a lambda parameter of the inline function being expanded: the lambda's body in the
 /// caller's frame, with its marker local, and two `nop`s, the second on the line of the call.
 pub fn invoke_lambda<'a>(
@@ -952,18 +966,13 @@ pub fn invoke_lambda<'a>(
     }
     let call_virtual = code.map_line(invoke_line);
     let tail = std::mem::take(&mut code.lambda_tail);
-    // The marker is numbered before the arguments, which may call inline lambdas of their own. A lambda
-    // that the body calls twice keeps its marker's name in both copies, as the library path does.
+    // A lambda called in a method's top level takes its number after its arguments (below); one called in a loop or
+    // another lambda's body takes it before them, as `match(qr.range, by(o))` in `forEach` (`accepting15s8b`).
     let lambda_key = std::ptr::from_ref(lambda) as usize;
-    let marker_suffix = match code.lambda_markers.get(&lambda_key) {
-        Some(suffix) => suffix.clone(),
-        None => {
-            let (suffix, _) = code.number_marker(&pending);
-            code.lambda_markers.insert(lambda_key, suffix.clone());
-            suffix
-        }
-    };
-    let marker = format!("$i$a$-{}-{marker_suffix}", code.callee);
+    // The call is at the top level when the lambda was inlined at the top level and no lambda body or marker local
+    // encloses the call (`Code::pending_marker`); the callee's own frame does not count.
+    let call_top = pending.top && code.marker_scope.is_empty() && code.marker_local.is_none();
+    let early_suffix = (!call_top).then(|| lambda_marker(code, lambda_key, &pending));
     // The arguments are read in the inline function's frame, and stored in the lambda's parameters' slots
     // before the lambda's marker, as kotlinc stores them.
     let mut stored_arguments: Vec<(LocalId, String, u16, usize)> = Vec::new();
@@ -1101,6 +1110,14 @@ pub fn invoke_lambda<'a>(
     // does, so the spill takes no slot while the body's locals are numbered.
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/FixStackMethodTransformer.kt:transform
     let below = code.operands.clone();
+    // The marker of a top-level call is numbered after the arguments, so that an inline lambda among them
+    // (`g(f(x))`: `f` is `$1`, `g` is `$2`) takes its number first (derived from kotlinc output, probe `p1`).
+    // A lambda that the body calls twice keeps its marker's name in both copies, as the library path does.
+    let marker_suffix = match early_suffix {
+        Some(suffix) => suffix,
+        None => lambda_marker(code, lambda_key, &pending),
+    };
+    let marker = format!("$i$a$-{}-{marker_suffix}", code.callee);
     // The marker's slot comes before the spill slots, which are numbered from the bottom of the stack up
     // and stored from the top (derived from kotlinc output: `whensubj15s1`: marker 23, `match` 24, `r` 25).
     let slot = code.marker_temporary();

@@ -3668,6 +3668,13 @@ impl<'a> Code<'a> {
     }
 
     /// The number of instructions so far, which names the place of the next one.
+    /// Whether an instruction from `start` on returns from the method (`areturn`, `ireturn`, `return`).
+    pub fn returns_since(&self, start: usize) -> bool {
+        self.insns[start.min(self.insns.len())..]
+            .iter()
+            .any(|insn| matches!(insn, Insn::Op(op::IRETURN..=op::RETURN)))
+    }
+
     pub fn insn_count(&self) -> usize {
         self.insns.len()
     }
@@ -4058,7 +4065,9 @@ impl<'a> Code<'a> {
                 .filter(|node| gaps.contains_key(&(node.index, node.start)))
                 .count();
             let user = batch.iter().all(|node| !node.name.contains('$'));
-            if split >= 2 && user {
+            // One split scope is written together too: `left` and `e` of `attempt` in the sweep `a06` (row 15u47caa,
+            // derived from kotlinc output, fixture `lvtorder15u47caa`).
+            if split >= 1 && user {
                 for flag in &mut contiguous[from.min(closed.len())..to.min(closed.len())] {
                     *flag = true;
                 }
