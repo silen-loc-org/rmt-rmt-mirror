@@ -222,9 +222,10 @@ fn expand_with<'a>(
             // A receiver of a type parameter is stored as its erasure: `$this$idt$iv` is `Ljava/lang/Object;`
             // for `fun <T> T.idt()` on a `List`, where the caller's class would be wrong (derived from kotlinc
             // output, probe `y8`; row 15u21a4).
+            // A receiver declared as `Any?` (`fun Any?.isOf()`) is kept as `Object` too: kotlinc's local is the
+            // declared receiver type, not the argument's (`$this$isOf$iv` in sweep `s15u48c`).
             if extension
-                && let Some(declared @ kt_front::types::Type::Param { .. }) =
-                    callee.receiver.as_ref()
+                && let Some(declared) = callee.receiver.as_ref()
                 && code::descriptor(declared).is_ok_and(|wanted| wanted == "Ljava/lang/Object;")
                 && descriptor.starts_with('L')
             {
@@ -1267,6 +1268,16 @@ pub fn invoke_lambda<'a>(
         code.inline_receivers.remove(&lambda.key);
     }
     if value != "V" {
+        // A value lambda whose last expression is an inline call (`"abc".uppercase()`) ends with a `nop` on its
+        // end line, before the value is stored or passed on (derived from kotlinc output, sweep `a21`: `withLogger`
+        // `log(action())` writes `line 7; nop; astore_1`; probe `v1`, `show2 { "q".uppercase() }`).
+        let value_ends_inline = inline_tail(&lambda.body).is_some_and(
+            |tail| matches!(tail, Expr::Call { function, .. } if function.flags.inline),
+        );
+        if !returned_to && value_ends_inline && !copied {
+            code.line_forced(end_virt.unwrap_or(lambda_end));
+            code.op(op::NOP);
+        }
         let middle = code.here();
         code.close_scope(scope, middle);
         // The call's line is written after the spilled values are reloaded, as kotlinc has it.

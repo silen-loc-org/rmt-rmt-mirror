@@ -9879,6 +9879,47 @@ fn expression_inner<'a>(
                     "`!!` of a platform value read as a primitive is not lowered yet (row 15r35aq17a)".to_owned(),
                 );
             }
+            // The erased `R` of an inline call (`counts.values.maxByOrNull { it }!!` over `Int`) is cast to its wrapper
+            // by the expansion's result cast. kotlinc checks the erased value and reads it with `checkcast Number;
+            // intValue`, so the cast is dropped here and the value is read as `Object` (derived from kotlinc output,
+            // probe p2 of row 15u48a, fixture `maxval15u48ab`: `dup; checkNotNull; checkcast Number; intValue`).
+            let erased_cast = code.insns().iter().rposition(|insn| !matches!(insn, Insn::Label(_)));
+            if let (Expr::Call { function, .. }, Some(at)) = (operand.as_ref(), erased_cast)
+                && matches!(function.return_type, Type::Param { .. })
+                && function.name == "maxByOrNull"
+                && matches!(&code.insns()[at], Insn::Type(op::CHECKCAST, class) if class == "java/lang/Integer")
+                && descriptor(&expr.ty()).is_ok_and(|wanted| wanted == "I")
+            {
+                // The line marks at the cast (the labels around it) move to the read's end, after `intValue`.
+                let mut marks: Vec<usize> = Vec::new();
+                let mut before = at;
+                while before > 0 && let Insn::Label(id) = code.insns()[before - 1] {
+                    marks.push(id);
+                    before -= 1;
+                }
+                let mut after = at + 1;
+                while after < code.insns().len() && let Insn::Label(id) = code.insns()[after] {
+                    marks.push(id);
+                    after += 1;
+                }
+                code.insns.remove(at);
+                code.op(op::DUP);
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    "kotlin/jvm/internal/Intrinsics".to_owned(),
+                    "checkNotNull".to_owned(),
+                    "(Ljava/lang/Object;)V".to_owned(),
+                    false,
+                ));
+                let read = crate::lambda::unbox_result(code, "I")?;
+                let end = code.here();
+                for (label, _) in code.lines.iter_mut() {
+                    if marks.contains(label) {
+                        *label = end;
+                    }
+                }
+                return Ok(read);
+            }
             // An operand already read as a primitive (an `Int?` local smart cast to `Int` after
             // `y = 4`) is not null: kotlinc writes no check there (derived from kotlinc output of
             // `var y: Int? = null; y = 4; run { println(y!! + 1) }`, sweep `s15u12c`; kotlinc reads it

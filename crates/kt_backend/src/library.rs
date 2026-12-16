@@ -2313,17 +2313,17 @@ fn is_array_literal(value: &Expr<'_>) -> bool {
             && matches!(args.as_slice(), [Argument::Vararg(..)]))
 }
 
-/// Whether an argument is a `Long` range test (`id.toLong() in 0..MASK`): its temporary for the tested value
-/// is taken in the first free slot of the call's entry, before the body's frame (`require`'s message and
-/// marker come after it). Derived from kotlinc output (probe `q1`, `Q1Kt.f`: `lstore_1`, then `$i$f$require`
-/// at 2, where rmt had `lstore_3`).
+/// Whether an argument is a `Long` or `Int` range test (`id.toLong() in 0..MASK`, `month in 1..12`): its temporary
+/// for the tested value is taken in the first free slot of the call's entry, before the body's frame (`require`'s
+/// message and marker come after it). Derived from kotlinc output (probe `q1`, `Q1Kt.f`: `lstore_1`, then `$i$f$require`
+/// at 2, where rmt had `lstore_3`; fixture `chk15u48dd`, `Date.<init>`: `istore 4` for the month, marker at 5).
 fn is_long_range_in(value: &Expr<'_>) -> bool {
     matches!(value, Expr::Call { function, dispatch: Some(range), args, in_operator: true, .. }
         if function.name == "contains"
             && matches!(args.as_slice(), [Argument::Value(_)])
             && matches!(&**range, Expr::Call { function: range_fn, .. }
                 if range_fn.name == "rangeTo")
-            && code::descriptor(&range.ty()).is_ok_and(|d| d == "Lkotlin/ranges/LongRange;"))
+            && code::descriptor(&range.ty()).is_ok_and(|d| d == "Lkotlin/ranges/LongRange;" || d == "Lkotlin/ranges/IntRange;"))
 }
 
 /// The first slot that the body of a method loads, after its parameter checks.
