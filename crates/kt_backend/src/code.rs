@@ -14703,7 +14703,12 @@ fn is_array_of<'a>(
         other => other.clone(),
     };
     let array = format!("[{}", crate::lambda::boxed(&descriptor(&element)?));
-    expression(code, facades, receiver)?;
+    let pushed = expression(code, facades, receiver)?;
+    // An array of arrays (`Array<IntArray>`, `[[I`) is read as `Object[]` first, as the `size` of one is
+    // (`checkcast [Ljava/lang/Object;`; derived from kotlinc output, probe 15u48cab: `aload_0; checkcast [Object; instanceof [Integer`).
+    if pushed.starts_with("[[") {
+        code.insn(Insn::Type(op::CHECKCAST, "[Ljava/lang/Object;".to_owned()));
+    }
     code.insn(Insn::Type(op::INSTANCEOF, array));
     Ok("Z".to_owned())
 }
@@ -30886,6 +30891,25 @@ fn statement_after<'a>(
             let checked_copy = matches!(value, Expr::GetLocal { id: source, .. }
                 if matches!(code.types.get(id), Some(Type::Flexible(..)))
                     && code.slots.get(source).is_some_and(|(slot, _)| code.checked_platform_slots.contains(&i32::from(*slot))));
+            // An inline call that returns a platform `String` (`val r = with(StringBuilder()) { toString() }`, `val r = run
+            // { .. }`) is checked under its text, and its local keeps the platform type. Derived from kotlinc output (probes
+            // `p3`, `pa`, `pc` of row 15u49dd: `dup; ldc "with(...)"; checkNotNullExpressionValue; astore_0`). A platform
+            // `StringBuilder` result of `with` (`append` as the last call) is not checked by kotlinc, so only `String` is.
+            let inline_platform = matches!(value, Expr::Call { function, .. }
+                    if function.flags.inline && function.flags.body_class.is_some())
+                && matches!(value.ty(), Type::Flexible(..))
+                && matches!(code.types.get(id), Some(Type::Flexible(lower, _))
+                    if matches!(lower.as_ref(), Type::Class { nullable: false, .. })
+                        && descriptor(lower).is_ok_and(|d| d == "Ljava/lang/String;"));
+            // kotlinc's IR holds the platform value in a temporary declared before the initializer (`irLetS`, as
+            // `reserve_platform_check`), so the call's own temporaries come after it. Derived from kotlinc output with
+            // `-Xno-optimize` (row 15u49daaa): `astore_1; aload_1; ldc "with(...)"; checkNotNullExpressionValue; aload_1;
+            // checkcast String; astore_0` after `with`'s receiver in slot 2. The temporary is freed once checked.
+            let inline_check_slots = inline_platform.then(|| {
+                let saved = code.save_slots();
+                code.temporary(OBJECT_DESCRIPTOR);
+                saved
+            });
             let mut pushed = match value {
                 Expr::Try {
                     body,
@@ -31036,16 +31060,6 @@ fn statement_after<'a>(
                 .get(id)
                 .and_then(|ty| descriptor(ty).ok())
                 .is_some_and(|d| d.starts_with('L') || d.starts_with('['));
-            // An inline call that returns a platform `String` (`val r = with(StringBuilder()) { toString() }`, `val r = run
-            // { .. }`) is checked under its text, and its local keeps the platform type. Derived from kotlinc output (probes
-            // `p3`, `pa`, `pc` of row 15u49dd: `dup; ldc "with(...)"; checkNotNullExpressionValue; astore_0`). A platform
-            // `StringBuilder` result of `with` (`append` as the last call) is not checked by kotlinc, so only `String` is.
-            let inline_platform = matches!(value, Expr::Call { function, .. }
-                    if function.flags.inline && function.flags.body_class.is_some())
-                && matches!(value.ty(), Type::Flexible(..))
-                && matches!(code.types.get(id), Some(Type::Flexible(lower, _))
-                    if matches!(lower.as_ref(), Type::Class { nullable: false, .. })
-                        && descriptor(lower).is_ok_and(|d| d == "Ljava/lang/String;"));
             if (enhanced_value
                 || generic_member
                 || java_call
@@ -31075,6 +31089,9 @@ fn statement_after<'a>(
                     "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
                     false,
                 ));
+            }
+            if let Some(saved) = inline_check_slots {
+                code.free_temporaries(saved);
             }
             if is_java_to_string(value) && pushed.starts_with('L') {
                 code.op(op::DUP);
