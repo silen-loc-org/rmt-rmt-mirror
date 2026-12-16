@@ -873,6 +873,9 @@ pub struct Code<'a> {
     /// The `vararg` array of the value being evaluated keeps its slot (the first argument of an
     /// `@InlineOnly` function).
     pub(crate) keep_vararg_array: bool,
+    /// Set by `argument` for a `vararg` argument of a call, read by `vararg_array`: the array is cast to its erasure,
+    /// `Object[]`, when its elements are arrays and the parameter's element is generic.
+    pub(crate) vararg_argument: bool,
     /// The marker suffix of each lambda inlined so far, by the lambda's address.
     pub(crate) lambda_markers: HashMap<usize, String>,
     /// The slot of each library-inlined lambda's marker by the lambda's address, from its first copy.
@@ -18462,6 +18465,7 @@ pub fn push_argument<'a>(
             return Ok(true);
         }
         Argument::Vararg(elements, element) => {
+            code.vararg_argument = true;
             vararg_array(code, facades, function, elements, element.as_ref())?;
             return Ok(false);
         }
@@ -19556,6 +19560,7 @@ pub(crate) fn vararg_array<'a>(
     elements: &[(bool, Expr<'a>)],
     inferred: Option<&Type>,
 ) -> Result<(), String> {
+    let as_argument = std::mem::take(&mut code.vararg_argument);
     let mut flat = Vec::with_capacity(elements.len());
     flatten_array_of_spreads(elements, &mut flat);
     let elements = flat.as_slice();
@@ -19782,6 +19787,13 @@ pub(crate) fn vararg_array<'a>(
         code.line(vararg_line);
     }
     code.load(&array, slot);
+    // An array of arrays passed as a generic `vararg` (`listOf(arrayOf("x"), arrayOf("y", "z"))`) is cast to its
+    // erasure, `Object[]`, before the call; an array of references (`listOf("x", "y")`) is not. `arrayOf` itself
+    // is not a call with an argument, so it gets no cast. Derived from kotlinc output (probe `p2`, sweep `s15u48cabb`
+    // row 15u48cabba), upstream path not checked.
+    if as_argument && element_descriptor.starts_with('[') && matches!(element, Type::Param { .. }) {
+        code.insn(Insn::Type(op::CHECKCAST, "[Ljava/lang/Object;".to_owned()));
+    }
     Ok(())
 }
 
@@ -24468,10 +24480,12 @@ fn try_expression_lowered<'a>(
     // so kotlinc's `removeUnusedLocalVariables` drops the temporary: its slot goes to the finally's temporaries
     // and to the catch parameters after it (derived from kotlinc output, row 15u49db, probe `a`: `astore_2` for
     // the finally's exception where the value temporary of `try { error("inner") } finally { .. }` had been slot 2).
+    // A `throw` body (not an inline call) frees it too, inside an inline lambda: `runCatching { try { throw e }
+    // finally { .. } }` has the handler's exception in slot 2 (derived from kotlinc output, row 15u49dbab,
+    // probe `p4`, fixture `tryfinrun15u49dbab`).
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/common/Util.kt (removeUnusedLocalVariables)
     if let Some(slot) = value_slot.filter(|slot| {
-        inline_body
-            && !code.marker_scope.is_empty()
+        !code.marker_scope.is_empty()
             && is_nothing(&body.ty())
             && code.next_slot() == slot + width("Ljava/lang/Void;")
     }) {
