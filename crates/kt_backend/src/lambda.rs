@@ -284,6 +284,7 @@ pub fn box_value<'a>(code: &mut Code<'a>, descriptor: &str) -> String {
         && !code.in_reference
         && !code.inside_condition
         && code.expansion_inline_only;
+    let expansion_before = code.line_expansion_before.take();
     code.insn(Insn::Method(
         op::INVOKESTATIC,
         owner.to_owned(),
@@ -295,7 +296,7 @@ pub fn box_value<'a>(code: &mut Code<'a>, descriptor: &str) -> String {
     // `valueOf` (derived from kotlinc output: `s?.isEmpty()` has no line at its `valueOf`, `s.isEmpty()`
     // has its line at the `areturn`).
     if line_expanded {
-        code.move_line_after_box();
+        code.move_line_after_box(expansion_before);
     }
     boxed(descriptor)
 }

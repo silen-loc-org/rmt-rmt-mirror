@@ -3127,6 +3127,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             name: property.name.clone(),
                             ty: value_type.clone(),
                             user: user_delegate,
+                            interface,
                             mutable: property.mutable,
                             index,
                         };
@@ -3865,6 +3866,23 @@ impl<'s, 'a> Checker<'s, 'a> {
     }
 
     /// A local that is read in place by kotlinc: a `val` or a parameter (a `var` is copied to a temporary).
+    /// A `var` of a companion that has no setter method to take a receiver: a `@JvmField` one (a static field of the
+    /// outer class), or one with a `private set` and no setter body.
+    fn companion_direct_store(&self, property: &crate::fir::PropertyTarget<'a>) -> bool {
+        let crate::fir::PropertyTarget::Property(symbol) = property else {
+            return false;
+        };
+        let in_companion = matches!(&symbol.owner, crate::symbols::Owner::Class(id)
+            if super::companion_of(self.session, id).is_some());
+        in_companion
+            && symbol.is_var
+            && (symbol.is_jvm_field
+                || symbol
+                    .declaration
+                    .and_then(|declaration| declaration.setter.as_ref())
+                    .is_some_and(|setter| setter.body.is_none() && setter.modifiers.has("private")))
+    }
+
     fn is_stable_local(&self, value: &Expr<'a>) -> bool {
         matches!(value, Expr::GetLocal { id, .. }
             if matches!(self.locals[*id as usize].kind, LocalKind::Val | LocalKind::Parameter))
@@ -4023,6 +4041,23 @@ impl<'s, 'a> Checker<'s, 'a> {
             dispatch.as_ref(),
             Expr::GetProperty { .. } | Expr::Call { .. } | Expr::GetLocal { .. }
         );
+        // A `private set` (no body) or a `@JvmField` var of a companion has no setter method that takes the receiver,
+        // so the receiver is read once and kotlinc keeps no temporary for it (`make().n += 2` is `invokestatic make;
+        // invokevirtual getN; iconst_2; iadd; invokestatic access$setN$cp`; derived from kotlinc output, probe `a`;
+        // `make().raw += 2` in the companion is `invokestatic make; pop; getstatic raw; ...`, probe `b`). The set's
+        // dispatch is the same expression, evaluated by the backend's store.
+        if read && self.companion_direct_store(property) {
+            let combined =
+                self.operator_call(target_value.clone(), name, vec![value], None, line)?;
+            return Ok(Some(Expr::SetProperty {
+                property: property.clone(),
+                dispatch: Some(dispatch.clone()),
+                extension: None,
+                value: Box::new(combined),
+                line,
+                safe: false,
+            }));
+        }
         if !read || self.is_stable_local(dispatch) {
             return Ok(None);
         }

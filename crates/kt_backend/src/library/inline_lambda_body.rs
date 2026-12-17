@@ -638,8 +638,21 @@ pub(super) fn lambda_ends_with_nothing(lambda: &Lambda<'_>) -> bool {
 /// kotlinc writes the call's line again at the handler of the library's `try` (derived from kotlinc output,
 /// sweep `s15u22d`: `runCatching { error("no") }`, `line 2: 0` after the lambda's `line 2: 11`).
 pub(super) fn lambda_ends_with_throw(lambda: &Lambda<'_>) -> bool {
+    // A `Nothing` statement before the last one (`{ error("no"); 5 }`) makes the rest dead code, which kotlinc
+    // does not write: the lambda's end is unreachable, as after a `throw` (derived from kotlinc output,
+    // `runCatching { error("no"); 5 }`: `line 12: 0` after `line 12: 11`, offset 0).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:doInline (the call's
+    // end label and line are written unconditionally; the offset 0 is the label of unreachable code)
+    if let Expr::Block { statements, .. } = &*lambda.body
+        && statements[..statements.len().saturating_sub(1)]
+            .iter()
+            .any(|statement| matches!(statement, Statement::Expr(e) if code::is_nothing(&e.ty())))
+    {
+        return true;
+    }
+    // A non-local `return` ends the lambda too (`runCatching { return 3 }`: `line 17: 0` after `line 17: 7`, offset 0).
     let throws = |last: &Expr<'_>| {
-        matches!(last, Expr::Throw { .. })
+        matches!(last, Expr::Throw { .. } | Expr::Return { .. })
             || (matches!(last, Expr::Call { .. }) && code::is_nothing(&last.ty()))
     };
     // A `try` whose body ends in a throw (`try { error(..) } finally { .. }` as the lambda's last expression)

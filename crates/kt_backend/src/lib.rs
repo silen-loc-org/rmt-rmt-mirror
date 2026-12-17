@@ -230,34 +230,11 @@ fn compile_pass<'a>(
             if let Ok(class) = &mut lowered {
                 shared.finalize_lambda_lines(index, class);
             }
-            // An object whose `Delegates` property is copied into its static initializer leaves the copy's
-            // inlined lines out of its map (probes `c1` and `c3b`: the object's map keeps only its other
-            // inline calls, and has none when there are none; the copy keeps its own map).
-            // The companion of an interface keeps its copies in its own static initializer too (probe
-            // `ifacecompdeleg15r44a1a2c6`: kotlinc writes no SMAP for it, only the `Delegates` lines).
-            let static_copy = (checked.symbol.kind == kt_front::symbols::ClassKind::Object
-                || (checked.symbol.kind == kt_front::symbols::ClassKind::Companion
-                    && checked
-                        .symbol
-                        .id
-                        .internal_name()
-                        .rsplit_once('$')
-                        .is_some_and(|(outer, _)| shared.is_interface(outer))))
-                && checked.property_initializers.iter().any(|initialized| {
-                    initialized
-                        .delegate_accessors
-                        .as_ref()
-                        .is_some_and(|accessors| accessors.interface)
-                });
+            // An object's or an interface companion's `Delegates` copy in its static initializer leaves its inlined
+            // lines out of the map, as the file facade's does (`InlineRange::copy`; probes `c1`, `c3b`, `ifacecompdeleg15r44a1a2c6`,
+            // and `ph`: the object's map keeps its local `Delegates` expansions only).
             let smap = lowered.as_ref().ok().and_then(|class| {
-                source_map(
-                    &shared,
-                    index,
-                    &class.name,
-                    &source_file,
-                    file.lines,
-                    static_copy.then_some("kotlin/properties/Delegates"),
-                )
+                source_map(&shared, index, &class.name, &source_file, file.lines)
             });
             shared.end_body(index, stash);
             let mut class = lowered?;
@@ -385,7 +362,7 @@ fn compile_pass<'a>(
                 .ok()
                 .and_then(|opt| opt.as_ref())
                 .and_then(|impls| {
-                    source_map(&shared, index, &impls.name, &source_file, file.lines, None)
+                    source_map(&shared, index, &impls.name, &source_file, file.lines)
                 });
             shared.end_body(index, impls_stash);
             if let Some(mut impls) = impls_result? {
@@ -491,7 +468,7 @@ fn compile_pass<'a>(
         shared.finalize_lambda_lines(index, &mut class);
         // A file facade's `Delegates` copy in its static initializer leaves no ranges in the map (probe `d1`, as for
         // an object, probe `c1`): `source_map` drops them (`InlineRange::copy`).
-        let smap = source_map(&shared, index, &facade, &source_file, file.lines, None);
+        let smap = source_map(&shared, index, &facade, &source_file, file.lines);
         attach_source_map(&mut class, smap);
         outputs.push(Output {
             path: format!("{facade}.class"),
@@ -635,10 +612,9 @@ fn attach_source_map(class: &mut kt_asm::tree::ClassNode, smap: Option<String>) 
 /// The source map of a file's inlined code, which `SourceDebugExtension` holds: the lines of each
 /// inline function body (`Kotlin` stratum) and the call lines that they are inlined at
 /// (`KotlinDebug`), with the virtual lines that they map to. None when nothing is inlined.
-/// `omit` names a library facade whose inlined lines are left out of the map (an object's copied `Delegates`
-/// property), and its source file is dropped from the list; the other files are renumbered from `+ 2`.
-/// The expansions of a file facade's static copy of a `Delegates` property are left out too, and so is a
-/// source file that only they use (derived from kotlinc output, probe `pe`: a file with a local
+/// The expansions of a static copy of a `Delegates` property (`InlineRange::copy`: a file facade's, an object's,
+/// an interface companion's) are left out, and so is a source file that only they use; the other files are
+/// renumbered from `+ 2` (derived from kotlinc output, probe `pe`: a file with a local
 /// `Delegates.observable` keeps its SMAP, with the `Delegates.kt` section of the local only; probe `pg`
 /// with the copy alone has none).
 pub(crate) fn source_map(
@@ -647,7 +623,6 @@ pub(crate) fn source_map(
     facade: &str,
     source_file: &str,
     lines: u32,
-    omit: Option<&str>,
 ) -> Option<String> {
     let ranges = shared.ranges(file);
     let mut ids: Vec<Option<u32>> = Vec::new();
@@ -657,7 +632,7 @@ pub(crate) fn source_map(
         let id = index as u32 + 2;
         let copied_only = ranges.iter().any(|range| range.copy && range.file == id)
             && !ranges.iter().any(|range| !range.copy && range.file == id);
-        if omit == Some(library_facade.as_str()) || copied_only {
+        if copied_only {
             ids.push(None);
             continue;
         }
@@ -665,7 +640,7 @@ pub(crate) fn source_map(
         ids.push(Some(next));
         next += 1;
     }
-    // The ranges of an omitted file are dropped; the others take their renumbered file.
+    // The ranges of a copy are dropped; the others take their renumbered file.
     let mut mapped: Vec<module::InlineRange> = ranges
         .into_iter()
         .filter(|range| !range.copy)

@@ -348,7 +348,6 @@ pub(super) fn build_lambda_class<'a>(
         &source_name,
         &facades.file_name(body_file),
         facades.line_count(body_file),
-        None,
     );
     facades.end_body(body_file, stash);
     let (mut invoke, mut methods, reified, reified_enum) = lowered?;

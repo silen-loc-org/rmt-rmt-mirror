@@ -327,6 +327,68 @@ fn property_reference_must_fit_the_expected_return_type() {
 }
 
 #[test]
+fn interface_companion_jvm_field_must_be_public_final_val() {
+    let Some(classpath) = classpath() else {
+        eprintln!("skipped: no standard library or JDK found");
+        return;
+    };
+    // kotlinc 2.4.21 on the probes of row 15r44a5g1a (`main.kt:3:9: error: ...` on the `@JvmField` line):
+    // a `@JvmField var` (probe `b`), a `@JvmField val` beside a plain `val` (probe `c`), and a `private`
+    // `@JvmField val` (probe `d`: `jvmField has no effect on a private property`).
+    let cases = [
+        (
+            "interface I {\n    companion object {\n        @JvmField\n        var x = 1\n    }\n}\n\
+             fun main() {\n    println(I.x)\n}\n",
+            vec![(
+                3,
+                "jvmField could be applied only if all interface companion properties are 'public final val' with '@JvmField' annotation",
+            )],
+        ),
+        (
+            "interface I {\n    companion object {\n        @JvmField\n        val x = 1\n        val y = 2\n    }\n}\n\
+             fun main() {\n    println(I.x)\n}\n",
+            vec![(
+                3,
+                "jvmField could be applied only if all interface companion properties are 'public final val' with '@JvmField' annotation",
+            )],
+        ),
+        (
+            "interface I {\n    companion object {\n        @JvmField\n        private val x = 1\n    }\n}\n\
+             fun main() {\n    println(1)\n}\n",
+            vec![(3, "jvmField has no effect on a private property")],
+        ),
+    ];
+    for (source, expected) in cases {
+        let rejected = files(&[source]);
+        let module = SourceModule::new(&rejected);
+        let session = crate::Session::new(&module, &classpath);
+        let result = crate::check::check_module(&session).expect("checks");
+        let errors: Vec<(u32, &str)> = result
+            .errors
+            .iter()
+            .flatten()
+            .map(|e| (e.line, e.message.as_str()))
+            .collect();
+        assert_eq!(errors, expected, "{source}");
+    }
+    // kotlinc accepts `@JvmField val`s only (probe `a`), and a plain `var` with no `@JvmField` (the fixture
+    // `ifacerecv15r44a5g1`), and a companion's `fun` beside them (probe `h`).
+    let accepted = files(&[
+        "interface I {\n    companion object {\n        @JvmField\n        val x = 1\n        @JvmField\n        val y = 2\n        fun f() = 2\n    }\n}\n\
+         interface J {\n    companion object {\n        var n = 0\n    }\n}\n\
+         fun main() {\n    println(I.x + I.y + I.f() + J.n)\n}\n",
+    ]);
+    let module = SourceModule::new(&accepted);
+    let session = crate::Session::new(&module, &classpath);
+    let result = crate::check::check_module(&session).expect("checks");
+    assert!(
+        result.errors.iter().all(|e| e.is_empty()),
+        "{:#?}",
+        result.errors
+    );
+}
+
+#[test]
 fn function_reference_must_fit_the_expected_return_type() {
     let Some(classpath) = classpath() else {
         eprintln!("skipped: no standard library or JDK found");

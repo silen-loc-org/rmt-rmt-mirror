@@ -5015,8 +5015,10 @@ pub(super) fn expand_call<'a>(
             // before the unboxing, only the next one after it (derived from kotlinc output, fixture `inlslots15u13a`).
             code.line_after_expansion = true;
         } else {
+            let before = code.last_line_label();
             code.line(call_line);
             code.line_after_expansion = true;
+            code.line_expansion_before = before;
         }
     }
     // The expansion's slots are free again once its value is on the stack, as kotlinc frees them.

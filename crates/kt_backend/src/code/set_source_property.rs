@@ -2090,7 +2090,11 @@ pub(super) fn set_source_property<'a>(
         let field_store = code.owner == outer || is_jvm_field(symbol);
         // Inside the companion the receiver is not loaded (`getstatic`/`putstatic` alone, probe `p16`).
         let in_companion = code.this_class.as_deref() == Some(owner_name.as_str());
-        if is_jvm_field(symbol) && code.owner != outer && !in_companion {
+        // A value receiver (a call or a property read, `make().raw += 2`) is evaluated and popped first from any code,
+        // the outer class's and the companion's included (derived from kotlinc output, probes `b` and `e`: `make();
+        // pop; getstatic raw; iconst_2; iadd; putstatic raw`).
+        let value_receiver = matches!(receiver, Expr::Call { .. } | Expr::GetProperty { .. });
+        if is_jvm_field(symbol) && (code.owner != outer && !in_companion || value_receiver) {
             expression(code, facades, receiver)?;
             code.op(op::POP);
         }

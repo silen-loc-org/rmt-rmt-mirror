@@ -1180,9 +1180,43 @@ impl<'a> Code<'a> {
         &mut self.lines
     }
 
+    /// Whether the last instruction (a boxing's `valueOf`) is after a branch join: a jump targets a label right
+    /// before it.
+    fn box_at_join(&self) -> bool {
+        let labels: Vec<usize> = self
+            .insns
+            .iter()
+            .rev()
+            .skip(1)
+            .take_while(|insn| matches!(insn, Insn::Label(_)))
+            .filter_map(|insn| match insn {
+                Insn::Label(label) => Some(*label),
+                _ => None,
+            })
+            .collect();
+        self.insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::Jump(_, target) if labels.contains(target)))
+    }
+
+    /// The label of the last line entry, if any.
+    pub(crate) fn last_line_label(&self) -> Option<usize> {
+        self.lines.last().map(|&(label, _)| label)
+    }
+
     /// Moves the last line entry past the instruction just written (a value's `valueOf` in `box_value`).
-    pub(crate) fn move_line_after_box(&mut self) {
+    /// `expansion_before` is the last entry's label before an expansion that armed the move. When the expansion wrote
+    /// no entry of its own and the boxing is at a branch join (a jump targets the labels before the `valueOf`), the
+    /// entry stays where it is: the `if`'s line at its test stays (derived from kotlinc output, probe `p3`:
+    /// `runCatching { if (c) 1 else error("no") }`, `line 1: 7` at the `if` test, the `valueOf` has none).
+    pub(crate) fn move_line_after_box(&mut self, expansion_before: Option<usize>) {
         if self.lines.is_empty() {
+            return;
+        }
+        if expansion_before.is_some()
+            && self.last_line_label() == expansion_before
+            && self.box_at_join()
+        {
             return;
         }
         // The line entry of a lambda's return `nop` (the `$i$a$` scope of the lambda ends after it) stays on the

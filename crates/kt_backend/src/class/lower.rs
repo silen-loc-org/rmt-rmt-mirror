@@ -1521,6 +1521,7 @@ pub fn class<'a>(
             facades,
             &checked.property_initializers,
             &checked.init_blocks,
+            &class_delegated_refs(checked)?,
         )?;
         let first_property = checked
             .property_initializers
@@ -1571,7 +1572,7 @@ pub fn class<'a>(
     // (derived from kotlinc output, fixture `jvmstaticdel15r44a5b1`).
     let mut companion_parts = match companion {
         Some(companion_checked) if !companion_field_init.is_empty() => {
-            let delegates = user_delegate_entries(&checked.property_initializers)?;
+            let delegates = class_delegated_refs(checked)?;
             Some(companion_statics(
                 checked,
                 companion_checked,
@@ -1770,18 +1771,25 @@ pub fn class<'a>(
     // `memberdeleg15u35a2b`: `K.$$delegatedProperties` is the class's first field).
     // A member's local user delegate shares the array with the class's delegated properties, in source order
     // (`class_delegated_refs`); an object or a class with a companion is not lowered yet (row 15u35a2bb).
+    // An object's member local of `Delegates.observable`/`vetoable` is lowered with its array (row 15u35a1baaa); a user
+    // class or `Map` delegate there is still refused, and so is any member local with a companion (not lowered yet).
     let local_user = checked.local_delegates.iter().any(|local| local.user);
-    if local_user && (!companion_field_init.is_empty() || object) {
+    // A member's `Delegates.observable`/`vetoable` local is lowered with a companion too (row 15u35a1baaaa, probe `pc2`).
+    let refused_local = checked
+        .local_delegates
+        .iter()
+        .any(|local| local.user && !local.interface);
+    if refused_local && (!companion_field_init.is_empty() || object) {
         return Err(format!(
             "class {name}: a member's local user delegate in an object or with a companion is not lowered yet (row 15u35a2bb)"
         ));
     }
     // With a companion, the array is built first in the outer class's `<clinit>`, before the companion
     // instance (derived from kotlinc output, probe `classcompdeleg15u41e`): one static initializer.
-    let companion_delegates: &[(String, String, bool)] = if companion_field_init.is_empty() {
-        &[]
+    let companion_delegates = if companion_field_init.is_empty() {
+        Vec::new()
     } else {
-        &user_delegates
+        class_delegated_refs(checked)?
     };
     if let Some((companion_name, field)) = companion_field_init.first() {
         match companion {
@@ -1797,7 +1805,7 @@ pub fn class<'a>(
                 companion_name,
                 field,
                 facades,
-                companion_delegates,
+                &companion_delegates,
             )),
         }
     }

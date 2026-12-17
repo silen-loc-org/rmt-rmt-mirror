@@ -213,6 +213,10 @@ pub struct Code<'a> {
     /// The name and the enclosing method of an inlined copy made in a property initializer, which has no
     /// function name: kotlinc names the copy `special` and encloses it in `<clinit>` or `<init>`.
     pub initializer_copy: Option<(String, String)>,
+    /// Whether the static initializer being lowered is an object's or an interface companion's: kotlinc writes no
+    /// `SourceDebugExtension` for the `Delegates` copy there, so its expansions are recorded as the copy's
+    /// (`Module::set_copying`; derived from kotlinc output, probe `ph`, and `ifacecompdeleg15r44a1a2c6`).
+    pub drops_static_copy: bool,
     /// The descriptor of the method being lowered, which a callable reference names as its
     /// enclosing method.
     pub function_descriptor: String,
@@ -419,6 +423,10 @@ pub struct Code<'a> {
     /// Set when the last line entry is the line an inline call's expansion ends on: a `checkcast` of
     /// its value that follows is still on the expansion's last line, before the entry.
     pub(crate) line_after_expansion: bool,
+    /// The label of the last line entry before the line that an `else`-branch expansion (`error("no")`) wrote, when
+    /// that expansion is the last one before a boxing: the boxing moves the line entry only when the expansion wrote
+    /// one of its own (`move_line_after_box`). Taken by `box_value`.
+    pub(crate) line_expansion_before: Option<usize>,
     /// The line entry that an inline call's coercion wrote, and the number of line entries, when a store of
     /// its spilled receiver follows: kotlinc writes the line at the `new` of the next inline call instead,
     /// after the store (derived from kotlinc output: `thenby15u33`, line 5 at the `new` of the second

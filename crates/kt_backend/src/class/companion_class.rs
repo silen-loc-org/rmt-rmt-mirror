@@ -673,7 +673,7 @@ pub(super) fn companion_statics<'a>(
     outer: &CheckedClass<'a>,
     companion: &CheckedClass<'a>,
     facades: &Module<'a>,
-    delegates: &[(String, String, bool)],
+    delegates: &[DelegatedRef],
 ) -> Result<(Vec<FieldNode>, Vec<MethodNode>, MethodNode), String> {
     let name = outer.symbol.id.internal_name();
     let companion_name = companion.symbol.id.internal_name();
@@ -685,14 +685,20 @@ pub(super) fn companion_statics<'a>(
     code.owner = name.clone();
     code.naming_owner = Some(companion_name.clone());
     code.static_initializer = true;
+    // With the outer class's `$$delegatedProperties` in its static initializer, kotlinc writes no source map range for
+    // the companion's `Delegates` copy there (derived from kotlinc output, probe `pc2` `a`, and `g`: an outer `Delegates`
+    // property alone does the same). Without an array, the copy keeps its ranges (`e`, `compdeleg15r44a1a2c2`).
+    code.drops_static_copy = !delegates.is_empty();
     // The initializers' inlined lines are mapped in the source map of the outer class's file.
     if let Origin::Source { file } = outer.symbol.origin {
         code.file = file;
     }
     let start = code.new_label();
     code.mark(start);
+    // The outer class's `$$delegatedProperties` holds its properties and its member functions' local delegates in
+    // source order (`class_delegated_refs`), as without a companion (probe `pc2`: `<v#0>` of `y`, in `C`).
     if !delegates.is_empty() {
-        emit_delegated_properties(&mut code, &name, delegates);
+        emit_delegated_refs(&mut code, &name, delegates);
     }
     facades.request_member(&companion_name, crate::access::Synthetic::CompanionMarker);
     code.insn(Insn::Type(op::NEW, companion_name.clone()));
@@ -1095,6 +1101,8 @@ pub(super) fn companion_singleton_initializer<'a>(
     let mut code = Code::default();
     code.owner = companion.to_owned();
     code.function_descriptor = "()V".to_owned();
+    // The `Delegates` copies of this static initializer leave no ranges in the source map (`drops_static_copy`).
+    code.drops_static_copy = true;
     if let Origin::Source { file } = checked.symbol.origin {
         code.file = file;
     }
@@ -1164,13 +1172,13 @@ pub(super) fn companion_initializer(
     companion: &str,
     field: &str,
     facades: &Module<'_>,
-    delegates: &[(String, String, bool)],
+    delegates: &[DelegatedRef],
 ) -> MethodNode {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
     if !delegates.is_empty() {
-        emit_delegated_properties(&mut code, outer, delegates);
+        emit_delegated_refs(&mut code, outer, delegates);
     }
     facades.request_member(companion, crate::access::Synthetic::CompanionMarker);
     code.insn(Insn::Type(op::NEW, companion.to_owned()));
@@ -2345,7 +2353,9 @@ pub(super) fn companion_class<'a>(
             }
         }
     }
-    let delegates = user_delegate_entries(&checked.property_initializers)?;
+    // The companion's `$$delegatedProperties` holds its properties and its member functions' local delegates in source
+    // order (`class_delegated_refs`; derived from kotlinc output, probe `pc2` `d`: `z` of `g` is `<v#0>` in `C$Companion`).
+    let delegates = class_delegated_refs(checked)?;
     if !delegates.is_empty() {
         let delegated_properties = FieldNode {
             access: op::ACC_STATIC | op::ACC_FINAL | 0x1000,
@@ -2377,7 +2387,7 @@ pub(super) fn companion_class<'a>(
             }
         } else {
             fields.insert(0, delegated_properties);
-            methods.push(delegated_properties_initializer(&name, &delegates));
+            methods.push(delegated_refs_initializer(&name, &delegates));
         }
     }
     // The metadata names a nested class with a dot, such as `Counter.Companion`.
@@ -2431,7 +2441,13 @@ pub(super) fn companion_class<'a>(
         &[],
         facades.inner_outers(),
         0,
-        &[],
+        // The companion's member functions' local delegates (`class_local_variable`, as its outer class's), derived
+        // from kotlinc output (probe `pc2` `d`: `z` of `g` is in `C$Companion`'s metadata).
+        &checked
+            .local_delegates
+            .iter()
+            .map(crate::facade::local_delegate_signature)
+            .collect::<Result<Vec<_>, String>>()?,
     );
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,

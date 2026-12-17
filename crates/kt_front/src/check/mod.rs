@@ -12,6 +12,7 @@
 mod call;
 mod expr;
 pub mod infer;
+mod jvm_field;
 pub mod lookup;
 mod loop_assigns;
 mod mapped;
@@ -291,6 +292,9 @@ pub struct LocalDelegate {
     /// The delegate is a user class (`by D()`), read through its `getValue` with the property reference in
     /// `$$delegatedProperties` (row 15u35a1), not through the `Lazy` of `lazy`.
     pub user: bool,
+    /// A `Delegates.observable`/`vetoable` delegate: its `ReadWriteProperty` is called, not a user class. Its reference
+    /// is still in `$$delegatedProperties`; an object's member local of it is lowered there (row 15u35a1baaa).
+    pub interface: bool,
     /// A `var`: its setter is written too, and its reference is a `MutablePropertyReference0Impl`.
     pub mutable: bool,
     /// The delegate's index in the class's `$$delegatedProperties`, for a member function's user delegate (row 15u35a2bb).
@@ -1269,6 +1273,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let Some(class) = self.session.class(id)? else {
             return Ok(0);
         };
+        self.check_interface_companion_jvm_fields(id, &class)?;
         let declaration: &'a ClassDeclaration = self.session.module.classes[id].declaration;
         let saved_tower = self.tower.clone();
         let saved_context = self.context.clone();

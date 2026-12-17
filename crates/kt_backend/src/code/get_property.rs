@@ -948,16 +948,32 @@ pub(super) fn increment_companion<'a>(
     // `g8`, `h1`, `h2`): `make().raw++` is `invokestatic make; pop; getstatic raw; istore; ...`. From outside the companion
     // or inside it, the value goes to a temporary that the accessors load (probes `g1`, `g3`: `invokestatic make;
     // astore; aload; getN; istore; aload; iload; iconst_1; iadd; setN`). Other shapes are not measured (row 15r44a5g1).
+    // Inside the companion, a `@JvmField` var and a companion of an interface are read and written directly, so the
+    // receiver is evaluated and popped first too (derived from kotlinc output, probes `b` and `c`: `make().raw++` in
+    // the companion is `invokestatic make; pop; getstatic raw; istore; ...; putstatic raw`, and so is `make().n++` in
+    // the companion of `interface I`, with `getstatic`/`putstatic` on `I$Companion`).
     let pop_first = value_receiver
         && (code.owner == outer && !interface_outer
-            || jvm_field && code.owner != outer && !in_companion);
-    let temp_receiver = value_receiver
+            || jvm_field && code.owner != outer && !in_companion
+            || (jvm_field || interface_outer) && in_companion
+            || through_accessors);
+    // A `private set` var inside the companion has no setter method: the receiver is read once, and the store
+    // (`access$setN$cp`) takes none. The postfix form therefore evaluates the receiver directly and keeps a gap slot
+    // for the temporary that kotlinc drops (`receiver_inline`). The prefix form stores it, because it reads again.
+    // Derived from kotlinc output (probes `a`, `d`, with `-Xno-optimize` for the slots: `make().n++` is
+    // `invokestatic make; astore_1; aload_1; getN; istore_2; aload_1; pop; iload_2; iconst_1; iadd; access$setN$cp`,
+    // which the optimizer reduces to `invokestatic make; getN; istore_1; ...` when slot 1 is unused).
+    let private_set = private_setter(symbol) && !has_custom_setter(symbol);
+    let receiver_inline = value_receiver
+        && private_set
         && !pop_first
-        && !direct
         && !through_accessors
         && !interface_outer
-        && !(private_setter(symbol) && !has_custom_setter(symbol));
-    if value_receiver && !pop_first && !temp_receiver {
+        && !prefix
+        && !tail;
+    let temp_receiver =
+        value_receiver && !pop_first && !direct && !through_accessors && !receiver_inline;
+    if value_receiver && !pop_first && !temp_receiver && !receiver_inline {
         return Err(refused("15r44a5g1"));
     }
     let delta: i32 = if function == "inc" { 1 } else { -1 };
@@ -967,8 +983,14 @@ pub(super) fn increment_companion<'a>(
         code.op(op::POP);
         // kotlinc keeps a slot for the receiver's temporary, unused, so the value's temporary is the next one
         // (derived from kotlinc output, probe `g2`: `make().raw++` in `main` stores its old value in `istore_1`).
-        let receiver_descriptor = self::descriptor(&receiver.ty())?;
-        let _receiver_slot = code.temporary(&receiver_descriptor);
+        // A private companion `var` read through its accessors has no field access that uses the slot, so it is a gap
+        // that `drop_unused_gaps` drops (probe `g`: `make().n++` is `invokestatic make; pop; access$getN$cp; istore_1`).
+        if through_accessors {
+            code.reserve_gap();
+        } else {
+            let receiver_descriptor = self::descriptor(&receiver.ty())?;
+            let _receiver_slot = code.temporary(&receiver_descriptor);
+        }
     }
     // The temporary of a value receiver is taken before the value's, and freed with it (as `increment_member`).
     let receiver_temp = if temp_receiver {
@@ -1037,7 +1059,6 @@ pub(super) fn increment_companion<'a>(
     // A `private set` has no setter method: the companion stores through the outer class's `access$setX$cp`
     // with no receiver (derived from kotlinc output, probe `a`: `p++` is `aload_0; getP; istore; iload; iconst_1;
     // iadd; invokestatic access$setP$cp`), while it reads with `getP`.
-    let private_set = private_setter(symbol) && !has_custom_setter(symbol);
     let write = |code: &mut Code<'a>, facades: &Module<'a>| {
         if direct {
             code.insn(Insn::Field(
@@ -1074,7 +1095,10 @@ pub(super) fn increment_companion<'a>(
         }
     };
     if prefix || tail {
-        load_receiver(code, facades)?;
+        // The store of a `private set` takes no receiver, so only the read loads it (the first load is for the store).
+        if !private_set {
+            load_receiver(code, facades)?;
+        }
         read(code, facades)?;
         add_increment(code, &descriptor, delta);
         write(code, facades);
@@ -1086,7 +1110,11 @@ pub(super) fn increment_companion<'a>(
         code.free_temporaries(saved);
         return Ok(descriptor);
     }
-    // The old value is kept in a temporary, which the increment reads back (as `increment_member`).
+    // The old value is kept in a temporary, which the increment reads back (as `increment_member`). A receiver
+    // that is read once keeps a gap slot first, which `drop_unused_gaps` drops when nothing uses it.
+    if receiver_inline {
+        code.reserve_gap();
+    }
     read(code, facades)?;
     let temporary = code.temporary(&descriptor);
     code.store(&descriptor, temporary);

@@ -585,30 +585,6 @@ pub(super) fn user_delegate_entries(
     Ok(entries)
 }
 
-pub(super) fn delegated_properties_initializer(
-    class: &str,
-    properties: &[(String, String, bool)],
-) -> MethodNode {
-    let mut code = Code::default();
-    emit_delegated_properties(&mut code, class, properties);
-    code.op(op::RETURN);
-    let end = code.new_label();
-    code.mark(end);
-    MethodNode {
-        access: op::ACC_STATIC,
-        name: "<clinit>".to_owned(),
-        descriptor: "()V".to_owned(),
-        signature: None,
-        exceptions: Vec::new(),
-        visible_annotations: Vec::new(),
-        invisible_annotations: Vec::new(),
-        visible_parameter_annotations: Vec::new(),
-        annotable_parameters: None,
-        invisible_parameter_annotations: Vec::new(),
-        code: Some(code.finish(end)),
-    }
-}
-
 /// The entries of a plain class's `$$delegatedProperties`, in one order: the class's user-delegated properties and
 /// its member functions' local user delegates, as they are declared (`index`). Derived from kotlinc output (probe
 /// `mixdeleg15u35a2bb`: `n` of `f`, `p`, `m` and `w` of `g`, `q` get `0`, `1`, `2`, `3`, `4` in source order; a `lazy`

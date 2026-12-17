@@ -34,17 +34,20 @@ pub(super) fn object_initializer<'a>(
     facades: &Module<'a>,
     initializers: &[kt_front::check::CheckedProperty<'a>],
     init_blocks: &[(u32, u32, kt_front::fir::Body<'a>)],
+    delegates: &[DelegatedRef],
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
     code.owner = class.to_owned();
     // The initializers' inlined lines are mapped in the source map of the class's file.
     code.file = file;
+    code.drops_static_copy = true;
     let start = code.new_label();
     code.mark(start);
-    // `$$delegatedProperties` is built first, before the instance (derived from kotlinc output: `Obj`).
-    let user_delegates = user_delegate_entries(initializers)?;
-    if !user_delegates.is_empty() {
-        emit_delegated_properties(&mut code, class, &user_delegates);
+    // `$$delegatedProperties` is built first, before the instance (derived from kotlinc output: `Obj`). It holds the
+    // object's delegated properties and its member functions' local user delegates, in source order (`class_delegated_refs`;
+    // derived from kotlinc output, probe `ph`: `o` is `0`, the local `y` of `f` is `1`).
+    if !delegates.is_empty() {
+        emit_delegated_refs(&mut code, class, delegates);
     }
     code.insn(Insn::Type(op::NEW, class.to_owned()));
     code.op(op::DUP);
@@ -79,7 +82,7 @@ pub(super) fn object_initializer<'a>(
     );
     facades.end_lambda_lines(file, lines, "<clinit>", "()V");
     initialized?;
-    if !user_delegates.is_empty() {
+    if !delegates.is_empty() {
         code.drop_all_lines();
     }
     code.op(op::RETURN);
@@ -511,7 +514,11 @@ pub(super) fn initialize_properties<'a>(
             } else {
                 code.enclosing_method.clone()
             };
+            // The copy's expansions are recorded as the copy's in an object's or an interface companion's static
+            // initializer, so the source map leaves them out (`Module::set_copying`; probe `ph`).
+            facades.set_copying(code.file, copy.is_some() && code.drops_static_copy);
             let pushed = code::expression(code, facades, delegate);
+            facades.set_copying(code.file, false);
             if let Some(copy) = copy {
                 code.initializer_copy = copy;
                 code.method_markers = saved_markers;
