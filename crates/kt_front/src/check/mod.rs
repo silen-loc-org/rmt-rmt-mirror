@@ -380,6 +380,10 @@ pub struct Checker<'s, 'a> {
     pub member_scope: Option<String>,
     /// While numbering local classes, how many lambda bodies enclose the expression being numbered.
     pub numbering_in_lambda: u32,
+    /// Per enclosing lambda body being numbered (innermost last), the next 0-based ordinal of a lambda in it, inline
+    /// ones included (`$this$main$lambda$0$1`: a receiver lambda after a `map` lambda in `main`'s lambda body).
+    /// Derived from kotlinc output: probes `q1` and `q3`.
+    pub lambda_body_ordinals: Vec<u32>,
     /// The getters of the local delegated properties checked so far, by the property's local: the getter
     /// function and the hidden `name$delegate` local it reads (row 15u35a).
     pub delegated_getters: HashMap<LocalId, (Rc<FunctionSymbol<'a>>, LocalId)>,
@@ -722,6 +726,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             name_path: Vec::new(),
             member_scope: None,
             numbering_in_lambda: 0,
+            lambda_body_ordinals: Vec::new(),
             delegated_getters: HashMap::new(),
             delegated_setters: HashMap::new(),
             local_delegates: Vec::new(),
@@ -754,6 +759,27 @@ impl<'s, 'a> Checker<'s, 'a> {
             integer_calls: std::collections::HashSet::new(),
             depth: 0,
         }
+    }
+
+    /// The number of the file's `$$delegatedProperties` entries declared before the current declaration, in source
+    /// order: the top-level `Delegates` properties (`lazy` has none) and the local user delegates, checked so far
+    /// (row 15u35a1ba). The next entry takes this index.
+    pub fn file_delegate_count_before(&self) -> usize {
+        self.properties
+            .iter()
+            .filter(|property| {
+                property.delegate.is_some()
+                    && property
+                        .delegate_accessors
+                        .as_ref()
+                        .is_some_and(|accessors| accessors.interface)
+            })
+            .count()
+            + self
+                .local_delegates
+                .iter()
+                .filter(|local| local.user)
+                .count()
     }
 
     pub fn error(&mut self, line: u32, message: impl Into<String>) {
@@ -1069,6 +1095,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                         let getter_field = self.last_getter_field.take();
                         let delegate = self.last_delegate.take();
                         let locals = self.locals.clone();
+                        let delegate_accessors = self.last_delegate_accessors.take();
+                        // A `Delegates` property's index in the file's `$$delegatedProperties`: the earlier `Delegates`
+                        // properties and the earlier local user delegates, in source order (row 15u35a1ba; derived from
+                        // kotlinc output, probes `pa`, `pb`).
+                        let delegate_index = self.file_delegate_count_before();
                         self.properties.push(CheckedProperty {
                             symbol,
                             line: property.line,
@@ -1078,8 +1109,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                             getter,
                             getter_field,
                             delegate,
-                            delegate_accessors: self.last_delegate_accessors.take(),
-                            delegate_index: 0,
+                            delegate_accessors,
+                            delegate_index,
                             setter: self.last_setter.take(),
                             locals,
                         });
@@ -2370,8 +2401,16 @@ impl<'s, 'a> Checker<'s, 'a> {
                     // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/ArrayConstructorLowering.kt:ArrayConstructorTransformer.visitConstructorCall
                     // The `init` of `IntArray(n) { .. }` is inlined into a loop, so it takes no ordinal
                     // (derived from kotlinc output: the `countWhere` lambdas after it are `$lambda$0`, row 15u44e).
-                    let lambda_ordinal = if std::mem::take(&mut self.array_init_lambda) {
+                    let array_init = std::mem::take(&mut self.array_init_lambda);
+                    let lambda_ordinal = if array_init {
                         None
+                    } else if self.numbering_in_lambda > 0 {
+                        // A lambda in a lambda body takes the body's next ordinal (its `$lambda$0$N` name is the
+                        // receiver local's, see `inline.rs`); the enclosing function's counter is not touched.
+                        self.lambda_body_ordinals.last_mut().map(|next| {
+                            *next += 1;
+                            *next - 1
+                        })
                     } else {
                         self.next_lambda_ordinal()
                     };
@@ -2385,7 +2424,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                     if local_number != 0 {
                         self.name_path.push(local_number.to_string());
                         self.numbering_in_lambda += 1;
+                        self.lambda_body_ordinals.push(0);
                         self.assign_numbers_expr(&mut cloned.body);
+                        self.lambda_body_ordinals.pop();
                         self.numbering_in_lambda -= 1;
                         self.name_path.pop();
                     }

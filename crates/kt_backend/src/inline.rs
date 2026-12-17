@@ -397,8 +397,33 @@ fn expand_with<'a>(
                     }
                     _ => descriptor,
                 };
-                let slot = code.temporary(&descriptor);
+                // A primitive given to a type parameter that the body only passes on as the receiver of its lambda
+                // (`withRecv(3) { this + 1 }`) is an `int` local: kotlinc's box at the store is removed by its
+                // `RedundantBoxingMethodTransformer`, and the copies read the `int` (probe `y`, row 15u21a5a).
+                let unboxed_primitive = if unboxed.is_none()
+                    && !noinline
+                    && matches!(&parameter.ty, Type::Param { .. })
+                    && receiver_only_use(&body.parameters, &body.body, args, index)
+                {
+                    code.drop_box()
+                } else {
+                    None
+                };
+                let wide_box = unboxed_primitive
+                    .as_deref()
+                    .is_some_and(|kind| kind == "J" || kind == "D");
+                let descriptor = unboxed_primitive.unwrap_or(descriptor);
+                // A wide primitive is boxed in kotlinc's one-slot local until the optimizer unboxes it, which widens
+                // the slot and moves the slots above it up (`wide_box_shift`): the slot is allocated one wide.
+                let slot = code.temporary(if wide_box {
+                    "Ljava/lang/Object;"
+                } else {
+                    &descriptor
+                });
                 code.store(&descriptor, slot);
+                if wide_box {
+                    code.wide_boxes.push(slot);
+                }
                 values.push((
                     *id,
                     slot,
@@ -1169,7 +1194,11 @@ pub fn invoke_lambda<'a>(
         // The number is the lambda's source-order ordinal in the function (`lambda_ordinal`, counted over every lambda
         // of it, `map`'s included: `$lambda$1` for the second lambda of `main`, whose marker is `$pct$2`); the marker's
         // number is the fallback.
+        // In a lambda's body (row 15u21a5), the lambda's method is `function_name` and the number is the lambda's
+        // ordinal in that body, inline lambdas included: `$this$main$lambda$0$0` (probe `q1`), `$this$main$lambda$0$1`
+        // after a `map` lambda (probe `q3`). Derived from kotlinc output.
         let ordinal = lambda.lambda_ordinal.or_else(|| {
+            (!code.is_lambda).then_some(())?;
             marker_suffix
                 .rsplit('$')
                 .next()
@@ -1178,7 +1207,16 @@ pub fn invoke_lambda<'a>(
                 .map(|number| number - 1)
         });
         match ordinal {
-            Some(ordinal) if code.lambda_scope.is_empty() && !code.is_lambda => {
+            Some(ordinal) if code.lambda_scope.is_empty() && code.is_lambda => {
+                let base = format!("{}${}", code.function_name, ordinal);
+                code.name_local(
+                    &format!("$this${}", base.replace('$', "_u24")),
+                    &descriptor,
+                    slot,
+                    start,
+                );
+            }
+            Some(ordinal) if code.lambda_scope.is_empty() => {
                 let base = format!("{}$lambda${}", code.function_name, ordinal);
                 code.name_local(
                     &format!("$this${}", base.replace('$', "_u24")),
@@ -1406,6 +1444,32 @@ fn returns_local(expr: &Expr<'_>, locals: &[LocalId]) -> bool {
         Expr::Block { .. } => inline_tail(expr).is_some_and(|tail| returns_local(tail, locals)),
         _ => false,
     }
+}
+
+/// Whether the value parameter `index` of an inline body is used only as the receiver of the lambda the body calls
+/// with it: `fun <T, R> withRecv(x: T, block: T.() -> R): R = x.block()`, the body is that one call, and the lambda
+/// argument is inlined. Derived from kotlinc output (probe `y`, row 15u21a5a).
+fn receiver_only_use(
+    parameters: &[LocalId],
+    body: &Expr<'_>,
+    args: &[Argument<'_>],
+    index: usize,
+) -> bool {
+    let Some(&param) = parameters.get(index) else {
+        return false;
+    };
+    if let Expr::Block { statements, .. } = body
+        && statements.len() != 1
+    {
+        return false;
+    }
+    matches!(inline_tail(body), Some(Expr::Call { function, dispatch: Some(dispatch), extension: Some(extension), args: call_args, .. })
+        if function.name == "invoke"
+            && call_args.is_empty()
+            && matches!(extension.as_ref(), Expr::GetLocal { id, .. } if *id == param)
+            && matches!(dispatch.as_ref(), Expr::GetLocal { id, .. }
+                if parameters.iter().zip(args).any(|(lambda, argument)| lambda == id
+                    && matches!(argument, Argument::Value(Expr::Lambda(_))))))
 }
 
 /// Whether the last expression of an inline body is a call of a lambda parameter.

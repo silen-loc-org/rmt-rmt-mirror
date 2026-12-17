@@ -3060,18 +3060,15 @@ impl<'s, 'a> Checker<'s, 'a> {
                             self.enclosing.as_ref().map(|enclosing| &enclosing.owner),
                             Some(crate::symbols::Owner::Class(_))
                         );
-                        let list = if member {
-                            &self.member_local_delegates
-                        } else {
-                            &self.local_delegates
-                        };
                         // A member function's user delegate takes the next index of the class's `$$delegatedProperties`,
                         // after the class's user-delegated properties and member locals before it in source order
                         // (row 15u35a2bb; derived from kotlinc output, probe `mixdeleg15u35a2bb`).
+                        // A file's local user delegate takes the next index of the file's `$$delegatedProperties`, after
+                        // the `Delegates` properties and the local user delegates before it in source order (row 15u35a1ba).
                         let index = if member {
                             self.class_user_delegates
                         } else {
-                            list.iter().filter(|local| local.user).count()
+                            self.file_delegate_count_before()
                         };
                         // A `val` `Map` delegate is a user delegate with no accessor: its reference is in
                         // `$$delegatedProperties`, and its getter reads the map (row 15u35a1a).
@@ -3215,13 +3212,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                 // A `val` initialized with `null` is known to be `null` after its store: kotlinc folds a
                 // `== null` test of it (`val h: Holder? = null; h == null` is `iconst_1`). Derived from
                 // kotlinc output (`meta15r42`); the local itself is still stored.
-                if matches!(
-                    value,
-                    Some(Expr::Const {
-                        value: Constant::Null,
-                        ..
-                    })
-                ) && matches!(self.locals[id as usize].kind, LocalKind::Val)
+                if value.as_ref().is_some_and(yields_null)
+                    && matches!(self.locals[id as usize].kind, LocalKind::Val)
                 {
                     self.locals[id as usize].known_null = Some(true);
                 }
@@ -5809,6 +5801,41 @@ fn safe_receiver_local(expr: &Expr<'_>) -> Option<LocalId> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// Whether a `val` initializer is `null` on every path: a `null` literal, an inline `run` or `let` (not a safe call)
+/// whose lambda ends in such an expression, or an `if` whose branches both are. kotlinc's nullability analysis
+/// follows the stored value through the inlined body, so `val h: String? = run { null }; h ?: "n"` is `ldc "n"`
+/// as after `= null` (derived from kotlinc output, probes `h`, `v1`, `v2`, `v5`, `v7` of row 15u35a5bb). The local
+/// is still stored.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/nullCheck/RedundantNullCheckMethodTransformer.kt:transformTrivialChecks
+fn yields_null(value: &Expr<'_>) -> bool {
+    match value {
+        Expr::Const {
+            value: Constant::Null,
+            ..
+        } => true,
+        Expr::Block { statements, .. } => {
+            matches!(statements.last(), Some(Statement::Expr(last)) if yields_null(last))
+        }
+        Expr::Call {
+            function,
+            args,
+            safe: false,
+            ..
+        } if function.flags.inline
+            && matches!(function.name.as_str(), "run" | "let")
+            && matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin") =>
+        {
+            matches!(args.as_slice(), [Argument::Value(Expr::Lambda(lambda))] if yields_null(&lambda.body))
+        }
+        Expr::If {
+            then,
+            otherwise: Some(otherwise),
+            ..
+        } => yields_null(then) && yields_null(otherwise),
+        _ => false,
     }
 }
 

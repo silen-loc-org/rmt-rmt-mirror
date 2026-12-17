@@ -988,13 +988,15 @@ pub(super) fn println<'a>(
     // `aload; getstatic; swap; println`, row 15u40k).
     // The extension receiver of a function is a parameter, so it is loaded after `System.out` too (derived from
     // kotlinc output, probe `f16` of row 15s4i16f: `getstatic; aload_0; invokevirtual`). Not in a lambda's body.
+    // The receiver of an inlined receiver lambda is a local of the lambda's body, even in a lambda (row 15u21a5: `println(this)`
+    // in a user inline body inside a lambda, probe `x`: `getstatic; aload_3; invokevirtual`, derived from kotlinc output).
     let receiver_parameter = matches!(
         value,
         Expr::This {
-            target: kt_front::fir::ThisTarget::Receiver(_),
+            target: kt_front::fir::ThisTarget::Receiver(key),
             ..
-        }
-    ) && !code.is_lambda;
+        } if !code.is_lambda || code.inline_receivers.contains_key(key)
+    );
     if (receiver_parameter
         || matches!(value, Expr::GetLocal { id, .. }
         if (code.slots.contains_key(id) || !code.captured_fields.contains_key(id))
@@ -1046,6 +1048,9 @@ pub(super) fn println<'a>(
     // A call result as the receiver takes no result temporary first: kotlinc's result takes the first slot the
     // receiver's temporaries free (`println(listOf(1, 2).let { it.size })`: the `listOf` vararg array `astore_0`,
     // the receiver `astore_1`, the `Int` `istore_0`; `println(with(listOf(1, 2)) { size })` alike; probes `q2c`, `q2d`).
+    // A property read as the receiver is a computed value too (`Op.entries.fold(1) { .. }`: `getEntries; checkcast;
+    // astore_0`, then the `Int` result in the slot the receiver's temporaries free; derived from kotlinc output, fixture
+    // `foldentry15u35d4a`).
     let stored_first = |first: &Expr| {
         !matches!(
             first,
@@ -1053,6 +1058,7 @@ pub(super) fn println<'a>(
                 | Expr::CallableReference { .. }
                 | Expr::Lambda { .. }
                 | Expr::Call { .. }
+                | Expr::GetProperty { .. }
         )
     };
     // A primitive receiver of `run` is always stored (its lambda's `this` slot), a local too (probe `h/p2`: `istore_1`

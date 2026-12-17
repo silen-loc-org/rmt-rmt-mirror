@@ -3311,14 +3311,21 @@ pub(super) fn expression_inner<'a>(
             // A computed operand is evaluated once, into a temporary that both pushes read.
             let temporary = match operand.as_ref() {
                 Expr::GetLocal { .. } => None,
-                // A local smart cast to a function type (`x as F; x as? F`) is copied before the smart cast's
-                // `checkcast`: kotlinc stores the `Object` and tests `isFunctionOfArity` on the copy (derived from
-                // kotlinc output, probe `c3` `g2`: `aload_0; astore_3; aload_3; iconst_2; isFunctionOfArity`).
+                // A local or a stable property read smart cast to a function type (`x as F; x as? F`) is copied
+                // before the smart cast's `checkcast`: kotlinc stores the `Object` and tests `isFunctionOfArity` on
+                // the copy (derived from kotlinc output, probe `c3` `g2`: `aload_0; astore_3; aload_3; iconst_2;
+                // isFunctionOfArity`; probes `pa`, `pb`, `pc`, `pd` of row 15u35g1aca: `getfield p; astore_3`).
+                // A property read is stable by construction: the front smart casts only stable reads.
                 Expr::TypeOp {
                     operator: kt_front::fir::TypeOperator::SmartCast,
                     operand: inner,
                     ..
-                } if function_type_arity(target).is_some() && matches!(inner.as_ref(), Expr::GetLocal { .. }) => {
+                } if function_type_arity(target).is_some()
+                    && matches!(
+                        inner.as_ref(),
+                        Expr::GetLocal { .. } | Expr::GetProperty { safe: false, extension: None, .. }
+                    ) =>
+                {
                     let pushed = expression(code, facades, inner)?;
                     let slot = code.temporary(&pushed);
                     code.store(&pushed, slot);

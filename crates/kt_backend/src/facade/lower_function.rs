@@ -1649,7 +1649,13 @@ pub fn lower_function<'a>(
     code.mark(end);
     // The getters of local delegated properties come first in `code.lambdas` (row 15u35a2): a member's are noted
     // so the class writes them before its lambdas.
-    if let Some(class) = instance {
+    // A top-level function's are noted for its facade, which writes them before its lambdas (row 15u35a5a).
+    let owner = match (instance, symbol.origin) {
+        (Some(class), _) => Some(class),
+        (None, Origin::Source { file }) => Some(facades.facade_of(file)),
+        _ => None,
+    };
+    if let Some(class) = owner {
         for getter in &code.lambdas[..code.delegate_getters] {
             facades.note_delegate_getter(class, &getter.name);
         }
