@@ -19,6 +19,9 @@ struct Variable {
     upper: Vec<Type>,
     equal: Vec<Type>,
     fixed: Option<Type>,
+    /// Fixed to an intersection of its lower bounds that an upper bound fitted (`listOf(1, 2.5f, 3L)` as a
+    /// `List<out Number>` argument). The fixed type is still the intersection, which erases to `Any`.
+    intersection: bool,
 }
 
 #[derive(Clone)]
@@ -31,6 +34,8 @@ pub struct Inference<'s, 'a> {
     /// Whether some variable took `Any` for an intersection of its lower bounds with no upper bound to
     /// fit (`listOf(1, 2.5f)` as an argument): the call is checked again with its parameter's type.
     approximated: bool,
+    /// Whether the call is an argument, checked against its parameter's type (see `set_argument_position`).
+    argument_position: bool,
 }
 
 impl<'s, 'a> Inference<'s, 'a> {
@@ -41,7 +46,16 @@ impl<'s, 'a> Inference<'s, 'a> {
             order: Vec::new(),
             fell_back: false,
             approximated: false,
+            argument_position: false,
         }
+    }
+
+    /// Whether the call is an argument checked against its parameter's type. kotlinc completes an argument
+    /// in the outer call's constraint system, and the intersection of its lower bounds then stays an
+    /// intersection (`Object` elements); a call with an expected type of its own (a `return`) fixes the
+    /// variable to the upper bound (`CharSequence` in `fun f(): List<CharSequence> = listOf(s, sb)`).
+    pub fn set_argument_position(&mut self, argument_position: bool) {
+        self.argument_position = argument_position;
     }
 
     /// Fresh variables for the type parameters, and the substitution that replaces each parameter
@@ -385,6 +399,7 @@ impl<'s, 'a> Inference<'s, 'a> {
         let equal = concrete(&state.equal, self);
         let lower = concrete(&state.lower, self);
         let upper = concrete(&state.upper, self);
+        let mut fitted_intersection = false;
         let result = if let Some(first) = equal.first() {
             first.clone()
         } else if !lower.is_empty() {
@@ -459,6 +474,7 @@ impl<'s, 'a> Inference<'s, 'a> {
             if intersection && fitting.is_none() {
                 self.approximated = true;
             }
+            fitted_intersection = intersection && fitting.is_some() && self.argument_position;
             fitting.unwrap_or(common)
         } else if let Some(first) = upper
             .iter()
@@ -477,6 +493,7 @@ impl<'s, 'a> Inference<'s, 'a> {
         };
         if let Some(entry) = self.variables.get_mut(&variable) {
             entry.fixed = Some(result.clone());
+            entry.intersection = fitted_intersection;
         }
         // An upper bound that names another variable (`C : R` of `where C : CharSequence, C : R`) gives that
         // variable the fixed type as a lower bound.
@@ -505,6 +522,24 @@ impl<'s, 'a> Inference<'s, 'a> {
     /// Whether a variable took the approximated intersection `Any` (see `approximated`).
     pub fn approximated(&self) -> bool {
         self.approximated
+    }
+
+    /// The element type of a vararg parameter for its array. kotlinc's backend approximates an intersection
+    /// to the common supertype of its components, `Any` for `Number & Comparable<*>` and for `A & J` (no
+    /// class in common), so a variable fixed to an intersection that an upper bound fitted still has
+    /// `Object` elements. Kotlin: compiler/resolution.common/src/org/jetbrains/kotlin/types/AbstractTypeApproximator.kt:approximateIntersectionType
+    /// (`FrontendToBackendTypesApproximation` in TypeApproximatorConfiguration.kt uses `TO_COMMON_SUPERTYPE`:
+    /// `commonSuperType` of the components). Measured with kotlinc 2.4.21, fixture `intervararg15u35e1`:
+    /// `sumAll(listOf(1, 2.5f, 3L))` is `anewarray Object`.
+    pub fn vararg_element(&self, declared: &Type) -> Type {
+        let applied = self.apply(declared);
+        if let Type::Param { id, .. } = declared
+            && self.variables.get(id).is_some_and(|v| v.intersection)
+        {
+            return Type::simple(crate::types::kotlin("Any"))
+                .with_nullable(applied.is_marked_nullable());
+        }
+        applied
     }
 
     /// Whether a variable is fixed or has some bound.

@@ -178,7 +178,12 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             other => {
                 let before = self.errors.len();
-                let checked = self.expr(other, None)?;
+                // The argument's own arguments are checked here, before its call completes: they must not take
+                // the flag of the call this argument is for (`Checker::argument_call`).
+                let outer_argument = std::mem::take(&mut self.argument_call);
+                let checked = self.expr(other, None);
+                self.argument_call = outer_argument;
+                let checked = checked?;
                 if self.is_unconstrained(&checked) || self.is_integer_call(&checked) {
                     // It is checked again with the parameter's type; the errors of this first,
                     // context-free check do not count.
@@ -2024,6 +2029,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         line: u32,
         name: &str,
     ) -> Result<Expr<'a>, String> {
+        let argument_position = std::mem::take(&mut self.argument_call);
         let Applicable {
             candidate,
             mapping,
@@ -2034,6 +2040,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             receiver,
             ..
         } = chosen;
+        inference.set_argument_position(argument_position);
         let _ = receiver;
         // A generic call whose value arguments are all integer literals has an integer literal type: it takes the
         // `Long` (or other integer) type of the parameter it is passed for, as `listOf(1, 2)` of a `List<Long>`.
@@ -2153,7 +2160,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                             let was_marked = key.is_some_and(|key| self.unconstrained.remove(&key));
                             let saved = std::mem::replace(&mut self.lambda_mismatch, false);
                             let loose = inference.without_open(&target);
-                            let attempt = self.expr(value_ast(&args[index].value), Some(&loose))?;
+                            self.argument_call = generic;
+                            let attempt = self.expr(value_ast(&args[index].value), Some(&loose));
+                            self.argument_call = false;
+                            let attempt = attempt?;
                             let mismatch = std::mem::replace(&mut self.lambda_mismatch, saved);
                             if self.errors.len() == before
                                 && !self.is_unconstrained(&attempt)
@@ -2171,7 +2181,12 @@ impl<'s, 'a> Checker<'s, 'a> {
                             .then_some(target.clone());
                         let value = match checked_value {
                             Some(checked_value) => checked_value,
-                            None => self.expr(value, expected.as_ref())?,
+                            None => {
+                                self.argument_call = generic;
+                                let checked_arg = self.expr(value, expected.as_ref());
+                                self.argument_call = false;
+                                checked_arg?
+                            }
                         };
                         inference.add_subtype(&value.ty(), &target)?;
                         checked[index] = Some(value);
@@ -2434,7 +2449,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                 && !result.is_class(&kotlin("Unit"))
                 && !inference.add_subtype(
                     &if nothing_result {
-                        Type::nothing()
+                        // A `Nothing?` result (`{ null }`) is a nullable lower bound, which says nothing about the
+                        // variable: its upper bound fixes it (`val s: String? by lazy { null }`, row 15u35a5).
+                        let nullable = matches!(&lambda_expr, Expr::Lambda(value) if value.return_type.is_marked_nullable());
+                        Type::nothing().with_nullable(nullable)
                     } else {
                         lambda_result
                     },
@@ -2856,7 +2874,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     if param.vararg_element.is_some() {
                         Argument::Vararg(
                             vec![(args[*index].spread || named_array_argument(&args[*index]), value)],
-                            param.vararg_element.as_ref().map(|t| inference.apply(t)),
+                            param.vararg_element.as_ref().map(|t| inference.vararg_element(t)),
                         )
                     } else {
                         Argument::Value(value)
@@ -2874,7 +2892,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             )
                         })
                         .collect(),
-                    param.vararg_element.as_ref().map(|t| inference.apply(t)),
+                    param.vararg_element.as_ref().map(|t| inference.vararg_element(t)),
                 ),
                 Mapped::Default => Argument::Default,
             });

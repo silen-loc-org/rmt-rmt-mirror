@@ -826,8 +826,18 @@ pub(super) fn call_source_function<'a>(
         {
             code.lines.pop();
         }
-        // An empty `vararg` array emits no line of its own, so the call's line is set at the call.
-        code.line(line);
+        // An empty `vararg` array emits no line of its own, so the call's line is set at the call. A default
+        // after the array already set it at its placeholder (`push_argument.rs`, `Argument::Default`).
+        let marked_by_default = args.iter().any(|a| matches!(a, Argument::Default))
+            && code.lines.last().is_some_and(|&(label, found)| {
+                found == line
+                    && code.insns[array_start..]
+                        .iter()
+                        .any(|insn| matches!(insn, Insn::Label(l) if *l == label))
+            });
+        if !marked_by_default {
+            code.line(line);
+        }
     }
     let descriptor = function_descriptor(function)?;
     let return_part = descriptor[descriptor

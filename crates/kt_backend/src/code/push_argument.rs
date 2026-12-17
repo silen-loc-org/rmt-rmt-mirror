@@ -776,8 +776,13 @@ pub fn arguments_with_lines<'a>(
     let after_inline = std::mem::take(&mut code.args_after_inline) && !function.flags.inline;
     // The previous argument is an inline call, whose expansion ends before this one (`h(xs.sumOf { it }, 2)`).
     let mut follows_inline = false;
+    // The previous argument is an empty vararg, which writes no mark of its own.
+    let mut follows_empty_vararg = false;
+    // The label count after the call's mark before a default, which replaces the mark after the arguments.
+    let mut default_marked: Option<usize> = None;
     for (index, argument) in args.iter().enumerate() {
         let after_inline_arg = std::mem::take(&mut follows_inline);
+        let after_empty_vararg = std::mem::take(&mut follows_empty_vararg);
         match argument {
             Argument::Value(value) => {
                 // An empty `arrayOf<E>()` argument marks no line of its own: the call that takes it is marked at the
@@ -857,6 +862,21 @@ pub fn arguments_with_lines<'a>(
                 if moved && call_line != 0 {
                     code.line(call_line);
                 }
+                // A default after an empty vararg (`join()` with `join(vararg p: Int, sep: String = ",")`): kotlinc
+                // marks the call's line at the default's placeholder, not after the arguments. The call's mark
+                // after the arguments is then not written again (derived from kotlinc output, probes `p1` and `p2`
+                // `println(join())`, `val s = h()`: `line 4: 3` at the `aconst_null`, rmt had `4` at the `iconst_2`).
+                // The call's line that the statement (or the outer call's argument) wrote at the array's start is
+                // replaced by this mark: kotlinc has one entry, at the placeholder.
+                // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumber
+                if after_empty_vararg && call_line != 0 {
+                    let mapped = code.map_line(call_line);
+                    if code.last_line() == Some(mapped) {
+                        code.lines.pop();
+                    }
+                    code.line_forced(mapped);
+                    default_marked = Some(code.line_count());
+                }
             }
             Argument::Vararg(elements, _) => {
                 if elements
@@ -872,6 +892,8 @@ pub fn arguments_with_lines<'a>(
         follows_inline = matches!(argument, Argument::Value(Expr::Call { function, args, .. })
             if function.flags.inline && args.iter().any(|a| matches!(a, Argument::Value(Expr::Lambda(_)))));
         let defaulted = push_argument(code, facades, function, index, argument)?;
+        follows_empty_vararg =
+            matches!(argument, Argument::Vararg(elements, _) if elements.is_empty());
         // A value argument stays on the stack under the next ones, at its parameter's type, so a `break` or
         // `continue` in a later argument pops it (derived from kotlinc output, sweep `d12`).
         if let (Argument::Value(_), Some(parameter)) = (argument, function.params.get(index))
@@ -919,6 +941,8 @@ pub fn arguments_with_lines<'a>(
             if empty_vararg_reset {
                 let mapped = code.map_line(call_line);
                 code.line_mark(mapped);
+            } else if default_marked == Some(code.line_count()) {
+                // The mark before the default already is the call's line (see the `Argument::Default` arm).
             } else {
                 code.line(call_line);
                 if reset_pending {

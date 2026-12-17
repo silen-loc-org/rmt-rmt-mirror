@@ -438,6 +438,9 @@ pub struct Checker<'s, 'a> {
     pub lambda_platform_sam: bool,
     /// Calls whose type variables were fixed without constraints: (callee address, line).
     pub unconstrained: std::collections::HashSet<(usize, u32)>,
+    /// Set while a generic call that is an argument is checked against its parameter's type; the call's
+    /// `complete` takes it (see `Inference::set_argument_position`).
+    pub argument_call: bool,
     /// Generic calls whose arguments are all integer literals (`listOf(1, 2)`): their type is an integer literal
     /// type, approximated by the parameter they are passed for (see `Checker::integer_call`).
     pub integer_calls: std::collections::HashSet<(usize, u32)>,
@@ -747,6 +750,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             lambda_callee: None,
             lambda_platform_sam: false,
             unconstrained: std::collections::HashSet::new(),
+            argument_call: false,
             integer_calls: std::collections::HashSet::new(),
             depth: 0,
         }
@@ -2926,6 +2930,16 @@ impl<'s, 'a> Checker<'s, 'a> {
                     nullable: false,
                     extension: false,
                     meta: Default::default(),
+                })
+                // `val s: String? by lazy { null }`: the declared type is the `Lazy`'s type argument (row 15u35a5).
+                .or_else(|| {
+                    (declared && is_lazy_call(delegate)).then(|| Type::Class {
+                        id: ClassId::new("kotlin", "Lazy"),
+                        args: vec![TypeArg::Type(Variance::Out, symbol.ty.clone())],
+                        nullable: false,
+                        extension: false,
+                        meta: Default::default(),
+                    })
                 });
             let mut checked = self.expr(delegate, expected_delegate.as_ref())?;
             self.assign_property_numbers(symbol, &mut checked, true);
@@ -3643,6 +3657,12 @@ pub(crate) fn is_observable_call(delegate: &kt_parse::ast::Expr) -> bool {
     matches!(&**receiver, Ast::Name { name: owner, .. } if owner == "Delegates")
         && (name == "observable" || name == "vetoable")
         && matches!(arguments.as_slice(), [argument] if argument.name.is_none())
+}
+
+/// Whether a delegate expression is a call of `lazy` (row 15u35a5: its declared type is the `Lazy`'s type argument).
+pub(crate) fn is_lazy_call(delegate: &kt_parse::ast::Expr) -> bool {
+    matches!(delegate, kt_parse::ast::Expr::Call { callee, .. }
+        if matches!(&**callee, kt_parse::ast::Expr::Name { name, .. } if name == "lazy"))
 }
 
 /// Whether a delegate expression is a call of `Delegates.observable` or `Delegates.vetoable`, the inline

@@ -1740,6 +1740,14 @@ pub(super) fn expression_value<'a>(
         }
         let wanted = descriptor(&expr.ty())?;
         if matches!(wanted.as_str(), "I" | "Z" | "C" | "J" | "D" | "F") {
+            // A `FunctionN.invoke` given to an erased parameter keeps the `Object` it returns: no unboxing and no
+            // reboxing (`list.addLast(op.apply(a, b))`; see the erased flag in `lambda::invoke`'s caller above).
+            if erased_result
+                && matches!(expr, Expr::Call { function, .. } if function.name == "invoke"
+                    && matches!(&function.owner, Owner::Class(class) if class.package == "kotlin" && class.relative.starts_with("Function")))
+            {
+                return Ok(OBJECT_DESCRIPTOR.to_owned());
+            }
             // A platform `Int!` result of a Java call stored in a local keeps its wrapper: kotlinc stores it
             // as it is (`invokestatic getInteger; astore_0`), with no check and no unboxing, and the local is
             // unboxed where it is read (derived from kotlinc output, probe `nul` of row 15r35aq15a).
@@ -2656,10 +2664,16 @@ pub(super) fn expression_inner<'a>(
             {
                 // `println(f(null))` of a nullable value class over a reference passes the `invoke` `Object` as it is
                 // (row 15u35g2bda).
-                let erased = code.println_call == std::ptr::from_ref(expr) as usize
-                    && matches!(&expr.ty(), Type::Class { id, nullable: true, .. }
-                        if is_module_value_class(&expr.ty())
-                            && value_class_underlying(id).is_some_and(|u| u.starts_with('L')));
+                // A `Function2` result given to an `Object` parameter (`list.addLast(op.apply(a, b))` with
+                // `ArrayDeque<Int>`) is passed as the `Object` it returns: kotlinc coerces a call's value to the
+                // parameter's JVM type only, so no `checkcast Number; intValue; Integer.valueOf` (derived from
+                // kotlinc output, fixture `invokeobject15u35d4`; kotlinc `-Xno-optimize` shows the same bytes, so
+                // this is not the boxing-elimination pass. Upstream source not checked at the pin (derived from kotlinc).
+                let erased = code.erased_result
+                    || code.println_call == std::ptr::from_ref(expr) as usize
+                        && matches!(&expr.ty(), Type::Class { id, nullable: true, .. }
+                            if is_module_value_class(&expr.ty())
+                                && value_class_underlying(id).is_some_and(|u| u.starts_with('L')));
                 return crate::lambda::invoke(
                     code,
                     facades,

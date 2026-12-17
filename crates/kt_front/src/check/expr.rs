@@ -3025,6 +3025,21 @@ impl<'s, 'a> Checker<'s, 'a> {
                             nullable: false,
                             extension: false,
                             meta: Default::default(),
+                        })
+                        // `val s: String? by lazy { null }`: the declared type is the `Lazy`'s type argument, so the
+                        // lambda returns `String?`, not `Nothing?` (a `Nothing` result makes a class, row 15u35a5).
+                        // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/indy/LambdaMetafactoryArguments.kt:computeReturnTypeAdaptationConstraint
+                        .or_else(|| {
+                            declared
+                                .as_ref()
+                                .filter(|_| super::is_lazy_call(delegate))
+                                .map(|ty| Type::Class {
+                                    id: ClassId::new("kotlin", "Lazy"),
+                                    args: vec![TypeArg::Type(Variance::Out, ty.clone())],
+                                    nullable: false,
+                                    extension: false,
+                                    meta: Default::default(),
+                                })
                         });
                         let checked = self.expr(delegate, expected.as_ref());
                         self.name_path.pop();
