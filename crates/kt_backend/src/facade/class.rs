@@ -178,13 +178,7 @@ pub fn class<'a>(
     let local_user = local_delegates.iter().any(|local| local.user);
     if local_user && properties.iter().any(interface_delegate) {
         return Err(
-            "a file with a top-level `Delegates` property and a local user delegate is not lowered yet (row 15u35a1b)"
-                .to_owned(),
-        );
-    }
-    if local_user && local_delegates.iter().any(|local| !local.user) {
-        return Err(
-            "a file with a local `lazy` delegate and a local user delegate is not lowered yet (row 15u35a1b)"
+            "a file with a top-level `Delegates` property and a local user delegate is not lowered yet (row 15u35a1ba)"
                 .to_owned(),
         );
     }
