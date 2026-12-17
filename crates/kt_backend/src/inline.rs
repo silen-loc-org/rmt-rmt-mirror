@@ -69,6 +69,7 @@ fn expand_with<'a>(
     // The call's value is taken as the same module value class (`takeS(id(s))`), see `inline_value_sink`.
     let sink_value = std::mem::take(&mut code.inline_value_sink);
     let sink_object = std::mem::take(&mut code.inline_object_sink);
+    let result_primitive = std::mem::take(&mut code.inline_result_primitive);
     // The expansion is an array constructor's `init` (`Array(3, ::ti2)`): it writes no line at its end, as a
     // library `@InlineOnly` one does (see `Code::array_init_library_call`).
     let array_init_call = std::mem::take(&mut code.array_init_library_call);
@@ -403,8 +404,13 @@ fn expand_with<'a>(
                 let unboxed_primitive = if unboxed.is_none()
                     && !noinline
                     && matches!(&parameter.ty, Type::Param { .. })
-                    && receiver_only_use(&body.parameters, &body.body, args, index)
-                {
+                    && receiver_only_use(
+                        &body.parameters,
+                        &body.body,
+                        args,
+                        index,
+                        result_primitive,
+                    ) {
                     code.drop_box()
                 } else {
                     None
@@ -1446,30 +1452,58 @@ fn returns_local(expr: &Expr<'_>, locals: &[LocalId]) -> bool {
     }
 }
 
+/// Whether a value is a call of a user inline function whose value is a primitive (`Int`, `Long`, ...): the value is
+/// consumed as the primitive where its consumer is primitive (`inline_result_primitive`, row 15u21a5aa).
+pub(crate) fn is_primitive_inline_call(value: &Expr<'_>) -> bool {
+    matches!(value, Expr::Call { function, .. } if function.flags.inline)
+        && code::descriptor(&value.ty())
+            .is_ok_and(|d| matches!(d.as_str(), "Z" | "C" | "B" | "S" | "I" | "J" | "F" | "D"))
+}
+
 /// Whether the value parameter `index` of an inline body is used only as the receiver of the lambda the body calls
-/// with it: `fun <T, R> withRecv(x: T, block: T.() -> R): R = x.block()`, the body is that one call, and the lambda
-/// argument is inlined. Derived from kotlinc output (probe `y`, row 15u21a5a).
+/// with it, and the lambda argument is inlined. The body's statements before its value are such calls
+/// (`x.block(); return x`, `x.block(); return x.block()`), and its value is either the lambda's result
+/// (`fun <T, R> withRecv(x: T, block: T.() -> R): R = x.block()`) or `x` itself, which keeps the primitive only when the
+/// call's value is a primitive local (`result_primitive`: `val b = both(6) { .. }`; an `Object` consumer boxes it at
+/// the store, measured with `val o: Any = both(7) { .. }` and `println(o)`, row 15u21a5aa). Derived from kotlinc
+/// output (probes `y`, `n`, `a`, `c1`, `c3`), and `RedundantBoxingInterpreter`: a box is removed when its uses are
+/// only unboxings and stores/loads (`PERMITTED_OPERATIONS_OPCODES`), and a call of the value marks it dirty.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingInterpreter.kt:processOperationWithBoxedValue
 fn receiver_only_use(
     parameters: &[LocalId],
     body: &Expr<'_>,
     args: &[Argument<'_>],
     index: usize,
+    result_primitive: bool,
 ) -> bool {
     let Some(&param) = parameters.get(index) else {
         return false;
     };
-    if let Expr::Block { statements, .. } = body
-        && statements.len() != 1
-    {
+    let is_receiver_call = |expr: &Expr<'_>| {
+        matches!(expr, Expr::Call { function, dispatch: Some(dispatch), extension: Some(extension), args: call_args, .. }
+            if function.name == "invoke"
+                && call_args.is_empty()
+                && matches!(extension.as_ref(), Expr::GetLocal { id, .. } if *id == param)
+                && matches!(dispatch.as_ref(), Expr::GetLocal { id, .. }
+                    if parameters.iter().zip(args).any(|(lambda, argument)| lambda == id
+                        && matches!(argument, Argument::Value(Expr::Lambda(_))))))
+    };
+    let Some(tail) = inline_tail(body) else {
         return false;
+    };
+    if let Expr::Block { statements, .. } = body {
+        let before = &statements[..statements.len().saturating_sub(1)];
+        if !before
+            .iter()
+            .all(|statement| matches!(statement, Statement::Expr(expr) if is_receiver_call(expr)))
+        {
+            return false;
+        }
     }
-    matches!(inline_tail(body), Some(Expr::Call { function, dispatch: Some(dispatch), extension: Some(extension), args: call_args, .. })
-        if function.name == "invoke"
-            && call_args.is_empty()
-            && matches!(extension.as_ref(), Expr::GetLocal { id, .. } if *id == param)
-            && matches!(dispatch.as_ref(), Expr::GetLocal { id, .. }
-                if parameters.iter().zip(args).any(|(lambda, argument)| lambda == id
-                    && matches!(argument, Argument::Value(Expr::Lambda(_))))))
+    match tail {
+        Expr::GetLocal { id, .. } => *id == param && result_primitive,
+        other => is_receiver_call(other),
+    }
 }
 
 /// Whether the last expression of an inline body is a call of a lambda parameter.

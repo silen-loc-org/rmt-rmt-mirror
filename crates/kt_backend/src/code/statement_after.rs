@@ -2257,6 +2257,13 @@ pub(super) fn statement_after<'a>(
                         .get(id)
                         .is_some_and(|declared| same_value_class(declared, &value.ty()))
                         && is_inline_value(facades, value);
+                    // The local has the call's own primitive type, so the call's value is not boxed for a consumer
+                    // (`val b = both(6) { .. }`, row 15u21a5aa).
+                    code.inline_result_primitive = crate::inline::is_primitive_inline_call(value)
+                        && code.types.get(id).is_some_and(|declared| {
+                            descriptor(declared)
+                                .is_ok_and(|d| descriptor(&value.ty()).is_ok_and(|v| v == d))
+                        });
                     let pushed = if array_call {
                         expression_value(code, facades, value)
                     } else if matches!(
@@ -2321,6 +2328,7 @@ pub(super) fn statement_after<'a>(
                         lowered
                     };
                     code.inline_value_sink = false;
+                    code.inline_result_primitive = false;
                     code.local_initializer = false;
                     code.chain_inline_receiver = false;
                     code.return_value_at = 0;
@@ -2508,7 +2516,13 @@ pub(super) fn statement_after<'a>(
                         };
                         code.insns.split_off(start)
                     });
-                    box_checked(code, &pushed, &value.ty());
+                    let boxed = box_checked(code, &pushed, &value.ty());
+                    // The box is cast to a declared supertype of its wrapper (`val n: Number = 6` is `bipush 6;
+                    // Integer.valueOf; checkcast Number; astore_1`; `Comparable<Char>` of a `Char` is `checkcast
+                    // Comparable`), as a class value is. A declared `Any`/`Object` or the wrapper itself gets no cast.
+                    // Derived from kotlinc output (probe `e` of row 15u35a5aaaa).
+                    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
+                    checkcast_parameter(code, value, &boxed, &declared)?;
                     if let Some(tail) = tail {
                         code.insns.extend(tail);
                     }

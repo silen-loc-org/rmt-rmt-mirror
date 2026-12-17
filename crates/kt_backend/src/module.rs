@@ -57,6 +57,9 @@ pub struct InlineRange {
     pub count: u32,
     pub virt: u32,
     pub call_line: u32,
+    /// Recorded by a file facade's static copy of a `Delegates` property (`<clinit>`). The virtual lines
+    /// stay numbered, but kotlinc's `SourceDebugExtension` leaves the copy's ranges out (probe `pe`).
+    pub copy: bool,
 }
 
 /// A run of consecutive lines of a source file that an expansion maps to consecutive virtual lines.
@@ -106,6 +109,9 @@ struct FileLines {
     /// The source mappers of the inline lambda bodies being lowered, innermost last
     /// (`begin_lambda_scope`).
     scopes: Vec<LambdaScope>,
+    /// Whether the code being lowered is a file facade's static copy of a `Delegates` property, whose
+    /// expansions are recorded with `InlineRange::copy` (`set_copying`).
+    copying: bool,
 }
 
 /// The source mapper of an inline lambda's body: kotlinc generates the body with a source mapper of
@@ -145,6 +151,7 @@ fn map_new_line(
     source: u32,
     input: u32,
     call_line: u32,
+    copy: bool,
 ) -> u32 {
     let of_source: Vec<usize> = ranges
         .iter()
@@ -159,6 +166,7 @@ fn map_new_line(
             0
         };
         range.call_line == call_line
+            && range.copy == copy
             && input >= range.first
             && input - range.first < range.count + slack
     };
@@ -181,6 +189,7 @@ fn map_new_line(
                 count: 1,
                 virt: max_used + 1,
                 call_line,
+                copy,
             });
             ranges.len() - 1
         }
@@ -875,6 +884,7 @@ impl<'a> Module<'a> {
                         sources: Vec::new(),
                         normal: Vec::new(),
                         scopes: Vec::new(),
+                        copying: false,
                     })
                     .collect(),
             ),
@@ -2100,11 +2110,13 @@ impl<'a> Module<'a> {
         let lines = &mut files[file];
         for run in runs {
             // A run that starts at a range of an earlier expansion grows that range (`BodyLines::extendable`).
+            let copy = lines.copying;
             match lines.ranges.iter_mut().find(|range| {
                 range.file == run.source
                     && range.first == run.first
                     && range.virt == run.virt
                     && range.call_line == call_line
+                    && range.copy == copy
             }) {
                 Some(range) => range.count = range.count.max(run.count),
                 None => lines.ranges.push(InlineRange {
@@ -2113,6 +2125,7 @@ impl<'a> Module<'a> {
                     count: run.count,
                     virt: run.virt,
                     call_line,
+                    copy,
                 }),
             }
             lines.next.set(lines.next.get().max(run.virt + run.count));
@@ -2226,6 +2239,7 @@ impl<'a> Module<'a> {
     ) -> u32 {
         let mut files = self.files.borrow_mut();
         let lines = &mut files[file];
+        let copy = lines.copying;
         if let Some(scope) = lines.scopes.last_mut() {
             let virt = map_new_line(
                 &mut scope.ranges,
@@ -2234,6 +2248,7 @@ impl<'a> Module<'a> {
                 source,
                 input,
                 call_line,
+                copy,
             );
             scope.max_used = scope.max_used.max(virt);
             return virt;
@@ -2242,7 +2257,15 @@ impl<'a> Module<'a> {
         // A line without a call site (`fake.kt`'s) is the class's one line: the class's mapper reuses
         // the range that a method's mapper made first.
         let start = if call_line == 0 { 0 } else { start };
-        let virt = map_new_line(&mut lines.ranges, start, max_used, source, input, call_line);
+        let virt = map_new_line(
+            &mut lines.ranges,
+            start,
+            max_used,
+            source,
+            input,
+            call_line,
+            copy,
+        );
         lines.next.set(lines.next.get().max(virt + 1));
         virt
     }
@@ -2299,6 +2322,12 @@ impl<'a> Module<'a> {
             visited.insert(*line, mapped);
             *line = mapped;
         }
+    }
+
+    /// Marks the expansions recorded in a file from now on as a static copy's (`InlineRange::copy`) or
+    /// not. Set around the lowering of a `Delegates` property's copy in the static initializer.
+    pub fn set_copying(&self, file: usize, copying: bool) {
+        self.files.borrow_mut()[file].copying = copying;
     }
 
     /// The expansions recorded in a file, in order.

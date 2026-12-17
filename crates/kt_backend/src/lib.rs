@@ -489,14 +489,9 @@ fn compile_pass<'a>(
             Scan::Rest,
         );
         shared.finalize_lambda_lines(index, &mut class);
-        // kotlinc writes no `SourceDebugExtension` for a file facade whose `Delegates` property is copied into its
-        // static initializer (probe `d1`, as for an object, probe `c1`).
-        let static_copy = properties.iter().any(facade::interface_delegate);
-        let smap = if static_copy {
-            None
-        } else {
-            source_map(&shared, index, &facade, &source_file, file.lines, None)
-        };
+        // A file facade's `Delegates` copy in its static initializer leaves no ranges in the map (probe `d1`, as for
+        // an object, probe `c1`): `source_map` drops them (`InlineRange::copy`).
+        let smap = source_map(&shared, index, &facade, &source_file, file.lines, None);
         attach_source_map(&mut class, smap);
         outputs.push(Output {
             path: format!("{facade}.class"),
@@ -642,6 +637,10 @@ fn attach_source_map(class: &mut kt_asm::tree::ClassNode, smap: Option<String>) 
 /// (`KotlinDebug`), with the virtual lines that they map to. None when nothing is inlined.
 /// `omit` names a library facade whose inlined lines are left out of the map (an object's copied `Delegates`
 /// property), and its source file is dropped from the list; the other files are renumbered from `+ 2`.
+/// The expansions of a file facade's static copy of a `Delegates` property are left out too, and so is a
+/// source file that only they use (derived from kotlinc output, probe `pe`: a file with a local
+/// `Delegates.observable` keeps its SMAP, with the `Delegates.kt` section of the local only; probe `pg`
+/// with the copy alone has none).
 pub(crate) fn source_map(
     shared: &module::Module<'_>,
     file: usize,
@@ -650,11 +649,15 @@ pub(crate) fn source_map(
     lines: u32,
     omit: Option<&str>,
 ) -> Option<String> {
+    let ranges = shared.ranges(file);
     let mut ids: Vec<Option<u32>> = Vec::new();
     let mut files = String::new();
     let mut next = 2;
-    for (name, library_facade) in shared.sources(file) {
-        if omit == Some(library_facade.as_str()) {
+    for (index, (name, library_facade)) in shared.sources(file).into_iter().enumerate() {
+        let id = index as u32 + 2;
+        let copied_only = ranges.iter().any(|range| range.copy && range.file == id)
+            && !ranges.iter().any(|range| !range.copy && range.file == id);
+        if omit == Some(library_facade.as_str()) || copied_only {
             ids.push(None);
             continue;
         }
@@ -663,9 +666,9 @@ pub(crate) fn source_map(
         next += 1;
     }
     // The ranges of an omitted file are dropped; the others take their renumbered file.
-    let mut mapped: Vec<module::InlineRange> = shared
-        .ranges(file)
+    let mut mapped: Vec<module::InlineRange> = ranges
         .into_iter()
+        .filter(|range| !range.copy)
         .filter_map(|mut range| {
             // File 1 is the source file itself, which is never omitted.
             let id = match range.file {

@@ -241,6 +241,22 @@ pub(super) fn remove_boxed_locals_once(
         let next_at = (index + 1..insns.len())
             .find(|at| !matches!(insns[*at], Insn::Label(_)))
             .unwrap_or(insns.len());
+        // A box cast to a declared supertype before its store (`Integer.valueOf; checkcast Number; astore`) takes the
+        // cast with it when the box is removed, as kotlinc's redundant box does (derived from kotlinc output, probe `e`
+        // of row 15u35a5aaaa: `val n: Number = 3.7` read by `intValue` is `dstore; dload; d2i`, no cast).
+        let cast_at = match insns.get(next_at) {
+            Some(Insn::Type(op::CHECKCAST, _)) => (next_at + 1..insns.len())
+                .find(|at| !matches!(insns[*at], Insn::Label(_)))
+                .filter(|at| matches!(insns[*at], Insn::Var(op::ASTORE, _)))
+                .map(|_| next_at),
+            _ => None,
+        };
+        let next_at = match cast_at {
+            Some(cast) => (cast + 1..insns.len())
+                .find(|at| !matches!(insns[*at], Insn::Label(_)))
+                .unwrap_or(insns.len()),
+            None => next_at,
+        };
         // A box that jumps to a join (`Integer.valueOf; goto J; ...; J: istore`, one branch of `val x: Int? = if (c) 1 else 2`)
         // is one of the values the join stores. The join's store is found past its label. Such a store is primitive
         // when the other branches' boxes were already removed (the boxes are decided from the last one back).
@@ -320,10 +336,18 @@ pub(super) fn remove_boxed_locals_once(
         // of this primitive: its own boxes are unboxed together, as kotlinc does (`var x: Int? = 5; x = 6`, row 15u12b1).
         // The box call before a store, labels between them skipped (`Integer.valueOf; L; astore`).
         let is_box = |at: usize| {
-            (0..at)
+            let mut before_at = (0..at)
                 .rev()
-                .find(|before| !matches!(insns[*before], Insn::Label(_)))
-                .is_some_and(|before| matches!(&insns[before], Insn::Method(op::INVOKESTATIC, owner, name, boxed, false)
+                .find(|before| !matches!(insns[*before], Insn::Label(_)));
+            // The cast of a box before the store is part of the box (see `cast_at`).
+            if let Some(cast) = before_at
+                && matches!(insns[cast], Insn::Type(op::CHECKCAST, _))
+            {
+                before_at = (0..cast)
+                    .rev()
+                    .find(|before| !matches!(insns[*before], Insn::Label(_)));
+            }
+            before_at.is_some_and(|before| matches!(&insns[before], Insn::Method(op::INVOKESTATIC, owner, name, boxed, false)
                     if *owner == wrapper && name == "valueOf" && *boxed == format!("({primitive}){}", descriptor_of_wrapper(&wrapper))))
         };
         let boxes_only = |local: &LocalVariableNode| {
@@ -457,6 +481,7 @@ pub(super) fn remove_boxed_locals_once(
         let wide = matches!(primitive.as_str(), "J" | "D");
         let mut remove: HashSet<usize> = HashSet::new();
         remove.insert(index);
+        remove.extend(cast_at);
         insns[store_at] = Insn::Var(store, slot);
         for (at, unboxing) in loads {
             insns[at] = Insn::Var(load, slot);

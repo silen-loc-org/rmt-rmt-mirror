@@ -3224,13 +3224,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                 // (derived from kotlinc output, probe `ag1`: `bipush 42; istore; iload; iconst_1; iadd`). The smart cast
                 // of a `val` to its non-null initializer's type is FIR's type statement of the initializer.
                 // Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/dfa/FirDataFlowAnalyzer.kt:exitVariableInitialization
-                if matches!(
-                    value,
-                    Some(Expr::Const {
-                        value: Constant::String(_) | Constant::Int(_),
-                        ..
-                    })
-                ) && matches!(self.locals[id as usize].kind, LocalKind::Val)
+                if value.as_ref().is_some_and(yields_non_null_literal)
+                    && matches!(self.locals[id as usize].kind, LocalKind::Val)
                 {
                     self.locals[id as usize].known_null = Some(false);
                 }
@@ -5811,13 +5806,43 @@ fn safe_receiver_local(expr: &Expr<'_>) -> Option<LocalId> {
 /// is still stored.
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/nullCheck/RedundantNullCheckMethodTransformer.kt:transformTrivialChecks
 fn yields_null(value: &Expr<'_>) -> bool {
+    yields_on_every_path(value, |leaf| {
+        matches!(
+            leaf,
+            Expr::Const {
+                value: Constant::Null,
+                ..
+            }
+        )
+    })
+}
+
+/// Whether a `val` initializer is a `String` or `Int` literal on every path, through the same shapes as `yields_null`.
+/// kotlinc folds the elvis, the `!!` and the safe call on the local to the non-null value, as after `= "x"`:
+/// `val h: String? = run { "x" }; h ?: "n"` is `aload_0; println`, and so is `if (c) "a" else "b"` and
+/// `run { if (c) "a" else "b" }` (derived from kotlinc output, probes `a`, `b`, `d`, `e`, `f` of row 15u35a5bba).
+/// A call result of a non-null type is not known: `run { f() }` keeps `dup; ifnonnull` (probe `c`).
+fn yields_non_null_literal(value: &Expr<'_>) -> bool {
+    yields_on_every_path(value, |leaf| {
+        matches!(
+            leaf,
+            Expr::Const {
+                value: Constant::String(_) | Constant::Int(_),
+                ..
+            }
+        )
+    })
+}
+
+/// Whether `value` is `leaf` on every path: the leaf itself, a block ending in such, an inline `run` or `let`
+/// (not a safe call) whose lambda ends in such, or an `if` whose branches both are.
+fn yields_on_every_path(value: &Expr<'_>, leaf: fn(&Expr<'_>) -> bool) -> bool {
+    if leaf(value) {
+        return true;
+    }
     match value {
-        Expr::Const {
-            value: Constant::Null,
-            ..
-        } => true,
         Expr::Block { statements, .. } => {
-            matches!(statements.last(), Some(Statement::Expr(last)) if yields_null(last))
+            matches!(statements.last(), Some(Statement::Expr(last)) if yields_on_every_path(last, leaf))
         }
         Expr::Call {
             function,
@@ -5828,13 +5853,13 @@ fn yields_null(value: &Expr<'_>) -> bool {
             && matches!(function.name.as_str(), "run" | "let")
             && matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin") =>
         {
-            matches!(args.as_slice(), [Argument::Value(Expr::Lambda(lambda))] if yields_null(&lambda.body))
+            matches!(args.as_slice(), [Argument::Value(Expr::Lambda(lambda))] if yields_on_every_path(&lambda.body, leaf))
         }
         Expr::If {
             then,
             otherwise: Some(otherwise),
             ..
-        } => yields_null(then) && yields_null(otherwise),
+        } => yields_on_every_path(then, leaf) && yields_on_every_path(otherwise, leaf),
         _ => false,
     }
 }
@@ -5859,11 +5884,12 @@ pub fn flow_key(session: &Session<'_>, expr: &Expr<'_>) -> Option<FlowKey> {
             operand,
             ..
         } => flow_key(session, operand),
+        // A safe read `o?.q` is the same stable place as `o.q` (derived from kotlinc output, probe `pf` of row
+        // 15u35g1acaa: `o?.q as F; o?.q as? F` reads the second `o?.q` smart cast to `F`).
         Expr::GetProperty {
             property: PropertyTarget::Property(property),
             dispatch,
             extension: None,
-            safe: false,
             ..
         } if is_stable(session, property, dispatch.as_deref()) => {
             let receiver = match dispatch {

@@ -513,6 +513,9 @@ pub struct Code<'a> {
     /// Set for an inline call whose value is given to an `Object` parameter: `expand_with` boxes its returned
     /// value arguments at their store.
     pub(crate) inline_object_sink: bool,
+    /// Set for an inline call stored in a local of the call's own primitive type (`val b = both(6) { .. }`): `expand_with`
+    /// keeps a primitive argument that the body returns unboxed (row 15u21a5aa).
+    pub(crate) inline_result_primitive: bool,
     /// Set by `platform_equality` for a local of a platform type compared with a primitive: the local is
     /// read as its wrapper, without the unboxing a read does (the `null` test needs the wrapper).
     pub(crate) keep_platform_wrapper: bool,

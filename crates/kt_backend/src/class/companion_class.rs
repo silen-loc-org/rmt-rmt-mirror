@@ -895,7 +895,8 @@ pub(super) fn companion_statics<'a>(
         });
         // A property whose initializer is the JVM default of its type (`0`, `false`, `null`) is not
         // stored: the field already holds it (as `initialize_properties` does for the outer class).
-        if matches!(initializer, Expr::Const { value, .. } if is_default_constant(value)) {
+        if matches!(initializer, Expr::Const { value, .. } if is_default_store(value, &property.ty))
+        {
             continue;
         }
         code::mark_field_line(&mut code, initializer);
@@ -918,7 +919,7 @@ pub(super) fn companion_statics<'a>(
         code.initializer_copy = copy;
         code.function_name = function;
         code.reference_scope = None;
-        let pushed = pushed?;
+        let mut pushed = pushed?;
         if let Some(text) = code::platform_text(initializer)
             && pushed.starts_with('L')
             && !code::is_nullable(&property.ty)
@@ -932,6 +933,12 @@ pub(super) fn companion_statics<'a>(
                 "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
                 false,
             ));
+        }
+        // A primitive stored in a reference-typed companion property is boxed first (`val k: Any = 3` is
+        // `iconst_3; Integer.valueOf; putstatic k`), as the outer class's properties are (`constructor_method.rs`).
+        // Derived from kotlinc output (probe `d` of row 15u35a5aaa). Before this, the `int` was stored unboxed.
+        if pushed.len() == 1 && descriptor.starts_with('L') {
+            pushed = code::box_for(&mut code, &pushed, &property.ty);
         }
         code::checkcast_parameter(&mut code, initializer, &pushed, &property.ty)?;
         code::mark_field_store_line(&mut code, initializer);

@@ -915,6 +915,14 @@ pub(super) fn expands_inline(expr: &Expr<'_>) -> bool {
 // `c.code - d.code` has `line 1: 0, 1: 1, 1: 2`: the `1` after the left `c.code`, the `2` after the
 // right `d.code`). Only an inline operand arms it: after a plain call the reset is spent (`aliasvis15m`).
 // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumber
+/// Marks an operand that is a primitive inline call of kind `kind` as consumed as that primitive (`both(5) { .. } + 1`):
+/// its box at the store is removed, as kotlinc does (row 15u21a5aac, probe `c1`). The caller resets the flag after
+/// the operand is lowered.
+pub(super) fn primitive_inline_operand(code: &mut Code<'_>, operand: &Expr<'_>, kind: &str) {
+    code.inline_result_primitive = crate::inline::is_primitive_inline_call(operand)
+        && descriptor(&operand.ty()).is_ok_and(|d| d == kind);
+}
+
 pub(super) fn int_operation<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -932,7 +940,9 @@ pub(super) fn int_operation<'a>(
     // The left operand is lowered with nothing pushed, on the operator's line (`s.substring(1).toInt() + 1`:
     // derived from kotlinc output, probes d, h, l of row 15u41i5c2).
     let outer_line = std::mem::replace(&mut code.operand_line, (line != 0).then_some(line));
+    primitive_inline_operand(code, receiver, "I");
     let left = platform_receiver(code, facades, receiver, "I");
+    code.inline_result_primitive = false;
     code.operand_line = outer_line;
     let mut left = left?;
     if platform_wrapper_primitive(receiver) == Some("I") && left == crate::lambda::boxed("I") {
@@ -962,7 +972,9 @@ pub(super) fn int_operation<'a>(
         code.line_mark(mapped);
     }
     code.operands.push("I".to_owned());
+    primitive_inline_operand(code, argument, "I");
     let right = expression(code, facades, argument);
+    code.inline_result_primitive = false;
     code.operands.pop();
     let mut right = right?;
     // A platform `Int!` call as the right operand (`a() + a()`) is checked under the call's text, then read

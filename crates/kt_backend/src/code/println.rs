@@ -1118,7 +1118,10 @@ pub(super) fn println<'a>(
     );
     code.println_inline_call =
         matches!(value, Expr::Call { function, .. } if function.flags.inline);
+    // A primitive inline call printed as its own type is `println(I)`, so its value is not boxed (row 15u21a5aa).
+    code.inline_result_primitive = crate::inline::is_primitive_inline_call(value);
     let pushed = expression(code, facades, value);
+    code.inline_result_primitive = false;
     code.println_inline_call = false;
     code.println_argument_call = false;
     code.inline_object_sink = false;
@@ -2032,9 +2035,20 @@ pub(super) fn try_expression_lowered<'a>(
     // `Any`) has `astore 6` for `ex` in the unoptimized code, and `astore 5` after the optimizer when the slot
     // stays unused, `astore 6` when a later `istore 5` keeps it (`e2`, `f2`). The unused slot goes at the method
     // level, as kotlinc's `removeUnusedLocalVariables` drops it (compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/common/Util.kt).
-    let statement_saved = statement_value.as_deref().map(|descriptor| {
+    let statement_saved = statement_value.as_deref().map(|value_descriptor| {
         let saved = code.save_slots();
-        code.temporary(descriptor);
+        let slot = code.temporary(value_descriptor);
+        // A `Long` or `Double` body of a `try` whose type is a reference (`Any`, a `Unit` catch) is boxed into the
+        // value's temporary, and the store is dead. kotlinc's `RedundantBoxingMethodTransformer` removes the box and
+        // widens the slot, so every slot above it moves up by one (`wide_box_shift`, as `inline.rs` does for a wide
+        // primitive result). Derived from kotlinc output and `-Xno-optimize`: probe `p5` (`try { l.strict(6) }` with a
+        // `Long` result and a `println` of a `Long` after it: the loop variable is `istore 4`, not `istore_3`).
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingMethodTransformer.kt:buildVariablesRemapping
+        if value_descriptor.starts_with('L')
+            && descriptor(&body.ty()).is_ok_and(|d| d == "J" || d == "D")
+        {
+            code.wide_boxes.push(slot);
+        }
         saved
     });
     // The gaps of the body's jumps out of its `finally`s: the catch clauses leave them out (kotlinc's

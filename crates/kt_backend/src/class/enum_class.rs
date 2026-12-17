@@ -768,7 +768,7 @@ pub(super) fn has_constant_initializer(checked: &CheckedClass<'_>, name: &str) -
 /// and the numeric types checked with a scratch `Shapes` class).
 // Kotlin: compiler/fir/fir-serialization/src/org/jetbrains/kotlin/fir/serialization/FirElementSerializer.kt:serializeProperty
 // (`canBeUsedForConstVal`; its definition is not in the fetched sources, so the list above is derived from kotlinc).
-pub(super) fn can_be_used_for_const_val(ty: &Type) -> bool {
+pub(crate) fn can_be_used_for_const_val(ty: &Type) -> bool {
     match ty {
         Type::Class {
             id,

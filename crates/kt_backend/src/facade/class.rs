@@ -569,7 +569,11 @@ pub fn class<'a>(
                     .symbol
                     .declaration
                     .map_or(0, |declaration| declaration.order),
-                constant: !property.symbol.is_var && has_literal_initializer(property),
+                // `HAS_CONSTANT` only for a type that can be a `const val` (`class/enum_class.rs`, `can_be_used_for_const_val`):
+                // `val plain: Any? = 5` has none (derived from kotlinc output, probe `h6`, row 15u35a5aaa).
+                constant: !property.symbol.is_var
+                    && has_literal_initializer(property)
+                    && crate::class::can_be_used_for_const_val(&property.symbol.ty),
                 is_const,
                 internal: property.symbol.visibility == Visibility::Internal,
                 mutable: property.symbol.is_var,
@@ -1432,7 +1436,10 @@ pub(super) fn property_initializer<'a>(
                 code.initializer_copy
                     .replace(("special".to_owned(), "<clinit>".to_owned()))
             });
+            // The copy's expansions are recorded as the copy's, so the source map leaves them out.
+            facades.set_copying(code.file, copy.is_some());
             let pushed = code::expression(&mut code, facades, delegate);
+            facades.set_copying(code.file, false);
             if let Some(copy) = copy {
                 code.method_markers = saved_markers;
                 code.initializer_copy = copy;
@@ -1517,6 +1524,12 @@ pub(super) fn property_initializer<'a>(
         code.initializer_copy = copy;
         code.function_name = function;
         let mut pushed = pushed?;
+        // A primitive stored in a property of a reference type is boxed to its wrapper first, then cast to the
+        // declared supertype as below: `val plain: Any? = 5` is `iconst_5; Integer.valueOf; putstatic`, and
+        // `val n: Number = 5` adds `checkcast Number`. Derived from kotlinc output (probe `h6`, row 15u35a5aaa).
+        if pushed.len() == 1 && descriptor.starts_with('L') {
+            pushed = code::box_for(&mut code, &pushed, &property.symbol.ty);
+        }
         // A class value stored in a property of a declared supertype is cast to it, as a field of a class or an
         // object is (`class.rs`, `initialize_properties_and_inits`): `val plain: X = object : X { }` is
         // `checkcast X; putstatic plain`. Derived from kotlinc output, probe `15u44e1b` (`MainKt.<clinit>`).
@@ -1540,8 +1553,10 @@ pub(super) fn property_initializer<'a>(
         code.free_temporaries(saved);
     }
     // A static initializer that builds `$$delegatedProperties` has no line table (derived from kotlinc output,
-    // probe `d1`, as an object's does, fixture `delegprop15r44a1a5`).
-    if properties.iter().any(interface_delegate) {
+    // probe `d1`, as an object's does, fixture `delegprop15r44a1a5`). The array holds the `Delegates` properties
+    // and the local user delegates alike (`emit_file_delegated_properties`), so a top-level `by lazy` beside a
+    // local user delegate has none either (probe `g`, row 15u35a5aa: kotlinc writes no `line 10: 26` in `<clinit>`).
+    if properties.iter().any(interface_delegate) || local_delegates.iter().any(|local| local.user) {
         code.drop_all_lines();
     }
     code.op(op::RETURN);

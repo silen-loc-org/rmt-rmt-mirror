@@ -413,6 +413,15 @@ pub(super) fn statement_line(statement: &kt_front::fir::Statement<'_>) -> Option
 
 /// A constant that is the JVM default of its field's type: zero of a number, `false`, `null`, or the
 /// zero char (a field starts with it, so kotlinc stores none).
+/// Whether a field initialized with `value` is left unstored. `null` always is; the JVM default of a primitive is
+/// (derived from kotlinc output, probe `d` of row 15u35a5aaa: `val enabled: Any = false` in an object is stored as
+/// `Boolean.FALSE`, `val a: Any? = 0` as `Integer.valueOf(0)`). A reference field of any other value is stored.
+pub(super) fn is_default_store(value: &kt_front::fir::Constant, ty: &Type) -> bool {
+    matches!(value, kt_front::fir::Constant::Null)
+        || (code::descriptor(ty).is_ok_and(|descriptor| descriptor.len() == 1)
+            && is_default_constant(value))
+}
+
 pub(super) fn is_default_constant(value: &kt_front::fir::Constant) -> bool {
     use kt_front::fir::Constant;
     match value {
@@ -535,7 +544,7 @@ pub(super) fn initialize_properties<'a>(
         // (derived from kotlinc output: `private var count = 0L` and `val f = 0` have no `putfield`).
         if matches!(
             initializer,
-            Expr::Const { value, .. } if is_default_constant(value)
+            Expr::Const { value, .. } if is_default_store(value, &initialized.symbol.ty)
         ) {
             continue;
         }
@@ -568,6 +577,12 @@ pub(super) fn initialize_properties<'a>(
         code.function_name = function;
         code.enclosing_method = saved_enclosing;
         let mut pushed = pushed?;
+        // A primitive stored in a field of a reference type is boxed to its wrapper first, then cast to the declared
+        // supertype as below (`val a: Any? = 5` is `aload_0; iconst_5; Integer.valueOf; putfield`; `val n: Number = 5`
+        // adds `checkcast Number`). Derived from kotlinc output (probe `h6`, row 15u35a5aaa).
+        if pushed.len() == 1 && descriptor.starts_with('L') {
+            pushed = code::box_for(code, &pushed, &initialized.symbol.ty);
+        }
         // A field takes a value of its declared class (a reference of another type is cast to it).
         if pushed.starts_with('L') && descriptor.starts_with('L') && pushed != descriptor {
             code::checkcast_parameter(code, initializer, &pushed, &initialized.symbol.ty)?;

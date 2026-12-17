@@ -3309,6 +3309,7 @@ pub(super) fn expression_inner<'a>(
             let mutable = kotlin_class.as_deref().and_then(mutable_cast_method);
             let mutable_check = kotlin_class.as_deref().and_then(mutable_type_check);
             // A computed operand is evaluated once, into a temporary that both pushes read.
+            let mut branch_cast = false;
             let temporary = match operand.as_ref() {
                 Expr::GetLocal { .. } => None,
                 // A local or a stable property read smart cast to a function type (`x as F; x as? F`) is copied
@@ -3329,6 +3330,53 @@ pub(super) fn expression_inner<'a>(
                     let pushed = expression(code, facades, inner)?;
                     let slot = code.temporary(&pushed);
                     code.store(&pushed, slot);
+                    Some((slot, pushed))
+                }
+                // A safe property read smart cast to a function type (`o?.q as F; o?.q as? F`): the smart cast's
+                // `checkcast` stays in the not-null branch of the safe access, and the temporary holds the cast value
+                // (derived from kotlinc output, probe `pf` of row 15u35g1acaa: `aload_0; dup; ifnull; getQ;
+                // checkcast Function2; goto; pop; aconst_null; astore_2`, then `isFunctionOfArity` on the temporary).
+                Expr::TypeOp {
+                    operator: kt_front::fir::TypeOperator::SmartCast,
+                    operand: inner,
+                    target: smart_target,
+                    ty: smart_ty,
+                    line: smart_line,
+                } if function_type_arity(target).is_some()
+                    && matches!(
+                        inner.as_ref(),
+                        Expr::GetProperty { safe: true, dispatch: Some(_), extension: None, .. }
+                    ) =>
+                {
+                    let Expr::GetProperty {
+                        property,
+                        dispatch: Some(receiver),
+                        ty: read_ty,
+                        line: read_line,
+                        ..
+                    } = inner.as_ref()
+                    else {
+                        unreachable!("guarded above")
+                    };
+                    let pushed = safe_access(code, facades, receiver, None, None, *read_line, |stacked| {
+                        Expr::TypeOp {
+                            operator: kt_front::fir::TypeOperator::SmartCast,
+                            operand: Box::new(Expr::GetProperty {
+                                property: property.clone(),
+                                dispatch: Some(Box::new(stacked)),
+                                extension: None,
+                                safe: false,
+                                ty: read_ty.clone(),
+                                line: *read_line,
+                            }),
+                            target: smart_target.clone(),
+                            ty: smart_ty.clone(),
+                            line: *smart_line,
+                        }
+                    })?;
+                    let slot = code.temporary(&pushed);
+                    code.store(&pushed, slot);
+                    branch_cast = true;
                     Some((slot, pushed))
                 }
                 other => {
@@ -3374,6 +3422,7 @@ pub(super) fn expression_inner<'a>(
             let declared_function = function_type_arity(target).is_some()
                 && descriptor(&unwrap_smart_cast(operand).ty()).is_ok_and(|d| d == format!("L{class};"));
             let operand_is_erased = declared_function
+                || branch_cast
                 || erased
                     .as_ref()
                     .is_some_and(|erased| descriptor(&operand.ty()).is_ok_and(|d| d == *erased));
