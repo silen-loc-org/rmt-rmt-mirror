@@ -115,8 +115,10 @@ rows one by one itself. Each round:
    `scripts/claim.sh <row>`.
 2. Start one sub-agent per row, all at once, each in its own git worktree (the Agent tool with
    `isolation: "worktree"`, or the host's delegate tool with a worktree). Every sub-agent runs on
-   Haiku 5.5 (`model: "haiku"` on the Agent tool, `claude-haiku-5-5` on a delegate tool), never
-   on Opus or Sonnet; only the lead runs on another model. Its brief: the row, its
+   Haiku 5.5 at high reasoning effort (`model: "haiku"` and `effort: "high"` on the Agent tool,
+   `claude-haiku-5-5` with high effort in `target.options` on a delegate tool), never at the
+   default or medium effort, and never on Opus or Sonnet; only the lead runs on another model.
+   Its brief: the row, its
    fixture, this file. A sub-agent loads the caveman skill, follows steps 1 to 6 of the procedure
    in its worktree, updates its roadmap row, commits on its branch, and reports the branch, the
    measured outcome (fixtures, gate) and the row's new status. It does not land and does not
