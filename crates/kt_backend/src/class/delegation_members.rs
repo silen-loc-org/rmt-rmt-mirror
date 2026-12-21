@@ -1477,6 +1477,7 @@ pub(super) fn delegation_members(
                     }
                 }
                 out.properties.push(PropertySignature {
+                    receiver_outer_arguments: Vec::new(),
                     delegate_method: None,
                     type_parameter_offset: 0,
                     type_parameters: Vec::new(),

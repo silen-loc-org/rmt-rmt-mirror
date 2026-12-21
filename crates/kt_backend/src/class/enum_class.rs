@@ -1340,6 +1340,7 @@ pub(super) fn interface_class<'a>(
         // An abstract `var` is a `var` with a setter (`IS_VAR`, `HAS_SETTER`).
         let abstract_var = property.is_var && !default_getter;
         property_signatures.push(PropertySignature {
+            receiver_outer_arguments: Vec::new(),
             delegate_method: None,
             type_parameter_offset: 0,
             type_parameters: Vec::new(),
@@ -1619,10 +1620,11 @@ pub(super) fn enum_class<'a>(
     let [constructor] = symbol.constructors.as_slice() else {
         return Err(format!("enum {name}: one primary constructor is expected"));
     };
+    // A `vararg` parameter is its array (`[I`, `[Ljava/lang/String;`), as a class's constructor (`parameter_descriptor`).
     let parameter_descriptors: String = constructor
         .params
         .iter()
-        .map(|parameter| code::descriptor(&parameter.ty))
+        .map(code::parameter_descriptor)
         .collect::<Result<_, _>>()?;
     let enum_constructor_descriptor = format!("(Ljava/lang/String;I{parameter_descriptors})V");
     // The enum's constructor parameters, by name and descriptor: the marker constructor takes them after the name and
@@ -1630,8 +1632,18 @@ pub(super) fn enum_class<'a>(
     let enum_parameters: Vec<(String, String)> = constructor
         .params
         .iter()
-        .map(|parameter| Ok((parameter.name.clone(), code::descriptor(&parameter.ty)?)))
+        .map(|parameter| {
+            Ok((
+                parameter.name.clone(),
+                code::parameter_descriptor(parameter)?,
+            ))
+        })
         .collect::<Result<_, String>>()?;
+    // `ACC_VARARGS` only when the last parameter is the `vararg` (`constructor_method.rs`).
+    let vararg = constructor
+        .params
+        .last()
+        .is_some_and(|parameter| parameter.vararg_element.is_some());
     let entries = &symbol.enum_entries;
     // An enum with an entry body, or with an abstract member, is abstract: its entries are subclasses.
     let abstract_enum = checked
@@ -1763,14 +1775,30 @@ pub(super) fn enum_class<'a>(
     let parameters: Vec<(String, String)> = constructor
         .params
         .iter()
-        .map(|parameter| Ok((parameter.name.clone(), code::descriptor(&parameter.ty)?)))
+        .map(|parameter| {
+            Ok((
+                parameter.name.clone(),
+                code::parameter_descriptor(parameter)?,
+            ))
+        })
         .collect::<Result<_, String>>()?;
     let enum_ctor_sig = {
         let mut text = String::from("(");
         for parameter in &constructor.params {
-            match parameter_generic_signature(&parameter.ty, facades)? {
-                Some(sig) => text.push_str(&sig),
-                None => text.push_str(&code::descriptor(&parameter.ty)?),
+            match &parameter.vararg_element {
+                // The array of a `vararg`: `[` and the element's generic form (`[LOuter<Ljava/lang/String;>.In;`,
+                // probe `enumva`; `[I` for `Int`, probe `enumplain`).
+                Some(element) => {
+                    text.push('[');
+                    match parameter_generic_signature(element, facades)? {
+                        Some(sig) => text.push_str(&sig),
+                        None => text.push_str(&code::descriptor(element)?),
+                    }
+                }
+                None => match parameter_generic_signature(&parameter.ty, facades)? {
+                    Some(sig) => text.push_str(&sig),
+                    None => text.push_str(&code::descriptor(&parameter.ty)?),
+                },
             }
         }
         text.push_str(")V");
@@ -1801,6 +1829,7 @@ pub(super) fn enum_class<'a>(
         &parameters,
         &stored,
         &enum_constructor_descriptor,
+        vararg,
         enum_ctor_sig,
         &checked.property_initializers,
         facades,
@@ -1960,33 +1989,50 @@ pub(super) fn enum_class<'a>(
         parameter_name: None,
         outer_arguments: Vec::new(),
     };
-    // A `vararg` constructor parameter of an enum: its `<init>` descriptor and `ValueParameter` are not right yet
-    // (probes `enumplain`, `enumva`: `NoSuchMethodError: E.<init>(String, int)`), so it is refused (row 15u20j1f2).
-    if constructor
-        .params
-        .iter()
-        .any(|parameter| parameter.vararg_element.is_some())
-    {
-        return Err(format!(
-            "enum {name}: a `vararg` constructor parameter is not lowered yet (row 15u20j1f2)"
-        ));
-    }
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/FunctionCodegen.kt:calculateMethodFlags
+    // (the enum constructor of a `vararg` is `ACC_VARARGS`, derived from kotlinc output, probe `enumplain`:
+    // `private E(String, int, int[])` with flags `0x0082`). The metadata's `ValueParameter` of a `vararg` is the
+    // element's `vararg_element_type`, as the class's primary constructor writes it (`lower.rs`, derived from kotlinc
+    // output, probe `enumplain`).
     let enum_ctor_params: Vec<ValueParameter> = constructor
         .params
         .iter()
         .map(|parameter| {
+            let (class_name, arguments, vararg_element) = match &parameter.vararg_element {
+                Some(element) => (
+                    code::vararg_class_name(element),
+                    if code::is_primitive_vararg(element) {
+                        Vec::new()
+                    } else {
+                        code::type_args_refs(
+                            &[],
+                            &[],
+                            &[kt_front::types::TypeArg::Type(
+                                kt_front::types::Variance::Invariant,
+                                element.clone(),
+                            )],
+                        )?
+                    },
+                    Some(Box::new(code::type_signature_ref(&[], &[], element)?)),
+                ),
+                None => (
+                    code::metadata_class(&parameter.ty)?,
+                    code::type_argument_refs(&[], &[], &parameter.ty)?,
+                    None,
+                ),
+            };
             Ok::<_, String>(ValueParameter {
                 noinline: parameter.noinline,
                 crossinline: parameter.crossinline,
                 name: parameter.name.clone(),
-                class_name: code::metadata_class(&parameter.ty)?,
+                class_name,
                 nullable: code::is_marked_nullable(&parameter.ty),
                 type_parameter: None,
-                arguments: code::type_argument_refs(&[], &[], &parameter.ty)?,
+                arguments,
                 declares_default: parameter.has_default,
                 alias: code::type_alias_ref(&[], &[], &parameter.ty)?,
                 extension: parameter.ty.is_extension_function(),
-                vararg_element: None,
+                vararg_element,
                 flexible: None,
             })
         })
@@ -2001,6 +2047,7 @@ pub(super) fn enum_class<'a>(
         let private_prop = property.visibility == Visibility::Private;
         let jvm_field = code::is_jvm_field(property);
         enum_property_signatures.push(PropertySignature {
+            receiver_outer_arguments: Vec::new(),
             delegate_method: None,
             type_parameter_offset: 0,
             type_parameters: Vec::new(),
@@ -2108,8 +2155,11 @@ pub(super) fn enum_class<'a>(
             parameter_outer_arguments: constructor
                 .params
                 .iter()
-                .map(|parameter| code::outer_type_argument_refs(&[], &[], &parameter.ty))
-                .collect::<Result<_, _>>()?,
+                .map(|parameter| match &parameter.vararg_element {
+                    Some(_) => Ok(Vec::new()),
+                    None => code::outer_type_argument_refs(&[], &[], &parameter.ty),
+                })
+                .collect::<Result<_, String>>()?,
             descriptor: enum_constructor_descriptor.clone(),
             flags: PRIVATE_VISIBILITY,
             annotations: Vec::new(),
@@ -2177,6 +2227,7 @@ pub(super) fn enum_constructor<'a>(
     parameters: &[(String, String)],
     stored: &[Option<(String, String)>],
     descriptor: &str,
+    vararg: bool,
     signature: Option<String>,
     initializers: &[kt_front::check::CheckedProperty<'a>],
     facades: &Module<'a>,
@@ -2230,7 +2281,7 @@ pub(super) fn enum_constructor<'a>(
     let end = code.new_label();
     code.mark(end);
     let method = MethodNode {
-        access: op::ACC_PRIVATE,
+        access: op::ACC_PRIVATE | if vararg { op::ACC_VARARGS } else { 0 },
         name: "<init>".to_owned(),
         descriptor: descriptor.to_owned(),
         signature,
@@ -2328,6 +2379,7 @@ pub(super) fn enum_body_property_signature(
         0
     };
     Ok(PropertySignature {
+        receiver_outer_arguments: Vec::new(),
         delegate_method: None,
         type_parameter_offset: 0,
         type_parameters: Vec::new(),

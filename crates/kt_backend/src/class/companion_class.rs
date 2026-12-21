@@ -183,6 +183,10 @@ pub(super) fn enum_initializer(
             }) if !bodies.contains(entry) => {
                 code.set_names(arguments.locals);
                 let function = std::mem::replace(&mut code.function_name, "_init_".to_owned());
+                // The temporaries of an entry's arguments (a `vararg`'s array) are dead once its constructor is
+                // called, so the next entry's temporary takes the same slot (derived from kotlinc output, probe
+                // `enumplain`: `A(1, 2)` and `C(3)` both `astore_0`).
+                let saved = code.save_slots();
                 let mask = code::arguments(&mut code, arguments.facades, constructor, args);
                 code.function_name = function;
                 if mask? != 0 {
@@ -197,6 +201,7 @@ pub(super) fn enum_initializer(
                     arguments.constructor.to_owned(),
                     false,
                 ));
+                code.free_temporaries(saved);
             }
             _ => code.insn(Insn::Method(
                 op::INVOKESPECIAL,
@@ -1496,6 +1501,7 @@ pub(super) fn companion_class<'a>(
                         });
                     }
                     property_signatures.push(PropertySignature {
+                        receiver_outer_arguments: Vec::new(),
                         outer_arguments: Vec::new(),
                         delegate_method: None,
                         type_parameter_offset: 0,
@@ -1647,6 +1653,7 @@ pub(super) fn companion_class<'a>(
                         setter_name = format!("{setter_name}${}", facades.module_suffix());
                     }
                     property_signatures.push(PropertySignature {
+                        receiver_outer_arguments: Vec::new(),
                         delegate_method: None,
                         type_parameter_offset: 0,
                         enum_constructor: false,
@@ -1930,6 +1937,7 @@ pub(super) fn companion_class<'a>(
                         group,
                     ));
                     property_signatures.push(PropertySignature {
+                        receiver_outer_arguments: Vec::new(),
                         delegate_method: None,
                         type_parameter_offset: 0,
                         type_parameters: Vec::new(),
@@ -2041,6 +2049,7 @@ pub(super) fn companion_class<'a>(
                         group,
                     ));
                     property_signatures.push(PropertySignature {
+                        receiver_outer_arguments: Vec::new(),
                         delegate_method: None,
                         type_parameter_offset: 0,
                         type_parameters: Vec::new(),
@@ -2344,6 +2353,7 @@ pub(super) fn companion_class<'a>(
                 let synthetic_method = (jvm_static || code::property_published_api(property))
                     .then(|| format!("{getter}$annotations"));
                 property_signatures.push(PropertySignature {
+                    receiver_outer_arguments: Vec::new(),
                     delegate_method: None,
                     type_parameter_offset: 0,
                     type_parameters: Vec::new(),

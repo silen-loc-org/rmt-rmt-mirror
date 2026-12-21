@@ -5988,6 +5988,7 @@ pub(super) fn expression_inner<'a>(
             let switches_before = code.switch_lowered;
             let shape_ok = |branch: &kt_front::fir::WhenBranch<'a>| {
                 matches!(branch.body, Expr::IncDec { .. } | Expr::Block { .. })
+                    || super::jump::inline_lambda_increment(&branch.body)
                     || is_nothing(&branch.body.ty())
                     || is_unit(&branch.body.ty())
             };
@@ -6015,11 +6016,11 @@ pub(super) fn expression_inner<'a>(
                 && !joined
                 && (!same_type || branches.iter().all(shape_ok));
             // A branch that is an inline call of a lambda whose last statement is an increment (`run { x++ }`): kotlinc
-            // writes the branch without its value and with `nop`s rmt does not write (probe `p6`, row 15r44c5d). The
-            // value is kept and popped at the join, so the bytes differ. Refused until lowered; the `if` form is row 15r44c5.
+            // writes the branch without its value (probe `p6`, row 15r44c5d1). A discarded `when` lowers it (`shape_ok`,
+            // `when_branch`); a value `when` keeps the value, so it is refused. The `if` form is row 15r44c5.
             if let Some(branch) = branches
                 .iter()
-                .find(|branch| super::jump::inline_lambda_increment(&branch.body))
+                .find(|branch| !discarded && super::jump::inline_lambda_increment(&branch.body))
             {
                 return Err(format!(
                     "line {}: an increment as the result of an inlined lambda in a when branch is not lowered yet (row 15r44c5d)",

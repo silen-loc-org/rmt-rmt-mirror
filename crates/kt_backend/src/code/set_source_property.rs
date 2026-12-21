@@ -1759,8 +1759,14 @@ pub(super) fn package_property<'a>(
         if symbol.is_lateinit {
             lateinit_read_check(code, &symbol.name);
         }
-    } else if (file == code.file || is_jvm_field(symbol)) && !delegated && !computed {
+    } else if ((file == code.file && code.owner == facade) || is_jvm_field(symbol))
+        && !delegated
+        && !computed
+    {
         // A `@JvmField` property is read with `getstatic` from any file (derived from kotlinc output, probe `i`).
+        // Any other field is private to the facade: another class of the file (a class, a lambda class) calls the
+        // getter (kotlinc output, lead probe `target/probe-lead/tg/b.kt`: `K.g` is `invokestatic BKt.getName()`;
+        // a `getstatic` there was an `IllegalAccessError`, row 15u20j1f2a).
         code.insn(Insn::Field(
             op::GETSTATIC,
             facade,

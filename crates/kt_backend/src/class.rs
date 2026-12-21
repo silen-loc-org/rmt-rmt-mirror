@@ -128,11 +128,22 @@ fn companion_delegates_lowered(checked: &CheckedClass<'_>) -> bool {
                 && !code::private_setter(&initialized.symbol)
                 && code::descriptor(&initialized.symbol.ty)
                     .is_ok_and(|d| interface_value_cast(&initialized.symbol.name, &d).is_ok())
-                && matches!(
-                    initialized.delegate.as_ref(),
-                    Some(Expr::Call { function, .. }) if matches!(function.name.as_str(), "observable" | "vetoable")
-                )
+                && initialized
+                    .delegate
+                    .as_ref()
+                    .is_some_and(is_observable_or_not_null_call)
         })
+}
+
+/// Whether a delegate is `Delegates.observable`, `vetoable` or `notNull` (rows 15r44a1a2c2, 15r44a1a2d2a1): a companion
+/// or a class member of these is lowered through `ReadWriteProperty` accessors. Derived from kotlinc output (probes
+/// `compnn15r44a1a2d2a1`, `memnn15r44a1a2d2a1`): `notNull` is a `Delegates` member too, with no argument.
+pub(crate) fn is_observable_or_not_null_call(delegate: &Expr<'_>) -> bool {
+    matches!(delegate, Expr::Call { function, .. }
+        if matches!(function.name.as_str(), "observable" | "vetoable")
+            || (function.name == "notNull"
+                && matches!(&function.owner, Owner::Class(owner)
+                    if owner.package == "kotlin.properties" && owner.relative == "Delegates")))
 }
 
 /// The unboxing of a `Map` value read as a property's type: `checkcast Number; intValue` for an `Int`,

@@ -127,8 +127,8 @@ pub fn class<'a>(
             "class {name}: delegated properties are lowered only in classes and objects yet"
         ));
     }
-    // A `Delegates` property of a companion is lowered as `observable` or `vetoable` of a reference or primitive
-    // type (rows 15r44a1a2c2, 15r44a1a2c4, 15r44a1a2c9 for `private`).
+    // A `Delegates` property of a companion is lowered as `observable`, `vetoable` or `notNull` of a reference or
+    // primitive type (rows 15r44a1a2c2, 15r44a1a2c4, 15r44a1a2c9 for `private`, 15r44a1a2d2a1 for `notNull`).
     if symbol.kind == ClassKind::Companion
         && checked.property_initializers.iter().any(|initialized| {
             initialized
@@ -544,6 +544,14 @@ pub fn class<'a>(
                 .map_or(0, |declaration| declaration.order),
             has_field,
             receiver: member_extension_receiver(property, &class_scope, &property_scope)?,
+            // The outer type's arguments of an extension receiver that is an inner class of a generic class (derived
+            // from kotlinc output, probe `proprecv` of row 15u20j1e1: `outer_type` `Outer<String>`).
+            receiver_outer_arguments: match &property.receiver {
+                Some(receiver) => {
+                    code::outer_type_argument_refs(&class_scope, &property_scope, receiver)?
+                }
+                None => Vec::new(),
+            },
             field_name: own_delegate_field
                 .as_ref()
                 .map(|_| format!("{}$delegate", property.name)),

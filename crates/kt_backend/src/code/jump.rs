@@ -982,7 +982,13 @@ pub(super) fn if_statement<'a>(
     code.kept_branch_value =
         otherwise.is_some_and(|o| increment_branch(then) && if_branch_types_differ(then, o));
     code.discard_wrapper_branch = discards_value;
+    // A discarded `if` with `else` whose branches are inline calls of a lambda ending in an increment (`run { x++ }`): lowered
+    // as a discarded `when` branch is (`when_inline_increment`), and the then-branch's call is on the compare's line
+    // (`when_then_increment`). Derived from kotlinc output, probe `ifrun15r44c5` (row 15r44c5).
+    code.when_inline_increment = otherwise.is_some() && inline_lambda_increment(then);
+    code.when_then_increment = otherwise.is_some() && inline_lambda_increment(then);
     branch(code, facades, then)?;
+    code.when_then_increment = false;
     code.if_branch = false;
     lateinit_then_done(code, &mut split, then);
     match otherwise {
@@ -997,6 +1003,7 @@ pub(super) fn if_statement<'a>(
             code.kept_branch_value =
                 increment_branch(otherwise) && if_branch_types_differ(then, otherwise);
             code.discard_wrapper_branch = discards_value;
+            code.when_inline_increment = inline_lambda_increment(otherwise);
             branch(code, facades, otherwise)?;
             code.if_branch = false;
             lateinit_join(code, split, is_nothing(&otherwise.ty()));
@@ -1345,6 +1352,7 @@ pub(super) fn branch<'a>(
 ) -> Result<(), String> {
     let kept_value = std::mem::take(&mut code.kept_branch_value);
     let discard_wrapper = std::mem::take(&mut code.discard_wrapper_branch);
+    let when_increment = std::mem::take(&mut code.when_inline_increment);
     match expr {
         Expr::Block { statements, .. } => {
             // Only a primitive value (`out.add(v)`: `Z`, `c + 1`: `I`) discarded in an `if` with `else` ends the scope before its
@@ -1403,7 +1411,8 @@ pub(super) fn branch<'a>(
             // A branch that is an inline call of a lambda whose last statement is an increment: kotlinc writes the
             // branch without its value and a `nop` (not measured, row 15r44c5). Measured: a `then` branch `run { x++ }`
             // differs only in one line entry (the `goto`'s line, probe `c5`), an `else` one in its `nop`s (probe `c5b`).
-            if inline_lambda_increment(other) {
+            // A discarded `when` branch of this shape is lowered (`when_inline_increment`, row 15r44c5d1).
+            if !when_increment && inline_lambda_increment(other) {
                 return Err(format!(
                     "line {}: an increment as the result of an inlined lambda in a branch is not lowered yet (row 15r44c5)",
                     other.line()
@@ -1420,7 +1429,7 @@ pub(super) fn branch<'a>(
                     other.line()
                 ));
             }
-            code.statement_call = boxed;
+            code.statement_call = boxed || when_increment;
             code.boxed_branch = boxed;
             // A safe inline call that is a bare branch (`is X -> o?.let { }`) is discarded where it is, as a statement
             // is (`safe_call_with`): its null path pops the receiver and writes no `Unit` (probe `p1`, row 15u41jabb).
@@ -1437,7 +1446,11 @@ pub(super) fn branch<'a>(
                     && !code
                         .value_popped_bodies
                         .contains(&(std::ptr::from_ref(other) as usize));
+            // The inlined lambda's line is the `when` line already marked at the compare (`call_line_marked`): kotlinc
+            // writes no second entry at the branch's start (derived from kotlinc output, probe `p6`, row 15r44c5d2).
+            code.call_line_marked = when_increment;
             let pushed = expression(code, facades, other);
+            code.call_line_marked = false;
             code.statement_increment = false;
             code.call_discarded = false;
             code.statement_call = false;

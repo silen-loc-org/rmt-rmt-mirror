@@ -695,6 +695,12 @@ pub fn class<'a>(
                     flexible: None,
                 },
                 receiver,
+                // The outer type's arguments of an extension receiver that is an inner class of a generic class
+                // (derived from kotlinc output, probe `proprecv` of row 15u20j1e1, as `lower_function` writes them).
+                receiver_outer_arguments: match &property.symbol.receiver {
+                    Some(receiver) => code::outer_type_argument_refs(&[], &scope, receiver)?,
+                    None => Vec::new(),
+                },
                 type_parameters,
                 private,
                 // A `private set` of a wider property: the not-default flags and the `value` parameter
@@ -1419,6 +1425,34 @@ pub(super) fn custom_property_setter<'a>(
     code.backing_field = None;
     let end = code.new_label();
     code.mark(end);
+    // The setter's `Signature` names an extension receiver with type arguments, as the getter's does. Derived from
+    // kotlinc output (probe `innerextvar15u20j1e1`: a `var` of `Outer<String>.In` has `(LOuter<Ljava/lang/String;>.In;I)V`).
+    let (names, scope) = property_scope(&property.symbol)?;
+    let signature = match &property.symbol.receiver {
+        Some(receiver) if code::has_type_arguments(receiver) => {
+            let mut text = String::new();
+            if !names.is_empty() {
+                text.push('<');
+                for (name, id) in names.iter().zip(&property.symbol.type_params) {
+                    text.push_str(&type_parameter_signature(
+                        name,
+                        &facades.type_param_bounds(*id),
+                        &scope,
+                        facades,
+                    )?);
+                }
+                text.push('>');
+            }
+            let recv_sig = code::parameter_generic_descriptor(receiver, &scope, facades)?;
+            let value_sig = generic_property_signature(&property.symbol.ty, &scope)?;
+            text.push_str(&format!(
+                "({recv_sig}{})V",
+                value_sig.as_deref().unwrap_or(descriptor)
+            ));
+            Some(text)
+        }
+        _ => None,
+    };
     let private =
         code::private_setter(&property.symbol) || property.symbol.visibility == Visibility::Private;
     let value_annotations: Vec<_> = nullability.map(annotation).into_iter().collect();
@@ -1438,7 +1472,7 @@ pub(super) fn custom_property_setter<'a>(
         },
         name: code::setter_name(&property.symbol.name),
         descriptor: format!("({}{descriptor})V", receiver_desc.as_deref().unwrap_or("")),
-        signature: None,
+        signature,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),

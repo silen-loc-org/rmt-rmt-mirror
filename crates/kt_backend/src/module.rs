@@ -2573,11 +2573,10 @@ fn inline_body<'a>(function: &CheckedFunction<'a>) -> Option<InlineBody<'a>> {
 }
 
 /// The inner classes of a generic class (`class Outer<U> { inner class In }`) that a signature of the module
-/// names without its outer type's arguments (`Outer<U>.In`): a supertype, a property's extension receiver. kotlinc
-/// writes the outer type's arguments in those signatures, which is not written yet (row 15u38u3). Every other
-/// position is written with its outer arguments (a constructor's parameter, a function's receiver, parameter,
-/// `vararg` element or result, a property's type, and the type arguments of those): rows 15u20c1, 15u20j1a to
-/// 15u20j1f. Only a class's own signatures and the top-level ones are read; a local `val` of the type writes no
+/// names without its outer type's arguments (`Outer<U>.In`): a supertype. kotlinc writes the outer type's arguments
+/// in those signatures, which is not written yet (row 15u38u3). Every other position is written with its outer
+/// arguments (a constructor's parameter, a function's or a property's receiver, parameter, `vararg` element or
+/// result, a property's type, and the type arguments of those): rows 15u20c1, 15u20j1a to 15u20j1f, 15u20j1e1. Only a class's own signatures and the top-level ones are read; a local `val` of the type writes no
 /// signature (probe `g2`).
 fn generic_inner_signature_classes(
     check: &ModuleCheck<'_>,
@@ -2680,19 +2679,18 @@ fn generic_inner_signature_classes(
         for property in &symbol.properties {
             visit_written(&property.ty, &generic_inner, &mut found);
             if let Some(receiver) = &property.receiver {
-                visit(receiver, &generic_inner, &mut found);
+                visit_written(receiver, &generic_inner, &mut found);
             }
         }
     }
     for function in check.functions.iter().flatten() {
         visit_function(&function.symbol, &mut found, true);
     }
-    // A top-level property's receiver is not written with its outer arguments yet (probe `proprecv`: the metadata's
-    // receiver has no `outer_type`), so it is named without them and refused (row 15u20j1e1).
+    // A property's extension receiver is written with its outer arguments too (row 15u20j1e1, probe `proprecv`).
     for property in check.properties.iter().flatten() {
         visit_written(&property.symbol.ty, &generic_inner, &mut found);
         if let Some(receiver) = &property.symbol.receiver {
-            visit(receiver, &generic_inner, &mut found);
+            visit_written(receiver, &generic_inner, &mut found);
         }
     }
     found

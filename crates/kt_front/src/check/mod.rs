@@ -3388,12 +3388,10 @@ impl<'s, 'a> Checker<'s, 'a> {
         // type argument of the `ReadWriteProperty`. A top-level property (`var` or `val`) also takes
         // `Delegates.notNull()` (not inline, no copy: derived from kotlinc output, probes `p1` to `p4`,
         // `q1`, `q2`; row 15r44a1a2d2a) and a top-level `val` takes `observable` (probe `q1`, row 15r44a1a2d2b).
-        // A class member's `val` and `notNull` are not lowered (probe `r1`, `q4`).
-        let lowered = if top_level {
-            inline_delegate || not_null
-        } else {
-            inline_delegate && is_var
-        };
+        // A class member's `val` (`observable`) and `notNull` are lowered too, `var` or `val`, as a field
+        // `x$delegate` in the class, a static one in an object or companion (derived from kotlinc output, probes `r1`,
+        // `q4`, `r3`, `r4`, `q5`, `q6`; rows 15r44a1a2d2a1, 15r44a1a2d2b1). `notNull` is not inline: no copy class.
+        let lowered = inline_delegate || not_null;
         if lowered
             && id.package == "kotlin.properties"
             && id.relative == "ReadWriteProperty"

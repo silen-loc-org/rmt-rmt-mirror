@@ -864,6 +864,9 @@ pub struct PackagePropertySignature {
     pub name: String,
     pub ty: ValueParameter,
     pub receiver: Option<ValueParameter>,
+    /// The type arguments of the outer class of the receiver when it is an inner class of a generic class
+    /// (`Outer<String>` of `Outer<String>.In`), written in its `outer_type` (row 15u20j1e1).
+    pub receiver_outer_arguments: Vec<TypeArgRef>,
     pub private: bool,
     /// Whether the property is a `val` with a literal initializer (`hasConstant`).
     pub constant: bool,
@@ -1064,10 +1067,11 @@ fn facade_property_message(
         }
         message.message(FIELD_PROPERTY_TYPE_PARAMETER, type_parameter);
     }
+    // The receiver's `outer_type` carries the outer type's arguments (row 15u20j1e1, as a function's receiver).
     if let Some(receiver) = &property.receiver {
         message.message(
             FIELD_PROPERTY_RECEIVER_TYPE,
-            value_type_message(strings, receiver),
+            value_type_message_outer(strings, receiver, &property.receiver_outer_arguments),
         );
     }
     let flags = (if property.private {

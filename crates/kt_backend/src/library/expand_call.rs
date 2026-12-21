@@ -548,6 +548,7 @@ pub(super) fn expand_call<'a>(
     // marked its line already, before its arguments, so the return of this one has no line.
     let in_place_argument = std::mem::take(&mut code.in_place_argument);
     let call_line_marked = std::mem::take(&mut code.call_line_marked);
+    code.marked_call_line = call_line_marked && std::mem::take(&mut code.when_then_increment);
     // The expansions in this one's lambdas have no constructor under them.
     let uninitialized_below = std::mem::take(&mut code.uninitialized_below);
     let stacked_call_line = std::mem::take(&mut code.stacked_call_line);

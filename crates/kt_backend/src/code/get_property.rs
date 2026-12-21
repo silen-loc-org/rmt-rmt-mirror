@@ -163,12 +163,14 @@ pub(super) fn set_package_property<'a>(
             format!("({descriptor})V"),
             false,
         ));
-    } else if (file == code.file || is_jvm_field(symbol))
+    } else if ((file == code.file && code.owner == facade) || is_jvm_field(symbol))
         && !has_custom_setter(symbol)
         && !lateinit_setter
         && !delegated
     {
         // A `@JvmField` var is stored with `putstatic` from any file (derived from kotlinc output, probe `i`).
+        // Any other field is private to the facade: another class of the file calls the setter (kotlinc output,
+        // fixture `topget15u20j1f2a`: `K.bump` calls `MainKt.setCount`; a `putstatic` was an `IllegalAccessError`).
         code.insn(Insn::Field(
             op::PUTSTATIC,
             facade,

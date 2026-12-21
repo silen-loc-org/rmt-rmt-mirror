@@ -8,7 +8,7 @@ use crate::package::{
     LocalDelegatedSignature, MetaAnnotation, TypeArgRef, TypeSignature, ValueParameter,
     abbreviated_type, annotation_message, bound_message, extension_function_annotation,
     local_delegated_message, parameter_flags, return_type_message, type_argument_message,
-    type_parameter_message, value_type_message, value_type_message_outer,
+    type_parameter_message, value_type_message_outer,
 };
 use crate::proto::Message;
 use crate::string_table::StringTable;
@@ -184,6 +184,9 @@ pub struct PropertySignature {
     /// The receiver of an extension property (`String` of `val String.twice`), written as `receiver_type` (field 5),
     /// after the return type (derived from kotlinc output, probe `f1`, row 15r44a5f).
     pub receiver: Option<ValueParameter>,
+    /// The type arguments of the outer class of the receiver when it is an inner class of a generic class
+    /// (`Outer<String>` of `Outer<String>.In`), written in its `outer_type` (row 15u20j1e1).
+    pub receiver_outer_arguments: Vec<TypeArgRef>,
     /// Backing-field annotations, such as `kotlin/jvm/JvmField` (field 34).
     pub backing_field_annotations: Vec<MetaAnnotation>,
     /// A platform type (`ThreadLocal<MessageDigest!>!`), written whole in place of the class, its
@@ -337,10 +340,12 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
         }
         message.message(FIELD_PROPERTY_TYPE_PARAMETER, type_parameter);
     }
+    // The receiver's `outer_type` carries the outer type's arguments (derived from kotlinc output, probe `proprecv`
+    // of row 15u20j1e1: `Outer<String>.In` writes `outer_type` `Outer<String>`), as a function's receiver does.
     if let Some(receiver) = &property.receiver {
         message.message(
             FIELD_PROPERTY_RECEIVER_TYPE,
-            value_type_message(strings, receiver),
+            value_type_message_outer(strings, receiver, &property.receiver_outer_arguments),
         );
     }
     if property.getter_flags != 0 || property.explicit_accessor_flags {

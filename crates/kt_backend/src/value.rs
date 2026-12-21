@@ -960,6 +960,7 @@ pub fn value_class<'a>(
         annotations: Vec::new(),
     };
     let property_signature = PropertySignature {
+        receiver_outer_arguments: Vec::new(),
         outer_arguments: Vec::new(),
         delegate_method: None,
         type_parameter_offset: 0,
@@ -1218,6 +1219,7 @@ fn property_signature_of(
     getter_descriptor: &str,
 ) -> Result<PropertySignature, String> {
     Ok(PropertySignature {
+        receiver_outer_arguments: Vec::new(),
         delegate_method: None,
         type_parameter_offset: 0,
         type_parameters: Vec::new(),

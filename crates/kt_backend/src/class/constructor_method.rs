@@ -2114,10 +2114,8 @@ pub(super) fn companion_mixed_delegates_lowered(checked: &CheckedClass<'_>) -> b
                 Expr::Call { function, .. } if function.name == "lazy"
             ) => {}
             Some(accessors) if accessors.interface => {
-                if !matches!(
-                    delegate,
-                    Expr::Call { function, .. } if matches!(function.name.as_str(), "observable" | "vetoable")
-                ) || initialized.symbol.visibility == Visibility::Private
+                if !crate::class::is_observable_or_not_null_call(delegate)
+                    || initialized.symbol.visibility == Visibility::Private
                 {
                     return false;
                 }

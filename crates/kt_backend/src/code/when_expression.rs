@@ -637,7 +637,12 @@ pub(crate) fn when_branch<'a>(
             // A discarded `when` branch that is a call returning its wrapper is popped without its `intValue`, as an `if`
             // branch is (fixture `discard15u35d2eb`, `when { k -> it.next(); else -> println() }`; derived from kotlinc output).
             code.discard_wrapper_branch = code.when_unit_branches;
+            code.when_inline_increment = super::jump::inline_lambda_increment(body);
+            // The then-branch's call is on the `when` line already marked at the compare (`when_then_branch`), so its
+            // expansion writes no `nop` and no line entry of its own (`marked_call_line`). The else one keeps them.
+            code.when_then_increment = code.when_then_branch && code.when_inline_increment;
             let lowered = branch(code, facades, body);
+            code.when_then_increment = false;
             code.if_branch = false;
             code.branch_quiet = false;
             lowered
@@ -1884,7 +1889,10 @@ pub(super) fn int_when<'a>(
             code.push_int(value);
             code.insn(Insn::Jump(op::IF_ICMPNE, else_label));
         }
-        when_branch(code, facades, &branches[index].body, result)?;
+        code.when_then_branch = true;
+        let lowered = when_branch(code, facades, &branches[index].body, result);
+        code.when_then_branch = false;
+        lowered?;
         match else_index {
             Some(else_at) => {
                 if !ends_with_return(&branches[index].body) {

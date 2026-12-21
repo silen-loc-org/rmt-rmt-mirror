@@ -1330,6 +1330,7 @@ pub(super) fn inline_lambda_body<'a>(
     // line, before its own line (kotlinc writes `nop` at offset 0 then the body's line at offset 1).
     // Derived from kotlinc output (`probe3`: `b1`, `b2`, and `Mem(run { })`; `also`/`let` have none;
     // `runCatching { }`, whose `try` runs `Result.Companion` before the `invoke`, has none either).
+    let call_marked = std::mem::take(&mut code.marked_call_line);
     if inline_only
         && body_start
         && body_same_line
@@ -1339,6 +1340,7 @@ pub(super) fn inline_lambda_body<'a>(
         && below.is_empty()
         && spills.is_empty()
         && alias.is_none()
+        && !call_marked
     {
         if let Some(line) = call_line {
             raw_line(code, line);

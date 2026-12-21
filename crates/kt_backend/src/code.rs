@@ -818,6 +818,19 @@ pub struct Code<'a> {
     /// returns its wrapper is popped without its `intValue`, read by `branch`. An `Int`-typed `if` with `else` keeps the unboxing
     /// (derived from kotlinc output, probe `b1` of row 15u35d2eb: `if (c) it.next() else it.next()` is `intValue; pop`).
     pub(crate) discard_wrapper_branch: bool,
+    /// Set by `when_branch` for a discarded `when` branch that is an inline call of a lambda ending in an increment
+    /// (`run { x++ }`), read by `branch`: the call is discarded as a statement is, so the lambda's increment is `iinc` alone
+    /// and the branch pushes no value (derived from kotlinc output, probe `p6` of row 15r44c5d1). An `if` branch does not set it.
+    pub(crate) when_inline_increment: bool,
+    /// Set by `when_branch` (`when_inline_increment`) for the then-branch of a `when` compare: the call's line is on the
+    /// compare's line, so its expansion writes no `nop` and no line entry (`marked_call_line`). Taken by `expand_call`.
+    pub(crate) when_then_increment: bool,
+    /// Set by the then-branch's compare in `when` lowering, read by `when_branch`.
+    pub(crate) when_then_branch: bool,
+    /// Set by `expand_call` from `call_line_marked` and `when_then_increment`, read by `inline_lambda_body`: the call's
+    /// line is already marked, so the lambda's `nop` and its `call_line` entry are not written (derived from kotlinc
+    /// output, probe `p6`, row 15r44c5d3).
+    pub(crate) marked_call_line: bool,
     /// Set by `expression_inner` for the `when` being lowered when its type is `Unit` or it has no `else`: its discarded
     /// branches are popped without the `intValue` of a wrapper result, read by the `None` arm of `when_branch`.
     pub(crate) when_unit_branches: bool,
