@@ -32,10 +32,11 @@ case ${1:-} in
     done
     ;;
   --open)
-    # Rows whose status cell starts with neither `done` nor `split` (a split row's sub-rows are the
-    # work), minus the claimed ones.
+    # Rows of docs/ROADMAP.md (the steps and the 15v group rows) whose status cell starts with none
+    # of `done`, `split` or `merged`, minus the claimed ones. A group's member rows are in
+    # docs/rows/15v.md; claim the group, or a member row by name.
     grep '^| [0-9]' "$root/docs/ROADMAP.md" \
-      | awk -F'|' '{ gsub(/\\\|/, "/"); sub(/\|[ \t]*$/, ""); n = split($0, cell, "|"); status = cell[n]; gsub(/^ +/, "", status); if (status !~ /^(done|split)/) { row = cell[2]; gsub(/ /, "", row); print row "\t" substr(status, 1, 60) } }' \
+      | awk -F'|' '{ gsub(/\\\|/, "/"); sub(/\|[ \t]*$/, ""); n = split($0, cell, "|"); status = cell[n]; gsub(/^ +/, "", status); if (status !~ /^(done|split|merged)/) { row = cell[2]; gsub(/ /, "", row); print row "\t" substr(status, 1, 60) } }' \
       | while IFS=$'\t' read -r row status; do
         if [[ -d $claims/$row ]] && ! stale "$row"; then continue; fi
         printf '%-10s %s\n' "$row" "$status"
@@ -60,7 +61,7 @@ case ${1:-} in
     ;;
   *)
     row=$1
-    if ! grep -q "^| $row |" "$root/docs/ROADMAP.md"; then
+    if ! grep -q "^| $row |" "$root/docs/ROADMAP.md" "$root"/docs/rows/*.md; then
       echo "claim: no roadmap row $row (add the row first)" >&2
       exit 1
     fi

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Measure how far rmt is on a project fixture (step 15g): how many files parse, whether the module
-# compiles, and how many of kotlinc's class files rmt writes byte for byte.
+# compiles, how many of kotlinc's class files rmt writes byte for byte (reported), and whether rmt's
+# classes load and pass the JVM verifier where kotlinc's do (`scripts/runcheck/RunCheck.java`; the
+# bar, CLAUDE.md "The bar"). The exit status is 1 when the module does not compile or the run check
+# finds a class that fails to link.
 #
 # kotlinc's output is cached, keyed by a hash of the sources, the classpath and the module name, so
 # a run after a change to rmt only runs rmt.
@@ -36,7 +39,7 @@ classpath_files=()
 if [[ -f "$project/classpath" ]]; then
   classpath_files=()
   while IFS= read -r line; do classpath_files+=("$line"); done < <(grep -v '^[[:space:]]*$' "$project/classpath")
-  classpath_args=(-classpath "$(printf '%s\n' "${classpath_files[@]}" | paste -sd: -)")
+  classpath_args=(-classpath "$(printf '%s\n' ${classpath_files[@]+"${classpath_files[@]}"} | paste -sd: -)")
 fi
 
 mkdir -p "$work"
@@ -144,4 +147,15 @@ if diff -r "$work/kotlinc/META-INF" "$work/rmt/META-INF" > /dev/null 2>&1; then
   echo "kotlin_module identical: yes"
 else
   echo "kotlin_module identical: no"
+fi
+# The bar: rmt's classes link (load and verify) wherever kotlinc's do.
+if [[ $compiled == yes ]]; then
+  stdlib="$(dirname "$kotlinc_bin")/../lib/kotlin-stdlib.jar"
+  printf '%s\t%s\t%s\t%s\n' "$(basename "$project")" "$(cd "$work/kotlinc" && pwd -P)" "$(cd "$work/rmt" && pwd)" \
+    "$(printf '%s\n' ${classpath_files[@]+"${classpath_files[@]}"} | sed "s|^[^/]|$PWD/&|" | paste -sd: -)" > "$work/runjobs"
+  run=$(java "$(dirname "$0")/runcheck/RunCheck.java" "$stdlib" "$work/runjobs" 2>&1 | head -n 1)
+  echo "run check: ${run#* }"
+  [[ $run == *' ok-run' ]] || exit 1
+else
+  exit 1
 fi

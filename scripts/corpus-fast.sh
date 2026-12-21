@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-# Fast corpus check for the edit loop: compile every fixture under tests/fixtures with rmt, in
-# parallel, and compare the output with the committed kotlinc baseline in `expected/` (generated
-# with the pinned kotlinc, never edited). It does not run kotlinc, so it takes seconds; the gate
-# before a commit is still `mise run corpus`, which runs kotlinc live.
+# Fast corpus check for the edit loop and the gate: compile every fixture under tests/fixtures with
+# rmt, in parallel, and compare the output with the committed kotlinc baseline in `expected/`
+# (generated with the pinned kotlinc, never edited). It does not run kotlinc, so it takes seconds.
+#
+# The bar is that rmt's output runs like kotlinc's (CLAUDE.md, "The bar"), not byte equality: a
+# fixture whose bytes differ is loaded, verified and run on the JVM next to its baseline
+# (`scripts/runcheck/RunCheck.java`). Each line is `ok   <name>` (byte-identical), `run  <name>`
+# (bytes differ, runs the same), `BAD  <name> (...)` (a VerifyError, a missing `main`, different
+# output) or `FAIL <name> (rmt: ...)` (rmt refused). The exit status is 1 on any BAD or FAIL.
 #
 # usage: scripts/corpus-fast.sh [fixture-dir...]
 set -uo pipefail
@@ -87,16 +92,42 @@ retry=$(sed -n 's/^retry //p' <<< "$compared")
 if [[ -n $retry ]]; then
   results=$(printf '%s\n%s\n' "$results" "$(xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'one "$@"' _ {} <<< "$retry")" | grep .)
 fi
-bad=$(grep -v '^ok ' <<< "$results" || true)
+# A fixture whose bytes differ is run next to its baseline: `run` when it behaves the same, `BAD`
+# when it does not.
+diffs=$(sed -n 's/^DIFF \([^ ]*\) .*/\1/p' <<< "$results")
+if [[ -n $diffs ]]; then
+  kotlinc_bin=$(command -v kotlinc)
+  stdlib="$(dirname "$kotlinc_bin")/../lib/kotlin-stdlib.jar"
+  : > "$work/.runjobs"
+  while read -r dir; do
+    name=$(basename "$dir")
+    grep -qx "$name" <<< "$diffs" || continue
+    cp_extra=""
+    [[ -f "$dir/classpath" ]] && cp_extra=$(grep -v '^[[:space:]]*$' "$dir/classpath" | paste -sd: -)
+    printf '%s\t%s\t%s\t%s\n' "$name" "$PWD/$dir/expected" "$work/$name" "$cp_extra" >> "$work/.runjobs"
+  done < "$list"
+  runs=$(java "$(dirname "$0")/runcheck/RunCheck.java" "$stdlib" "$work/.runjobs" 2>&1)
+  results=$(
+    grep -v '^DIFF ' <<< "$results"
+    sed -n 's/^\([^ ]*\) ok-run$/run  \1/p' <<< "$runs"
+    sed -n 's/^\([^ ]*\) BAD: \(.*\)$/BAD  \1 (\2)/p' <<< "$runs"
+  )
+  if [[ $(grep -c . <<< "$runs") -ne $(grep -c . <<< "$diffs") ]]; then
+    echo "$runs" | grep -v ' ok-run$\| BAD: ' | head -5
+    echo "corpus-fast: run check gave $(grep -c . <<< "$runs") results for $(grep -c . <<< "$diffs") differing fixtures"
+    exit 1
+  fi
+fi
 total=$(grep -c . <<< "$results" || true)
 if [[ $total -ne $(grep -c . "$list") ]]; then
-  echo "$bad"
+  grep -v '^ok \|^run ' <<< "$results"
   echo "corpus-fast: $total results for $(grep -c . "$list") fixtures"
   exit 1
 fi
-if [[ -n "$bad" ]]; then
-  echo "$bad"
-  echo "corpus-fast: $(grep -c '^ok ' <<< "$results")/$total identical"
-  exit 1
-fi
-echo "corpus-fast: $total/$total identical"
+# Every verdict, one per line, for scripts that act on them (`$work/.results`).
+sort -k2 <<< "$results" > "$work/.results"
+bad=$(grep '^BAD \|^FAIL ' <<< "$results" || true)
+[[ -n $bad ]] && echo "$bad"
+summary="corpus-fast: $(grep -c '^ok ' <<< "$results") identical, $(grep -c '^run ' <<< "$results") run the same, $(grep -c '^BAD ' <<< "$results") BAD, $(grep -c '^FAIL ' <<< "$results") FAIL, of $total"
+echo "$summary"
+[[ -z $bad ]]

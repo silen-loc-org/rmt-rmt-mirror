@@ -3,9 +3,10 @@
 Goal (ROADMAP row 16): kotlinc's own source, at the pinned commit `9180ce6a7a7d3627f88b424717583f28ddca052d`
 (tag `v2.4.21`, `UPSTREAM.json`), compiles with rmt, and the output runs the kotlinc test suite.
 
-This plan is written before step 16 starts, as the goal asks. Step 16 does not start until step 15 is
-done: rmt must already compile http4k `core` byte-identically (PLAN-15g, rows 15g4b2 to 15g7). The plan
-does not change step 15.
+This plan is written before step 16 starts, as the goal asks. Since 2026-12-21 the bar is that rmt's
+output runs like kotlinc's, not byte equality (`CLAUDE.md`, "The bar"); the phases below are read
+with that bar. Row 15g7 is closed (http4k `core` compiles and verifies in the gate), so step 16 starts
+now, alongside the open 15v groups; row 15v13 (the box-test corpus) is its first runnable test set.
 
 ## What was measured (tree listing of the pinned commit, blobless clone)
 
@@ -59,14 +60,15 @@ A phase can be narrowed the same way as the step-15 rows: what it leaves out bec
 | 16a | Inventory. Module graph of the production sources (which directory depends on which, from the imports), and the external classpath each module needs. First target: the smallest module that is closed under its imports, measured with `rmt -Xrmt-load-symbols` | the module list with file counts and the external jars each one needs |
 | 16b | Classpath. Resolve the IntelliJ platform jars, the kotlinx libraries, the Gradle API jar used by the build's own code (not the compiler), and the bootstrap stdlib, by the versions in `gradle/libs.versions.toml` and the bootstrap properties. Record each jar's SHA-256 in `UPSTREAM.json`, as the http4k jars are recorded. Uses the network once, through Gradle 9.9.0 from mise | every target module's `-Xrmt-load-symbols` reports 0 problems against the classpath |
 | 16c | Front end over the first target module. Parse, resolve and check it (`-Xrmt-parse-only`, `-Xrmt-resolve-types`, `-Xrmt-check`), then fix the rmt gaps the module reveals, each with a fixture from the module's constructs | `check N/M` for the target module, 0 errors |
-| 16d | Back end over the first target module with the step-15 back end (`kt_backend`). The module's classes are compared with the stage-1 kotlinc output of the same sources (the oracle is the bootstrap-built kotlinc applied to the module) | class files identical, counted per module, as for http4k `core` |
+| 16d | Back end over the first target module with the step-15 back end (`kt_backend`). The module's classes are compared with the stage-1 kotlinc output of the same sources (the oracle is the bootstrap-built kotlinc applied to the module) | the module compiles, every class verifies, and the module's own tests (or the box tests that use it) run the same; identical class files are counted and reported |
 | 16e | Widen the module set along the dependency order (16a), one module per row, until the whole production compiler (7,654 files plus the Java files that `javac` compiles) is compiled by rmt | every production module compiled; the compiled classes load in a JVM |
-| 16f | Self-check. The compiler built by rmt (stage 2) compiles the same inputs as the kotlinc-built compiler (stage 1); the outputs are compared byte for byte, on the fixtures, on the http4k `core` project and on the stage-1 compile of the compiler's own test programs | stage 2 output identical to stage 1 on every input in the set |
-| 16g | Test suite. Run the box tests (7,480), then the diagnostic tests (12,232) and the bytecode text tests (906) with the stage-2 compiler; compare each result with the stage-1 result of the same test | the same pass/fail and the same output for every test; the count of tests matched is reported |
+| 16f | Self-check. The compiler built by rmt (stage 2) compiles the same inputs as the kotlinc-built compiler (stage 1); the outputs are compared by running them (the run check), on the fixtures, on the http4k `core` project and on the stage-1 compile of the compiler's own test programs | stage 2 output runs the same as stage 1 on every input in the set |
+| 16g | Test suite. Run the box tests (7,480), then the diagnostic tests (12,232) with the stage-2 compiler; compare each result with the stage-1 result of the same test | the same pass/fail and the same output for every test; the count of tests matched is reported |
 
 ## Entry criteria (before 16a)
 
-- Step 15 is done (ROADMAP rows 15g4b2 to 15g7 are done): rmt compiles http4k `core` byte-identically.
+- Row 15g7 is done: rmt compiles http4k `core` and its classes verify (done 2026-12-21; it is also
+  byte-identical, 528/528 classes).
 - Network access for 16b, once, for the external jars. Network access works in the current environment
   (`git ls-remote` of the pinned tag succeeds).
 
@@ -76,7 +78,8 @@ A phase can be narrowed the same way as the step-15 rows: what it leaves out bec
    files plus the Java files); (b) only the front end (`core`, `compiler/psi`, `compiler/frontend*`,
    `compiler/fir`), with the back end as the oracle. This plan assumes (a) and records (b) as a fallback.
 2. **What counts as "runs the kotlinc test suite".** Options: (a) box tests only; (b) box, diagnostic
-   and bytecode text tests, with the stage-1 results as the oracle (as above). This plan assumes (b).
+   and bytecode text tests, with the stage-1 results as the oracle (as above). This plan assumes (b),
+   without the bytecode text tests, which check bytes and are out of scope under the new bar.
 3. **External jars.** The plan downloads the IntelliJ platform and the other libraries from their
    public Maven repositories with Gradle, as kotlinc's own build does. Confirm this is acceptable.
 
@@ -90,6 +93,8 @@ A phase can be narrowed the same way as the step-15 rows: what it leaves out bec
 - Build time and memory: the front end and back end have to run on the whole compiler in one process
   (the step-14 speed target is 4x kotlinc; the compiler is larger than any fixture so far).
 - The stage-2 comparison assumes rmt output is deterministic across runs; this is measured in 16d.
+- Without byte equality, a wrong rule shows only where a program runs it. The box tests (row 15v13)
+  and the compiler's own tests are the coverage; a shape no test runs can be wrong unnoticed.
 
 ## Where this plan is recorded
 

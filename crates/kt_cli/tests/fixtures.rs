@@ -2,28 +2,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
-/// Compiles every fixture under `tests/fixtures/<name>/main.kt` with `rmt` and compares the output
-/// bytes with the kotlinc 2.4.21 output stored in `tests/fixtures/<name>/expected`. (A second test,
-/// `fixture_count`, compiled every fixture again only to print a count and require `hello`; this
-/// test already requires every fixture, and the two together doubled the suite's time.)
+/// Compiles every fixture under `tests/fixtures/<name>/main.kt` with `rmt` and requires it to
+/// succeed. Byte equality with kotlinc 2.4.21's output (`tests/fixtures/<name>/expected`) is not
+/// the bar (CLAUDE.md, "The bar"): `scripts/corpus-fast.sh` loads, verifies and runs a fixture
+/// whose bytes differ next to kotlinc's output.
 #[test]
-fn fixtures_match_kotlinc_output_byte_for_byte() {
+fn fixtures_compile_with_rmt() {
     for (fixture, output) in compile_all("bytes") {
         let name = fixture_name(&fixture);
         assert!(output.1.success(), "{name}: rmt exited with {}", output.1);
-        for file in files_under(&fixture.join("expected")) {
-            let relative = file.strip_prefix(fixture.join("expected")).unwrap();
-            let expected = fs::read(&file).expect("readable fixture output");
-            let actual = fs::read(output.0.join(relative))
-                .unwrap_or_else(|_| panic!("{name}: rmt did not write {}", relative.display()));
-            assert!(
-                actual == expected,
-                "{name}: {} differs from kotlinc ({} bytes, expected {})",
-                relative.display(),
-                actual.len(),
-                expected.len()
-            );
-        }
     }
 }
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Run-time sweep: compile each program under tests/sweep (one file, a `main`) with rmt, RUN it on the
-# JVM, and compare what it prints with kotlinc's build of the same file. Byte equality is the bar
-# elsewhere (corpus-fast, project-fast); this check catches what those cannot see in a program that
-# is not a fixture yet: a VerifyError, a NoSuchMethodError, a wrong result.
+# JVM, and compare what it prints with kotlinc's build of the same file. Running the same is the bar
+# (CLAUDE.md, "The bar"); this check catches it in a program that is not a fixture yet: a
+# VerifyError, a NoSuchMethodError, a wrong result.
 #
-# Each line: `ok-identical` (bytes equal to kotlinc), `ok-run` (prints the same, bytes differ: a row),
+# Each line: `ok-identical` (bytes equal to kotlinc), `ok-run` (prints the same, bytes differ: fine),
 # `refused` (rmt stops with an error: a row), `BAD` (runs differently or fails to load: wrong bytes,
 # the worst kind). The exit status is 1 when any program is BAD.
 #

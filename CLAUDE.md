@@ -12,13 +12,17 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
 ## Work until the roadmap is done
 
 - An agent that works on rmt keeps going until every row of the roadmap table is done, including
-  step 16. Finishing one round is not a stopping point: after its commit lands, the lead starts
+  step 16. Open work is grouped by root cause into group rows (`15v1` ...; members in
+  `docs/rows/15v.md`). Finishing one round is not a stopping point: after its commit lands, the lead starts
   the next round of sub-agents on the next open rows.
 - Stop only for a blocker: a decision that only the user can make (ask it with the question tool),
   or a missing resource that cannot be worked around (a tool that is not installed, a source that
   is not available at the pinned commit, no network). Explain the blocker and what was tried.
-- Narrow steps are allowed, but what they leave out becomes new rows in the roadmap, so
-  "done" still means the whole table is done.
+- Fix the general rule of a group, not one shape at a time. A fix that leaves shapes out adds them
+  to the group's member list in `docs/rows/15v.md`, not as new rows, so "done" still means the whole
+  table is done.
+- Bug hunts (rounds that write new dense sweep programs to find rows) are paused until the open
+  groups 15v1 to 15v11 are done. Real-code corpora (row 15v13, step 16) find the next bugs instead.
 - Progress reports are measured (fixture counts, probe results), and they are given in the
   course of the work. They do not end the turn.
 
@@ -26,12 +30,26 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
 
 - `UPSTREAM.json` pins the upstream revision: JetBrains/kotlin tag `v2.4.21`, commit
   `9180ce6a7a7d3627f88b424717583f28ddca052d`, and the kotlinc 2.4.21 oracle. Port only that revision.
-- The oracle is `kotlinc` 2.4.21 from mise. Byte equality with its output is the bar, including
-  constant-pool order, `StackMapTable`, `LocalVariableTable`, `LineNumberTable`, `kotlin.Metadata`
-  and `.kotlin_module`.
+- The oracle is `kotlinc` 2.4.21 from mise. Its output defines what a program must do, not its
+  bytes (see "The bar").
 - Upstream sources for a rule are fetched at the pinned commit. Cite the path and line in code
   comments (`// Kotlin: <path>:<function>`). Guessing a rule is not allowed; if the source is not
   available, derive the rule from kotlinc output and say so in the comment.
+
+## The bar
+
+Decided by the user on 2026-12-21: rmt's output must run like kotlinc's, not match it byte for byte.
+
+- A change is correct when rmt compiles the program (no refusal), every class loads and passes the
+  JVM verifier, and every `main` prints the same as kotlinc's build (`scripts/runcheck/RunCheck.java`,
+  used by `corpus-fast`, `project-fast` and `sweep`). Byte equality is reported (`ok` vs `run` in
+  `corpus-fast`, `ok-identical` vs `ok-run` in the sweep), never required.
+- Do not refuse a shape only because kotlinc's exact slots, line entries, boxes or folds for it are
+  unknown: lower it with the generic path and let the run check judge it. Existing refusals of that
+  kind are group 15v1; remove them.
+- What a run cannot show still counts where code compiled against rmt's output depends on it:
+  `kotlin.Metadata`, `.kotlin_module`, `Signature`, `InnerClasses`, annotations (group 15v12).
+- Keeping a fixture byte-identical is still welcome when it is free; never trade a refusal for it.
 
 ## Procedure for each change
 
@@ -47,18 +65,21 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
    `mise exec -- target/release/rmt tests/fixtures/<name>/main.kt -d /tmp/x`. A bare run from a
    shell where mise is not activated fails every file with `unresolved call` (no `JAVA_HOME`);
    the scripts load the mise environment themselves.
-4. Compare file by file with `cmp`. For a difference, `scripts/class-diff.sh <kotlinc-dir>
-   <rmt-dir> <Class.class>` diffs the `javap -c -p -v` output of both sides; the diff shows the
-   missing instruction, attribute or constant-pool entry.
-5. Hill-climb: change one thing, keep it only if the corpus moves forward. Use
-   `scripts/corpus-fast.sh tests/fixtures/<a> tests/fixtures/<b>` to recheck a few fixtures.
+4. Check with `scripts/corpus-fast.sh tests/fixtures/<name>`: `ok` (identical) or `run` (runs the
+   same) passes; `BAD` (VerifyError, different output) or `FAIL` (refused) does not. For a BAD,
+   `scripts/class-diff.sh <kotlinc-dir> <rmt-dir> <Class.class>` diffs the `javap -c -p -v` output
+   of both sides. Give the fixture a `main` that prints its results, so the run check compares
+   behaviour, not only verification.
+5. Hill-climb: change one thing, keep it only if the corpus moves forward (fewer FAIL and BAD).
+   Use `scripts/corpus-fast.sh tests/fixtures/<a> tests/fixtures/<b>` to recheck a few fixtures.
 6. `mise run fmt`, then `mise run gate`: fmt check, clippy with `-D warnings`, nextest (release
    profile, shares the build; the fixture test is left out because `corpus-fast` makes the same
    comparison), `corpus-fast`, `project-fast` and `sweep`, in parallel, about 25 s after an edit. All
    must pass. `project-fast` writes `target/project/http4k-core/identical.txt`, keeps the
    previous run's list as `identical.prev.txt`, and prints the classes gained and `LOST since last
    run`, so no manual `comm` is needed.
-7. Update the status row in `docs/ROADMAP.md` and commit on the working branch. A sub-agent stops
+7. Mark the member rows done in `docs/rows/15v.md` (and the group row in `docs/ROADMAP.md` when no
+   member is left) and commit on the working branch. A sub-agent stops
    here; the lead combines the round's branches into one commit and lands it with
    `scripts/land.sh` (see "Split the work across agents, end in one commit").
 8. Push only when asked.
@@ -66,22 +87,24 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
 ## Always use the fast checks
 
 - Check the corpus with the fast path only: `scripts/corpus-fast.sh` (`mise run corpus-fast`). It
-  compares rmt's output with the committed kotlinc baselines in `expected/` and takes about 10 s
-  for the whole corpus (1976 fixtures), 0.3 s for a few named fixtures. It compiles the fixtures in
+  compares rmt's output with the committed kotlinc baselines in `expected/`, runs each fixture
+  whose bytes differ next to its baseline (`RunCheck.java`, one JVM, about 0.5 s for 100 fixtures)
+  and takes about 12 s for the whole corpus (2391 fixtures), 0.3 s for a few named fixtures. It
+  fails on any `BAD` or `FAIL`; `target/corpus-fast/.results` holds every verdict. It compiles the fixtures in
   batch processes (`rmt -Xrmt-batch`, `rmt_batch` in `scripts/env.sh`: one process compiles many
   modules on one classpath) and compiles a fixture that fails or differs there again on its own,
   whose result is the one reported.
 - Measure the project with the fast path only: `FAST=1 scripts/project-status.sh
-  tests/projects/http4k-core` (`mise run project-fast`, about 3 s). kotlinc's output is cached
+  tests/projects/http4k-core` (`mise run project-fast`, about 3 s). It fails when the module does
+  not compile or a class fails to verify where kotlinc's does (`run check:` line). kotlinc's output is cached
   in the git common directory (`.git/rmt-cache/kotlinc/<hash of the inputs>`), shared by every
   worktree, so only rmt runs, also in a new worktree.
 - `scripts/sweep.sh` (`mise run sweep`, part of the gate, about 10 s) compiles each program in
   `tests/sweep/` with rmt, RUNS it on the JVM and compares the output with kotlinc's build (cached
   in the git common directory; a program whose classes are byte-identical to kotlinc's is not run
-  again, and the JVM's output for differing classes is cached by their bytes). Byte equality on the
-  fixtures does not show a VerifyError in code
-  that no fixture covers; the sweep does. A BAD program must be listed in
-  `tests/sweep/known-bad.txt` with its row; remove the line when the row fixes it. Add a sweep
+  again, and the JVM's output for differing classes is cached by their bytes). `ok-run` passes. A
+  BAD program must be listed in `tests/sweep/known-bad.txt` with its row; remove the line when the
+  row fixes it. Add a sweep
   program for each new shape you lower, named after your row so parallel branches do not clash
   (`tests/sweep/s15u1a.kt`, `s15u1b.kt`), and run your probes with `java` too.
 - `mise run gate` runs every check a commit needs in one command; prefer it to running `ci`,
@@ -109,17 +132,17 @@ rmt is a Rust port of the Kotlin/JVM compiler, modeled on
 Work on rmt starts split up: the agent that starts a session is the lead, and it does not take
 rows one by one itself. Each round:
 
-1. Pick three or four open rows in different areas (`scripts/claim.sh --open`; a `when` row and
-   a metadata row rather than two inliner rows: most rows touch `code/` and `class/`, and two
-   changes to the same function conflict). Claim each:
-   `scripts/claim.sh <row>`.
+1. Pick three or four open group rows in different areas (`scripts/claim.sh --open`; a delegate
+   group and a value-class group rather than two groups in the same lowering: most groups touch
+   `code/` and `class/`, and two changes to the same function conflict). A large group can be
+   split by member rows across agents. Claim each: `scripts/claim.sh <row>`.
 2. Start one sub-agent per row, all at once, each in its own git worktree (the Agent tool with
-   `isolation: "worktree"`, or the host's delegate tool with a worktree). Every sub-agent runs on
+   `isolation: "worktree"`, or the host's delegate tool with a worktree). A sub-agent runs on
    Haiku 5.5 at high reasoning effort (`model: "haiku"` and `effort: "high"` on the Agent tool,
    `claude-haiku-5-5` with high effort in `target.options` on a delegate tool), never at the
-   default or medium effort, and never on Opus or Sonnet; only the lead runs on another model.
-   Its brief: the row, its
-   fixture, this file. A sub-agent loads the caveman skill, follows steps 1 to 6 of the procedure
+   default or medium effort. A sub-agent on a whole group that needs a general rule (15v1 to 15v8,
+   15v13) may run on Sonnet 5.5 at high effort (`model: "sonnet"`), never on Opus; only the lead
+   runs on another model. Its brief: the group or member rows, `docs/rows/15v.md`, this file. A sub-agent loads the caveman skill, follows steps 1 to 6 of the procedure
    in its worktree, updates its roadmap row, commits on its branch, and reports the branch, the
    measured outcome (fixtures, gate) and the row's new status. It does not land and does not
    touch `main`. A row it cannot finish ends as findings (`Still open`), as rows do today.
@@ -147,6 +170,9 @@ Notes:
   (`scripts/corpus-fast.sh tests/fixtures/<a>`) and keeps the full gate for its commit.
 
 ## Things learned from kotlinc output (do not rediscover them)
+
+Reference for matching kotlinc's bytes, which is no longer required (see "The bar"); still useful
+to read a class diff and to keep simple shapes identical for free.
 
 - `kotlinc -Xno-optimize <probe>.kt -d <dir>` writes the bytecode before kotlinc's optimization passes
   (`OptimizationMethodVisitor`: null checks, casts, constant conditions, boxing, temporary vals, dead code,
@@ -202,5 +228,6 @@ Notes:
 
 - One writer per file within a worktree. One row per sub-agent; the lead's commit combines the
   rows of one round.
-- Failing fixtures live in `tests/pending/`, not `tests/fixtures/`.
+- Failing fixtures (refused or BAD) live in `tests/pending/`, not `tests/fixtures/`. A fixture that
+  runs the same belongs in `tests/fixtures/` even if its bytes differ.
 - Report measured outcomes (fixtures byte-identical, tests passing) rather than expectations.
