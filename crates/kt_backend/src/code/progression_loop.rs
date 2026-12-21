@@ -844,13 +844,14 @@ pub(super) fn element_cast(code: &mut Code<'_>, element_descriptor: &str) -> Res
 }
 
 /// The receiver of `withIndex()` in a `for ((i, v) in list.withIndex())` that kotlinc lowers to an index
-/// loop: a `List` or `Set` receiver and destructured components, named or `_` (`WithIndexHandler`,
-/// `WithIndexLoopHeader`). `iterable` is the call; `destructured` its components.
+/// loop: a `List`, `Set` or `Iterable` receiver and destructured components, named or `_` (`WithIndexHandler`,
+/// `WithIndexLoopHeader`), or only `_` (`discard`, `(_, _)`). `iterable` is the call; `destructured` its components.
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/WithIndexHandler.kt:WithIndexHandler
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/ForLoopsLowering.kt:visitBlock
 pub(super) fn with_index_receiver<'a, 'b>(
     iterable: &'b Expr<'a>,
     destructured: &[(LocalId, Expr<'a>)],
+    discard: bool,
 ) -> Option<&'b Expr<'a>> {
     let Expr::Call {
         function,
@@ -865,10 +866,10 @@ pub(super) fn with_index_receiver<'a, 'b>(
     if function.name != "withIndex"
         || !from_collections
         || !args.is_empty()
-        || destructured.is_empty()
+        || (destructured.is_empty() && !discard)
         || !matches!(
             descriptor(&receiver.ty()).ok()?.as_str(),
-            "Ljava/util/List;" | "Ljava/util/Set;"
+            "Ljava/util/List;" | "Ljava/util/Set;" | "Ljava/lang/Iterable;"
         )
     {
         return None;
@@ -914,13 +915,16 @@ pub(super) fn with_index_loop<'a>(
     let scope = code.open_scope();
     let iterator = code.temporary("Ljava/util/Iterator;");
     let receiver_descriptor = expression(code, facades, receiver)?;
-    if receiver_descriptor != "Ljava/util/List;" && receiver_descriptor != "Ljava/util/Set;" {
+    // A `List` or `Set` receiver is cast to `Iterable` first; an `Iterable` receiver is not (derived from kotlinc
+    // output, probes `ls`, `se` and `itr` of `withidx15u11d2`).
+    if receiver_descriptor == "Ljava/util/List;" || receiver_descriptor == "Ljava/util/Set;" {
+        code.insn(Insn::Type(op::CHECKCAST, "java/lang/Iterable".to_owned()));
+    } else if receiver_descriptor != "Ljava/lang/Iterable;" {
         return Err(
             "a withIndex loop over an iterable of another type is not lowered yet (row 15u11a)"
                 .to_owned(),
         );
     }
-    code.insn(Insn::Type(op::CHECKCAST, "java/lang/Iterable".to_owned()));
     code.insn(Insn::Method(
         op::INVOKEINTERFACE,
         "java/lang/Iterable".to_owned(),
@@ -1082,7 +1086,7 @@ pub(super) fn with_index_progression_loop<'a>(
     // Only `_` components of one destructuring are reached here (`discard` is refused by the shape check).
     if index_component.is_none() && element_component.is_none() {
         return Err(
-            "a destructured withIndex loop with only `_` components is not lowered yet (row 15u11d2)"
+            "a destructured withIndex loop with only `_` components is not lowered yet (row 15u11d2a)"
                 .to_owned(),
         );
     }
@@ -1320,8 +1324,8 @@ pub(super) fn with_index_progression_loop<'a>(
     Ok(())
 }
 
-/// The receiver of `withIndex()` in a `for ((i, v) in array.withIndex())`, an array (`Array<T>` or a primitive
-/// array): kotlinc's index loop over the array. `discard` (`(_, _)`) is not this loop (row 15u11d2).
+/// The receiver of `withIndex()` in a `for ((i, v) in array.withIndex())` or `for ((_, _) in array.withIndex())`, an
+/// array (`Array<T>` or a primitive array): kotlinc's index loop over the array (`discard`: `(_, _)`, no components).
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/WithIndexHandler.kt:matchIterable
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/IndexedGetIterationHandlers.kt:IndexedGetHeaderInfo
 pub(super) fn with_index_array_receiver<'a, 'b>(
@@ -1342,8 +1346,7 @@ pub(super) fn with_index_array_receiver<'a, 'b>(
     if function.name != "withIndex"
         || !from_collections
         || !args.is_empty()
-        || destructured.is_empty()
-        || discard
+        || (destructured.is_empty() && !discard)
         || !descriptor(&receiver.ty()).ok()?.starts_with('[')
     {
         return None;
@@ -1956,14 +1959,14 @@ pub(super) fn check_platform_result(code: &mut Code<'_>, name: &str) {
 /// A `for` over an `Iterable`, which calls its iterator, or over an array of references, which indexes
 /// it, as kotlinc compiles them. The loop variable is the element, cast to its class.
 /// The receiver of `withIndex()` in a `for ((i, c) in s.withIndex())` over a `String` or a `CharSequence`, with its
-/// kind and the component variables: the index (`None` for `_`) and the element, which must be named.
+/// kind and the component variables: the index and the element, each `None` for `_` (`(_, _)` has neither).
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/handlers/WithIndexHandler.kt:matchIterable
-// Derived from kotlinc output for the index copy and the slots (sweep `a35`, `balanced`: index, length, `i`, `c`).
+// Derived from kotlinc output for the index copy and the slots (sweep `a35`, `balanced`: index, length, `i`, `c`), and
+// for a `_` element (`charAt; pop`, probes `cs`, `csi`, `st`, `sti` of `withidx15u11d2`).
 pub(super) fn with_index_string<'a, 'b>(
     iterable: &'b Expr<'a>,
     destructured: &[(LocalId, Expr<'a>)],
-    discard: bool,
-) -> Option<(&'b Expr<'a>, CharSeq, Option<LocalId>, LocalId)> {
+) -> Option<(&'b Expr<'a>, CharSeq, Option<LocalId>, Option<LocalId>)> {
     let Expr::Call {
         function,
         extension: Some(receiver),
@@ -1976,7 +1979,7 @@ pub(super) fn with_index_string<'a, 'b>(
     // `String.withIndex()` is `kotlin.text.withIndex` (`CharSequence.withIndex`), not a collection function.
     let from_text =
         matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.text");
-    if function.name != "withIndex" || !from_text || !args.is_empty() || discard {
+    if function.name != "withIndex" || !from_text || !args.is_empty() {
         return None;
     }
     let kind = match descriptor(&receiver.ty()).ok()?.as_str() {
@@ -1997,7 +2000,7 @@ pub(super) fn with_index_string<'a, 'b>(
             _ => return None,
         }
     }
-    Some((receiver, kind, index, element?))
+    Some((receiver, kind, index, element))
 }
 
 /// Whether a `for` iterable's element is platform typed through a Java map view: `values`, `keys` and `entries` of a

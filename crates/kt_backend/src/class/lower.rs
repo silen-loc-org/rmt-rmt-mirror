@@ -392,19 +392,8 @@ pub fn class<'a>(
         let holder = holder_of(checked, &property.name);
         // An `override` or `open` property has the open modality in its flags.
         let overriding = overrides(property) || property.modality == Modality::Open;
-        // A user-delegated private, public or open property is lowered (fixture `delegprop15r44a1a6`), and a
-        // `lazy` private one (fixture `privdeleg15r44a1a6b`); an `override`, `internal` or `protected` delegated one is not yet.
-        let user = user_delegate(checked, &property.name).is_some();
-        if user
-            && (!matches!(
-                property.visibility,
-                Visibility::Public | Visibility::Private
-            ) || overrides(property))
-        {
-            return Err(format!(
-                "class {name}: a delegate of an internal, protected or overriding property is not lowered yet (row 15r44a1a6a)"
-            ));
-        }
+        // A user-delegated property of any visibility is lowered (fixtures `delegprop15r44a1a6`, `deleg15r44a1a6a`):
+        // an `internal` one's accessors carry the module suffix, a `protected` one's are protected, an `override` one's are open.
         let delegate_field = delegate
             .map(|delegate| {
                 delegate_field_descriptor(&checked.property_initializers, &property.name, delegate)
@@ -624,12 +613,9 @@ pub fn class<'a>(
                 (visibility_bits(property.visibility) << 1) | 512 | (1 << 11) | HAS_CONSTANT_BIT
             } else {
                 (if delegate.is_some() {
-                    // A private user-delegated property keeps the private visibility (`514`) with `isDelegated`.
-                    let base = if private {
-                        514 | (1 << 15)
-                    } else {
-                        DELEGATED_PROPERTY_FLAGS
-                    };
+                    // A user-delegated property keeps its visibility with `isDelegated`: `518` public, `516` protected,
+                    // `514` private, `512` internal (derived from kotlinc output, fixtures `delegprop15r44a1a6`, `deleg15r44a1a6a`).
+                    let base = 512 | (visibility_bits(property.visibility) << 1) | (1 << 15);
                     base | if overriding { OPEN_BITS } else { 0 }
                 } else if private {
                     514

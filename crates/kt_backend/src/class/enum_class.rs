@@ -181,7 +181,16 @@ pub(super) fn delegated_user_setter(
         } else {
             getter_access(property)
         },
-        name: crate::code::setter_name(&property.name),
+        // An `internal` property's setter carries the module suffix (`setY$main`; fixture `deleg15r44a1a6a`).
+        name: if code::setter_module_mangled(property) {
+            format!(
+                "{}${}",
+                crate::code::setter_name(&property.name),
+                code::current_module_suffix()
+            )
+        } else {
+            crate::code::setter_name(&property.name)
+        },
         descriptor: format!("({descriptor})V"),
         signature: None,
         exceptions: Vec::new(),
@@ -761,6 +770,17 @@ pub(super) fn delegated_map_setter(
 /// Derived from kotlinc output (`Holder` in `delegprop15r44a1a`); no line numbers.
 /// The `$$delegatedProperties` entries of a class's (or object's) user-delegated properties, in declaration
 /// order: the name, the getter's signature and whether it is a `var`.
+/// The getter a `$$delegatedProperties` entry names. An `internal` property's getter carries the module suffix, as
+/// the getter method does (`getY$main()I`; derived from kotlinc output, fixture `deleg15r44a1a6a`).
+fn delegated_getter_name(symbol: &kt_front::symbols::PropertySymbol<'_>) -> String {
+    let getter = crate::mangle::getter_name(&symbol.name, &symbol.ty);
+    if code::module_mangled(symbol) {
+        format!("{getter}${}", code::current_module_suffix())
+    } else {
+        getter
+    }
+}
+
 pub(super) fn user_delegate_entries(
     initializers: &[kt_front::check::CheckedProperty<'_>],
 ) -> Result<Vec<(String, String, bool)>, String> {
@@ -770,7 +790,7 @@ pub(super) fn user_delegate_entries(
         .filter(|initialized| initialized.delegate_accessors.is_some())
     {
         let descriptor = code::descriptor(&initialized.symbol.ty)?;
-        let getter = crate::mangle::getter_name(&initialized.symbol.name, &initialized.symbol.ty);
+        let getter = delegated_getter_name(&initialized.symbol);
         entries.push((
             initialized.symbol.name.clone(),
             format!("{getter}(){descriptor}"),
@@ -794,7 +814,7 @@ pub(super) fn class_delegated_refs(
         .filter(|initialized| initialized.delegate_accessors.is_some())
     {
         let descriptor = code::descriptor(&initialized.symbol.ty)?;
-        let getter = crate::mangle::getter_name(&initialized.symbol.name, &initialized.symbol.ty);
+        let getter = delegated_getter_name(&initialized.symbol);
         refs.push((
             initialized.delegate_index,
             DelegatedRef::Property(

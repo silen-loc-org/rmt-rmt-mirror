@@ -498,9 +498,10 @@ pub(super) fn array_init<'a, 'b>(
                     && !code.shared_locals.contains(id)
                     && !code.var_locals.contains(id)
         ) && matches!(function.owner, Owner::Class(_))
+            // A private member of another class (an outer class, from a nested one) is called through its owner's
+            // `access$f` (row 15u1a3bb); the call path requests it (`call_member`).
             && (function.visibility == kt_front::symbols::Visibility::Public
-                || (function.visibility == kt_front::symbols::Visibility::Private
-                    && matches!(&function.owner, Owner::Class(class) if class.internal_name() == code.owner)))
+                || function.visibility == kt_front::symbols::Visibility::Private)
             && matches!(function.origin, Origin::Source { .. })
             && !function.flags.inline
             && function.type_params.is_empty()
@@ -512,6 +513,8 @@ pub(super) fn array_init<'a, 'b>(
         }
         // A bound reference whose receiver is a `var` local, captured (its `Ref` cell is read through `element`, probe
         // `a2`) or not, or computed, not nullable: copied to a temporary once, before the loop (see `ArrayInit::Bound`).
+        // A private member of the outer class is called through its `access$f` (`Array(3, Box(4)::f)` in `Box.Inner`,
+        // derived from kotlinc output, probe `a3`: `invokestatic Box.access$f(LBox;I)I`).
         Argument::Value(Expr::CallableReference {
             target: kt_front::fir::CallableTarget::Function(function),
             bound: Some(receiver),
@@ -528,7 +531,7 @@ pub(super) fn array_init<'a, 'b>(
                 _ => true,
             }
             && matches!(function.owner, Owner::Class(_))
-            && function.visibility == kt_front::symbols::Visibility::Public
+            && matches!(function.visibility, kt_front::symbols::Visibility::Public | kt_front::symbols::Visibility::Private)
             && matches!(function.origin, Origin::Source { .. })
             && !function.flags.inline
             && function.type_params.is_empty()

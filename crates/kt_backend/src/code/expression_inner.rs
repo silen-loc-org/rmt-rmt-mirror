@@ -219,6 +219,11 @@ pub fn set_module_suffix(suffix: String) {
     MODULE_SUFFIX.with(|cell| *cell.borrow_mut() = suffix);
 }
 
+/// The module suffix set by `set_module_suffix` (`main` when none is set).
+pub fn current_module_suffix() -> String {
+    MODULE_SUFFIX.with(|cell| cell.borrow().clone())
+}
+
 /// Sets the part class of each multifile file, by file index, and the internal names of the parts.
 pub fn set_multifile_parts(
     parts: std::collections::HashMap<usize, String>,

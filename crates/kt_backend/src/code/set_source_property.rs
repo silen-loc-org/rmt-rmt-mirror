@@ -2240,8 +2240,12 @@ pub(super) fn set_source_property<'a>(
     // stores it with `putstatic` (the companion is not loaded); a private one is stored by the outer class's
     // static setter `access$setX$cp` from the companion. Any other store calls the companion's setter.
     // A custom setter is called from the outer class too (`Companion.setN(v)`, probe `compset15r44a5a`).
+    // A user-delegated companion `var` has no static field of the outer class (its field is `n$delegate`): the outer
+    // class's store calls the companion's setter `Companion.setN$main(v)` (derived from kotlinc output, fixture
+    // `deleg15r44a1a6a`: `getstatic Companion; getstatic Companion; getN$main; iconst_2; iadd; setN$main`).
     if let Some((outer, _)) = facades.companion_of(&owner_name)
         && !facades.is_interface(&outer)
+        && !delegated
         && (code.owner == outer && !has_custom_setter(symbol)
             || symbol.visibility == kt_front::symbols::Visibility::Private
             || is_jvm_field(symbol))

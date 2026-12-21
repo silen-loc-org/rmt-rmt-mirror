@@ -1513,18 +1513,11 @@ pub(super) fn expand_call<'a>(
     // 15u22c6b: the line of the inlined parameter's store, see `with_local_argument` in `expand_call`'s argument loop),
     // a call, a property read, a `when`, a `String` member or an `if`: row 15u22c6ba, probes `target/probe-15u22c6ba/g`,
     // `g2`, identical). A `Char` or `Boolean` result printed is refused in `println.rs` (row 15u22c6bc).
-    // A `Long` or `Double` argument of `with` keeps its second slot after the call: the next inline call's marker
-    // is one slot further than kotlinc's (probes `target/probe-15u22c6/bis3`, `m1`-`m3`; `let` does not). Not lowered
-    // (row 15u22c6d).
-    if function.name == "with"
-        && matches!(passed.first(), Some(Passed::Value(value))
-            if matches!(code::descriptor(&value.ty()).as_deref(), Ok("J" | "D")))
-    {
-        return Err(
-            "a `Long` or `Double` primitive argument of `with` is not lowered yet (row 15u22c6d)"
-                .to_owned(),
-        );
-    }
+    // A `Long` or `Double` argument of `with` is lowered (row 15u22c6d): it is stored boxed, and its copy is
+    // unboxed into a wide slot that `wide_boxes` widens. Identical with kotlinc for one such call per method
+    // (fixture `withwide15u22c6d`). Two in one method, or a wide parameter's `with` before another inline call,
+    // leave the later slots one higher than kotlinc's (rows 15u22c6da, 15u22c6db). Runs and verifies (sweep
+    // `s15u22c6d`).
     // Stored unboxed (not in place), a `Long` or `Double` receiver takes two slots where the library's
     // `Object` takes one (`v.let { it + 1 }` on a `Long`: the marker follows `it` in slots 2 and 3).
     let wide_let_receiver = (primitive_let_receiver || wide_apply_receiver)
@@ -1953,6 +1946,8 @@ pub(super) fn expand_call<'a>(
     // The temporary and descriptor of a receiver that is stored (not a caller's local), for the copy an outer
     // `this` hoist makes below.
     let mut receiver_temp: Option<(u16, String)> = None;
+    // A `Long` or `Double` argument of `with` is stored boxed, and its copy is unboxed into a wide slot.
+    let mut receiver_wide_box = false;
     // An in-place body's leading `new; dup` (a constructor's) is written before the arguments, which
     // are evaluated after it (`String(bytes, Charsets.UTF_8)`: `new; dup; aload_0; getstatic;
     // invokespecial`). The body starts after it.
@@ -2577,6 +2572,8 @@ pub(super) fn expand_call<'a>(
             }
             code.store(&stored, new_slot(slot_of[index]));
             if index == 0 && !matches!(value, Expr::GetLocal { .. }) {
+                receiver_wide_box = function.name == "with"
+                    && matches!(code::descriptor(&value.ty()).as_deref(), Ok("J" | "D"));
                 receiver_temp = Some((new_slot(slot_of[index]), stored.clone()));
             }
             if stacked_line {
@@ -2939,6 +2936,9 @@ pub(super) fn expand_call<'a>(
         {
             let copy = new_slot_base(next_parameter);
             code.reserve(1);
+            if receiver_wide_box {
+                code.wide_boxes.push(copy);
+            }
             spill_shift.set(spill_shift.get() + 1);
             code.load(&temp_descriptor, temp);
             code.store(&temp_descriptor, copy);

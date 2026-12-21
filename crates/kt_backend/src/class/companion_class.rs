@@ -1737,7 +1737,11 @@ pub(super) fn companion_class<'a>(
                     continue;
                 }
                 if user_delegate(checked, &property.name).is_some() {
-                    let getter = crate::mangle::getter_name(&property.name, &property.ty);
+                    // An internal user-delegated property's getter carries the module suffix (`getN$main`; fixture `deleg15r44a1a6a`).
+                    let mut getter = crate::mangle::getter_name(&property.name, &property.ty);
+                    if code::module_mangled(property) {
+                        getter = format!("{getter}${}", facades.module_suffix());
+                    }
                     let descriptor = code::descriptor(&property.ty)?;
                     let line = property
                         .declaration

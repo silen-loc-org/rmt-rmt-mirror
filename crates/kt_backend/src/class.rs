@@ -159,9 +159,6 @@ const OPEN_BITS: i32 = 1 << 4;
 
 const ABSTRACT_BITS: i32 = 2 << 4;
 
-/// The flags of a public final property with a getter (`518`) that is delegated (`isDelegated`).
-const DELEGATED_PROPERTY_FLAGS: i32 = 518 | (1 << 15);
-
 /// The `hasConstant` flag: a property whose initializer is a literal.
 pub(crate) const HAS_CONSTANT_BIT: i32 = 1 << 13;
 

@@ -22,19 +22,25 @@ pub(super) fn element_loop<'a>(
             );
         }
         return char_sequence_loop(
-            code, facades, loop_key, variable, None, iterable, kind, body, line,
+            code,
+            facades,
+            loop_key,
+            Some(variable),
+            None,
+            iterable,
+            kind,
+            body,
+            line,
         );
     }
     // `for ((i, c) in s.withIndex())` over a `String` is the character loop with the index copied.
-    if let Some((receiver, kind, index, element)) =
-        with_index_string(iterable, destructured, discard)
-    {
+    if let Some((receiver, kind, index, element)) = with_index_string(iterable, destructured) {
         return char_sequence_loop(
             code, facades, loop_key, element, index, receiver, kind, body, line,
         );
     }
     // `for ((i, v) in list.withIndex())` over a `List` is kotlinc's index loop (`WithIndexLoopHeader`).
-    if let Some(receiver) = with_index_receiver(iterable, destructured) {
+    if let Some(receiver) = with_index_receiver(iterable, destructured, discard) {
         return with_index_loop(code, facades, loop_key, receiver, destructured, body, line);
     }
     // `for ((i, v) in array.withIndex())` is an index loop over the array, the index being the induction variable
@@ -43,15 +49,14 @@ pub(super) fn element_loop<'a>(
         return with_index_array_loop(code, facades, loop_key, receiver, destructured, body, line);
     }
     // A destructured `withIndex()` over a progression (not a `List`, a `Set` or an array) has another loop shape in
-    // kotlinc, not checked (row 15u11a3). `for ((_, _) in list.withIndex())` is
-    // not checked either (row 15u11d2).
+    // kotlinc, not checked (row 15u11a3). `(_, _)` over a progression is row 15u11d2a, over another receiver row 15u11d2b.
     if (!destructured.is_empty() || discard)
         && matches!(iterable, Expr::Call { function, .. } if function.name == "withIndex"
             && matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.collections"))
     {
         if discard {
             return Err(
-                "a for loop that destructures only `_` over withIndex() is not lowered yet (row 15u11d2)"
+                "a for loop that destructures only `_` over withIndex() is not lowered yet (rows 15u11d2a for a progression, 15u11d2b for another receiver)"
                     .to_owned(),
             );
         }
@@ -667,7 +672,7 @@ pub(super) fn char_sequence_loop<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     loop_key: u32,
-    variable: LocalId,
+    variable: Option<LocalId>,
     index_variable: Option<LocalId>,
     iterable: &Expr<'a>,
     kind: CharSeq,
@@ -768,11 +773,18 @@ pub(super) fn char_sequence_loop<'a>(
             true,
         ));
     }
-    let slot = code.next_slot();
-    code.store("C", slot);
-    let start = code.here();
-    name_inline_local(code, variable);
-    code.declare(variable, "C", start, false);
+    // A `_` element (`(i, _)`, `(_, _)`) is popped after `charAt`, with no slot (derived from kotlinc output,
+    // probes `csi`, `cs`, `sti`, `st` in `withidx15u11d2`).
+    match variable {
+        Some(variable) => {
+            let slot = code.next_slot();
+            code.store("C", slot);
+            let start = code.here();
+            name_inline_local(code, variable);
+            code.declare(variable, "C", start, false);
+        }
+        None => code.op(op::POP),
+    }
     // A body that ends with an `if` jumps past its then-branch to the increment, as kotlinc's does.
     match tail_if(body) {
         Some(tail) => {
