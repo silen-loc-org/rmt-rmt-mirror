@@ -960,7 +960,7 @@ pub(super) fn drop_loop_repeated_lines(
 /// a range with reachable code) go, with the line entries whose run has only dead instructions, and
 /// the handlers left with empty ranges. Labels stay, as locals and lines refer to them.
 // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/DeadCodeEliminationMethodTransformer.kt:transform
-pub(super) fn eliminate_dead_code(
+pub(crate) fn eliminate_dead_code(
     insns: Vec<Insn>,
     lines: Vec<(usize, u32)>,
     handlers: Vec<TryCatchNode>,

@@ -1273,6 +1273,61 @@ impl<'s, 'a> Checker<'s, 'a> {
         expected: Option<&Type>,
         line: u32,
     ) -> Result<Expr<'a>, String> {
+        // kotlinc's builder inference: a `sequence { }` without a type argument or an expected type takes its element
+        // type from its `yield`s. The first pass checks the call; when the yields agree on one type, the second pass
+        // checks it with that type argument (row 15u35f2h3).
+        if name == "sequence"
+            && arguments.is_empty()
+            && type_arguments.is_empty()
+            && expected.is_none()
+            && trailing.is_some()
+            && self.builder_type_arg.is_none()
+        {
+            let mark = self.yield_types.len();
+            let first = self.resolve_call_in_flow(
+                name,
+                explicit.clone(),
+                arguments,
+                trailing,
+                type_arguments,
+                expected,
+                line,
+            )?;
+            let found: Vec<Type> = self.yield_types.split_off(mark);
+            let element = match found.split_first() {
+                Some((first_ty, rest))
+                    if !matches!(first_ty, Type::Error) && rest.iter().all(|ty| ty == first_ty) =>
+                {
+                    Some(first_ty.clone())
+                }
+                _ => None,
+            };
+            let Some(element) = element else {
+                return Ok(first);
+            };
+            if !matches!(
+                &element,
+                Type::Class {
+                    nullable: false,
+                    ..
+                }
+            ) {
+                return Ok(first);
+            }
+            self.builder_type_arg = Some(element);
+            let second = self.resolve_call_in_flow(
+                name,
+                explicit,
+                arguments,
+                trailing,
+                type_arguments,
+                expected,
+                line,
+            );
+            self.builder_type_arg = None;
+            self.yield_types.truncate(mark);
+            return second;
+        }
         // After `x?.`, the arguments see a stable `x` as non-null.
         let safe_receiver = match &explicit {
             Explicit::Value { value, safe: true } => super::expr::flow_key(self.session, value)
@@ -1381,6 +1436,8 @@ impl<'s, 'a> Checker<'s, 'a> {
         expected: Option<&Type>,
         line: u32,
     ) -> Result<Expr<'a>, String> {
+        // The element type that the first pass of a `sequence { }` found (`resolve_call`), taken by this call only.
+        let builder_type_arg = self.builder_type_arg.take();
         let args = self.pre_arguments(arguments, trailing)?;
         let mut explicit_type_args: Vec<Type> = type_arguments
             .iter()
@@ -1389,6 +1446,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                 ast::TypeArgument::Type { ty, .. } => self.written_type(ty),
             })
             .collect();
+        if let Some(element) = builder_type_arg
+            && explicit_type_args.is_empty()
+        {
+            explicit_type_args = vec![element];
+        }
         // A builder call without a type argument and without an expected type takes its type arguments from its lambda.
         if let Some(lambda) = trailing
             && type_arguments.is_empty()
@@ -1440,6 +1502,15 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             let mut call =
                 self.complete_by_lambda_results(applicable, args, expected, line, name)?;
+            // A `yield(v)` of a `SequenceScope` records the type of `v` (the builder inference of `sequence { }`).
+            if name == "yield"
+                && let Expr::Call { function, args, .. } = &call
+                && matches!(&function.owner, Owner::Class(class) if class.internal_name() == "kotlin/sequences/SequenceScope")
+                && let [Argument::Value(value)] = args.as_slice()
+            {
+                let ty = value.ty();
+                self.yield_types.push(ty);
+            }
             if safe_access {
                 call = make_safe(call);
                 if unnecessary && let Expr::Call { safe, .. } = &mut call {

@@ -1,7 +1,8 @@
 //! The suspension transform of a suspend lambda's `invokeSuspend` (row 15u35f2h2): the body that `Code` lowers
 //! (`suspend.rs:general_body`) becomes the state machine. Its suspension points are the calls of a suspend member,
-//! whose descriptor ends `Lkotlin/coroutines/Continuation;)Ljava/lang/Object;`. Straight-line bodies only (no jumps,
-//! no handlers): a body with a loop or an `if` is refused, and those keep their templates in `suspend.rs`.
+//! whose descriptor ends `Lkotlin/coroutines/Continuation;)Ljava/lang/Object;`. Bodies with jumps (loops, `if`, `break`)
+//! are transformed with the control flow's liveness and definite assignment (`flow`). Bodies with a handler, a switch
+//! or an early return are refused.
 //!
 //! Per suspension point, as kotlinc writes it: the variables that are spilled (the scope in slot 2 always, any other
 //! local that is defined before the point and visible or live after it) go to fields `L$n` (objects), `I$n`, `J$n`,
@@ -14,7 +15,7 @@
 //! (`transformMethod`, `generateStateMachinesTableswitch`, `spillVariables`, `generateSpillAndUnspill`) at
 //! 9180ce6a7a7d3627f88b424717583f28ddca052d.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
@@ -124,6 +125,9 @@ struct Slot {
     kind: Kind,
     field: String,
     nulled: bool,
+    /// A dead object that is not visible either (an unnamed `for` iterator) is stored as a plain `null`, where a dead
+    /// named one goes through `SpillingKt.nullOutSpilledVariable` (fixtures `seqgen15u35f2h10`, `seqobj15u35f2b2`).
+    plain_null: bool,
 }
 
 fn int_insn(value: i32) -> Insn {
@@ -242,7 +246,19 @@ pub(crate) fn transform(
                 && at < pos_of(local.end, &label_pos)
         })
     };
-    let mut point_slots: Vec<Vec<(i32, Kind, bool)>> = Vec::new();
+    // The slots with a name in the LocalVariableTable (an unnamed one is a temporary, such as a loop iterator).
+    let kinds_named: HashMap<i32, ()> = body.locals.iter().map(|local| (local.index, ())).collect();
+    // The slots that some suspension point reads after it.
+    let live_somewhere: BTreeSet<i32> = points
+        .iter()
+        .flat_map(|&at| {
+            kinds
+                .keys()
+                .copied()
+                .filter(move |&slot| read_after(slot, at))
+        })
+        .collect();
+    let mut point_slots: Vec<Vec<(i32, Kind, bool, bool)>> = Vec::new();
     let mut spilled: BTreeMap<i32, Kind> = BTreeMap::new();
     for &at in &points {
         let mut slots = Vec::new();
@@ -251,12 +267,26 @@ pub(crate) fn transform(
                 continue;
             }
             let live = read_after(slot, at);
-            if slot != SCOPE_SLOT && !(visible(slot, at) || live) {
+            // A named variable is spilled when it is visible or live; an unnamed object (a `for` loop's iterator) when
+            // it is live at some point, and then it is stored as `null` after the loop (kotlinc's `isNull` spill;
+            // fixture `seqgen15u35f2h10`). A primitive is spilled when it is visible or live.
+            let named = kinds_named.contains_key(&slot);
+            let spilled_here = match kind {
+                _ if slot == SCOPE_SLOT => true,
+                Kind::Object => live || named || live_somewhere.contains(&slot),
+                _ => live || visible(slot, at),
+            };
+            if !spilled_here {
                 continue;
             }
             spilled.insert(slot, kind);
-            slots.push((slot, kind, kind == Kind::Object && !live));
+            let nulled = kind == Kind::Object && !live;
+            let plain_null = nulled && slot != SCOPE_SLOT && !kinds_named.contains_key(&slot);
+            slots.push((slot, kind, nulled, plain_null));
         }
+        // kotlinc spills the objects first (the scope among them, by slot), then the primitives, by slot; the reload
+        // takes them in reverse (`spillVariables`, `generateSpillAndUnspill`; fixture `seqgen15u35f2h10`).
+        slots.sort_by_key(|(slot, kind, _, _)| (*kind != Kind::Object, *slot));
         point_slots.push(slots);
     }
     // Field names: `<letter>$n`, numbered per letter in slot order over the whole method.
@@ -278,11 +308,12 @@ pub(crate) fn transform(
         .map(|slots| {
             slots
                 .into_iter()
-                .map(|(slot, kind, nulled)| Slot {
+                .map(|(slot, kind, nulled, plain_null)| Slot {
                     slot,
                     kind,
                     field: field_of[&slot].clone(),
                     nulled,
+                    plain_null,
                 })
                 .collect()
         })
@@ -359,6 +390,32 @@ pub(crate) fn transform(
         default,
         labels: states.clone(),
     });
+    // The class each object slot is stored with: the `checkcast` before its store, or the result type of the call
+    // before it (a `for` loop's iterator: `invokeinterface iterator()Ljava/util/Iterator;; astore 3`). Its reload
+    // casts to that class.
+    let mut stored_casts: HashMap<i32, String> = HashMap::new();
+    for window in insns.windows(2) {
+        match window {
+            [
+                Insn::Type(op::CHECKCAST, class),
+                Insn::Var(op::ASTORE, slot),
+            ] => {
+                stored_casts.insert(*slot, class.clone());
+            }
+            [
+                Insn::Method(_, _, _, descriptor, _),
+                Insn::Var(op::ASTORE, slot),
+            ] => {
+                let result = descriptor.rsplit(')').next().unwrap_or_default();
+                if let Some(class) = result.strip_prefix('L').and_then(|d| d.strip_suffix(';'))
+                    && class != "java/lang/Object"
+                {
+                    stored_casts.insert(*slot, class.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
     // State 0: `throwOnFailure(result)`, then the body up to the first point.
     out.push(Insn::Label(states[0]));
     out.push(Insn::Var(op::ALOAD, 1));
@@ -385,8 +442,14 @@ pub(crate) fn transform(
         }
         for slot in &point_slots[k] {
             out.push(Insn::Var(op::ALOAD, 0));
-            out.push(Insn::Var(slot.kind.load(), slot.slot));
-            if slot.nulled {
+            // A dead object that is not the scope is stored as `null`; the scope is passed through
+            // `SpillingKt.nullOutSpilledVariable`.
+            if slot.plain_null {
+                out.push(Insn::Op(op::ACONST_NULL));
+            } else {
+                out.push(Insn::Var(slot.kind.load(), slot.slot));
+            }
+            if slot.nulled && !slot.plain_null {
                 out.push(method(
                     op::INVOKESTATIC,
                     "kotlin/coroutines/jvm/internal/SpillingKt",
@@ -424,9 +487,9 @@ pub(crate) fn transform(
         out.push(Insn::Label(states[resume_state]));
         let mut reloaded: Vec<&Slot> = point_slots[k]
             .iter()
-            .filter(|slot| slot.slot != SCOPE_SLOT)
+            .filter(|slot| slot.slot != SCOPE_SLOT && !slot.plain_null)
             .collect();
-        reloaded.sort_by_key(|slot| std::cmp::Reverse(slot.slot));
+        reloaded.reverse();
         for slot in reloaded {
             out.push(Insn::Var(op::ALOAD, 0));
             out.push(Insn::Field(
@@ -436,7 +499,15 @@ pub(crate) fn transform(
                 slot.kind.descriptor().to_owned(),
             ));
             if slot.kind == Kind::Object {
-                let desc = kind_descriptor(&body.locals, slot.slot);
+                // A local without a name (a `for` loop's iterator) is cast to the type its store takes.
+                let desc = if body.locals.iter().any(|local| local.index == slot.slot) {
+                    kind_descriptor(&body.locals, slot.slot)
+                } else {
+                    match stored_casts.get(&slot.slot) {
+                        Some(class) => format!("L{class};"),
+                        None => OBJECT_DESC.to_owned(),
+                    }
+                };
                 if let Some(internal) = desc.strip_prefix('L').and_then(|d| d.strip_suffix(';'))
                     && internal != "java/lang/Object"
                 {
@@ -521,6 +592,11 @@ pub(crate) fn transform(
     ));
     out.push(Insn::Op(op::ATHROW));
     out.push(Insn::Label(end));
+    // kotlinc's dead code elimination runs on the state machine too: the `Unit` return after an endless loop is dead,
+    // and its code goes (fixture `seqspill15u35f2b`).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/coroutines/CoroutineTransformerMethodVisitor.kt:transformMethod
+    let (out, out_lines, _) =
+        crate::code::eliminate_dead_code(out, out_lines, Vec::new(), &body.locals, &HashSet::new());
 
     // The line table: the body's entries that did not move, then the state machine's, in code order.
     let mut out_pos: HashMap<usize, usize> = HashMap::new();
@@ -542,7 +618,8 @@ pub(crate) fn transform(
     // LocalVariableTable: the body's own locals (a reloaded one split at its resumes), then `this`, `$result`, the
     // reload pieces, and the scope.
     let mut locals: Vec<LocalVariableNode> = Vec::new();
-    let mut tails: Vec<LocalVariableNode> = Vec::new();
+    // The reloaded pieces, with their state and slot: kotlinc lists the pieces of one resume state by slot.
+    let mut tails: Vec<(usize, i32, LocalVariableNode)> = Vec::new();
     // The end of a reloaded local's last piece: where its scope ends in the body when a statement follows that end (a
     // loop variable's scope ends at the loop's exit, before the body's `return`), else the tail (`default`). Derived
     // from kotlinc output (fixtures seqgen15u35f2h1 and seqgen15u35f2h3).
@@ -582,17 +659,33 @@ pub(crate) fn transform(
             index: local.index,
         });
         for state in reloaded_states {
-            tails.push(LocalVariableNode {
-                name: local.name.clone(),
-                descriptor: local.descriptor.clone(),
-                signature: None,
-                start: reload_starts[&(local.index, state)],
-                end: states
-                    .get(state + 1)
-                    .copied()
-                    .unwrap_or(last_end(local.end)),
-                index: local.index,
-            });
+            // A piece ends at the next resume state, or where the local's own scope ends when that comes first (a
+            // loop variable is not live after the loop, so its piece ends at the loop's exit; kotlinc's
+            // `LocalVariableTable` of fixture `seqcapture15u35f2d` and probe `ticker`).
+            let next = states.get(state + 1).copied();
+            let end = match next {
+                Some(next)
+                    if out_pos
+                        .get(&local.end)
+                        .is_some_and(|&at| at < out_pos[&next]) =>
+                {
+                    local.end
+                }
+                Some(next) => next,
+                None => last_end(local.end),
+            };
+            tails.push((
+                state,
+                local.index,
+                LocalVariableNode {
+                    name: local.name.clone(),
+                    descriptor: local.descriptor.clone(),
+                    signature: None,
+                    start: reload_starts[&(local.index, state)],
+                    end,
+                    index: local.index,
+                },
+            ));
         }
     }
     locals.push(LocalVariableNode {
@@ -611,7 +704,8 @@ pub(crate) fn transform(
         end,
         index: 1,
     });
-    locals.extend(tails);
+    tails.sort_by_key(|(state, slot, _)| (*state, *slot));
+    locals.extend(tails.into_iter().map(|(_, _, node)| node));
     locals.push(LocalVariableNode {
         name: scope_name.clone(),
         descriptor: format!("L{SCOPE};"),
@@ -624,10 +718,15 @@ pub(crate) fn transform(
     let mut spills = Vec::new();
     for (k, slots) in point_slots.iter().enumerate() {
         for slot in slots {
+            // A spilled variable without a `LocalVariableTable` name is not in the metadata (kotlinc's
+            // `calculateSpilledVariableAndField` returns null when `localVariableName` finds none).
             let name = if slot.slot == SCOPE_SLOT {
                 scope_name.clone()
             } else {
-                local_name(slot.slot).unwrap_or_default()
+                match local_name(slot.slot) {
+                    Some(name) => name,
+                    None => continue,
+                }
             };
             spills.push(Spill {
                 point: k as i64,

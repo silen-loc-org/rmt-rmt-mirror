@@ -27,6 +27,7 @@ use crate::module::{LineRun, Module};
 
 mod array_constructor;
 mod call_member;
+pub(crate) use call_member::eliminate_dead_code;
 mod element_loop;
 mod expression_inner;
 mod finish;

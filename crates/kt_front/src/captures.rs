@@ -525,6 +525,10 @@ struct SharedWrites<'c, 'a> {
     inline_depth: usize,
     /// The locals that an anonymous object or a local function captures (row 15u40k1: not lowered for `lateinit`).
     object_captured: HashSet<LocalId>,
+    /// How many suspend lambda bodies the scan is in (row 15u35f2b3b).
+    suspend_depth: usize,
+    /// The locals read inside an inlined lambda's body that is inside a suspend lambda's body.
+    suspend_inline_references: HashSet<LocalId>,
 }
 
 /// Refuses a body whose non-inline closures capture a local that the body writes (row 15r44b).
@@ -549,6 +553,15 @@ pub fn refuse_shared_writes<'a>(
     if let Some(value) = &body.body {
         scan.expr(value);
     }
+    // A `var` that an inlined lambda reads inside a suspend lambda's body is a shared local too (kotlinc boxes it in a
+    // `Ref` cell, even though the lambda is inlined; row 15u35f2b3b). Derived from kotlinc 2.4.21 output (fixture
+    // `seqref15u35f2b3b`); a local declared in that inlined body is not one.
+    let suspended: Vec<LocalId> = scan
+        .suspend_inline_references
+        .difference(&scan.inline_declared)
+        .copied()
+        .collect();
+    scan.captured.extend(suspended);
     // A `lateinit` local that a lambda captures is kept in a `Ref` cell with its check on each read (row 15u40k1).
     // One that an anonymous object or a local function captures (row 15u40k1b), or an inline lambda uses
     // (row 15u40k1a), is not lowered yet.
@@ -925,7 +938,10 @@ impl<'a> SharedWrites<'_, 'a> {
             Expr::Lambda(lambda) => {
                 // A lambda that is not inlined is a closure of the code around it.
                 self.capture_locals(&lambda.captures);
+                let suspend = matches!(&lambda.ty, Type::Class { meta, .. } if meta.is_suspend());
+                self.suspend_depth += usize::from(suspend);
                 self.expr(&lambda.body);
+                self.suspend_depth -= usize::from(suspend);
             }
             Expr::CallableReference { bound, .. } | Expr::ClassLiteral { bound, .. } => {
                 self.optional(bound.as_deref());
@@ -951,6 +967,9 @@ impl<'a> SharedWrites<'_, 'a> {
     fn reference(&mut self, id: LocalId) {
         if self.inline_depth > 0 {
             self.inline_references.insert(id);
+            if self.suspend_depth > 0 {
+                self.suspend_inline_references.insert(id);
+            }
         }
     }
 }

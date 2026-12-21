@@ -452,6 +452,11 @@ pub struct Checker<'s, 'a> {
     pub lambda_result_bound: Option<Type>,
     /// The function whose argument the next lambda is (`Lambda::receiver_name`), taken by `lambda`.
     pub lambda_callee: Option<String>,
+    /// The argument types of the `yield` calls checked so far, in order: the builder inference of `sequence { }`
+    /// takes its element type from them (row 15u35f2h3).
+    pub yield_types: Vec<Type>,
+    /// The element type that the next `sequence { }` call takes as its type argument (set by its first pass).
+    pub builder_type_arg: Option<Type>,
     /// Set when the next lambda is converted to a Java SAM (`Predicate<Int> { }`): its undeclared parameters are platform types.
     pub lambda_platform_sam: bool,
     /// Calls whose type variables were fixed without constraints: (callee address, line).
@@ -795,6 +800,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             lambda_mismatch: false,
             lambda_result_bound: None,
             lambda_callee: None,
+            yield_types: Vec::new(),
+            builder_type_arg: None,
             lambda_platform_sam: false,
             unconstrained: std::collections::HashSet::new(),
             argument_call: false,

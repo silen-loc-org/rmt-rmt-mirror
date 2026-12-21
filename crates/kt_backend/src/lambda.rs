@@ -1629,12 +1629,17 @@ fn lambda_with<'a>(
     } else {
         facades.next_reference(&code.owner, &code.function_name)
     };
-    // The state machine of a suspend lambda (`sequence { yield(..) }`, row 15u35f2a).
+    // The state machine of a suspend lambda (`sequence { yield(..) }`, row 15u35f2a). Its class is named as kotlinc
+    // names it: after the local whose initializer it is (`MainKt$main$gen$1`), else after the method and the number.
     if let Some(shape) = &yields {
+        let name = match &invented {
+            Some((name, _)) => name.clone(),
+            None => format!("{}${}${number}", code.owner, code.function_name),
+        };
         if let crate::suspend::Shape::General(general) = shape {
-            return crate::suspend::general_lambda(code, facades, number, general, lambda);
+            return crate::suspend::general_lambda(code, facades, &name, general, lambda);
         }
-        return crate::suspend::sequence_lambda(code, facades, number, shape);
+        return crate::suspend::sequence_lambda(code, facades, &name, shape);
     }
     // A lambda of a public inline body is a class of its owner, as kotlinc makes it, when it captures
     // locals only (a SAM conversion is not lowered as a class yet).
