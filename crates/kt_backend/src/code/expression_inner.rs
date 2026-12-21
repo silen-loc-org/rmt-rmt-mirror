@@ -6294,6 +6294,19 @@ pub(super) fn expression_inner<'a>(
                 .iter()
                 .any(|frame| frame.return_key == Some(*target)) =>
         {
+            // A return to a frame outside an inlined lambda of a library `try` with a `finally` leaves that `try`
+            // (row 15h243b, `library_finally_frames`).
+            if let Some(base) = code.library_finally_frames
+                && code
+                    .frames
+                    .iter()
+                    .rposition(|frame| frame.return_key == Some(*target))
+                    .is_some_and(|at| at < base)
+            {
+                return Err(format!(
+                    "a non-local return out of an inlined lambda in a `try` with a `finally` of a library body (`use`) is not lowered yet (line {line}, row 15h243b)"
+                ));
+            }
             code.returns += 1;
             let frame = code
                 .frames
@@ -6340,6 +6353,13 @@ pub(super) fn expression_inner<'a>(
             Ok("V".to_owned())
         }
         Expr::Return { value, line, .. } => {
+            // A return to the function out of an inlined lambda of a library `try` with a `finally` (`use`) copies
+            // that `finally` first, which is not lowered yet (row 15h243b, `library_finally_frames`).
+            if code.library_finally_frames.is_some() {
+                return Err(format!(
+                    "a non-local return out of an inlined lambda in a `try` with a `finally` of a library body (`use`) is not lowered yet (line {line}, row 15h243b)"
+                ));
+            }
             // A `kotlin.Result` returned as a type other than `Result` is boxed by kotlinc (`return r` of a function
             // that returns `Any` is `aload_0; box-impl; areturn`), which is not lowered yet (row 15u39c2).
             // A value class returned from a method that returns another descriptor (`return l` in a function of

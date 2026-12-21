@@ -350,6 +350,9 @@ pub struct Checker<'s, 'a> {
     pub enclosing: Option<Rc<FunctionSymbol<'a>>>,
     /// The class and the name of the member property whose initializer is being checked.
     pub property_scope: Option<(ClassId, String)>,
+    /// Set for the next `with_constructor_parameters` call only: the `init` block of a value class, where a
+    /// property parameter is the parameter (kotlinc's `constructor-impl` reads its copy, not `this.raw`).
+    pub keep_constructor_properties: bool,
     /// Set while the members of an anonymous object are checked: its accessors see the locals of the
     /// code around it (captured by the object), where a class's accessors see none.
     pub in_anonymous_members: bool,
@@ -747,6 +750,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             last_delegate_accessors: None,
             enclosing: None,
             property_scope: None,
+            keep_constructor_properties: false,
             in_anonymous_members: false,
             last_function_key: 0,
             anonymous_count: HashMap::new(),
@@ -1465,6 +1469,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                     }
                     Member::Initializer(block) => {
                         bodies += 1;
+                        // Derived from kotlinc output, probe p1 of row 15u39e10i10: the value class's `init` reads
+                        // the constructor's parameter (a copy in `constructor-impl`), not `this.raw`.
+                        self.keep_constructor_properties = class.is_value;
                         let body = self.with_constructor_parameters(
                             &class,
                             declaration,
@@ -1684,6 +1691,7 @@ impl<'s, 'a> Checker<'s, 'a> {
     ) -> Result<R, String> {
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_scopes = std::mem::take(&mut self.scopes);
+        let keep_properties = std::mem::take(&mut self.keep_constructor_properties);
         // Only a parameter that is also a property of the class (`val`, `var`) is hidden in the
         // lambdas and objects of an initializer, which read the property instead; a plain
         // parameter stays visible and is captured (derived from kotlinc output: `BiDiLensSpec`'s
@@ -1714,7 +1722,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 }
                 // In an initializer or an `init` block, a parameter that is a property is the
                 // property (`init { d }` reads `this.d`, by its getter when it is open).
-                if !arguments && parameter.property.is_some() {
+                if !arguments && !keep_properties && parameter.property.is_some() {
                     let scopes = self.scopes.len();
                     for scope in &mut self.scopes[scopes - 2..] {
                         scope.values.remove(&parameter.name);

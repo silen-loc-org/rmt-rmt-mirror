@@ -4008,6 +4008,19 @@ impl<'s, 'a> Checker<'s, 'a> {
         // A property target takes its type as the expected type of the value: `acc.limit = 1000` of a `Long`
         // property is a `Long` constant, as kotlinc writes it (row 15u41e1; the `Int` literal was pushed as `I` and
         // the `(J)V` setter then underflowed). Index targets keep no expected type.
+        // An indexed store `receiver[indices] = value` is the `set` call with the value as its last argument, so the
+        // value is checked against the `set` parameter as a direct call checks it: an `Int` literal for a `Long`
+        // parameter is a `Long` constant (row 15h243d; derived from kotlinc output, probe `p1`). The receiver and the
+        // indices are checked first, as kotlinc evaluates them before the value.
+        if let ast::Expr::Index {
+            receiver, indices, ..
+        } = target
+        {
+            let receiver = self.expr(receiver, None)?;
+            let mut arguments: Vec<&'a ast::Expr> = indices.iter().collect();
+            arguments.push(value);
+            return self.operator_call(receiver, "set", arguments, None, line);
+        }
         let expected = match target {
             ast::Expr::Name { name, .. } => match self.lookup_local(name) {
                 Some(id) => Some(self.local_type(id)),

@@ -71,6 +71,13 @@ pub fn value_class<'a>(
     let symbol = &checked.symbol;
     let name = symbol.id.internal_name();
     let simple = symbol.id.relative.clone();
+    // A secondary constructor (`constructor(text: String) : this(text.length)`) is a static `constructor-impl` of its
+    // own, and its call is that method: not lowered yet, refused rather than dropped (row 15u39e10i10c; probe p7).
+    if symbol.constructors.len() > 1 {
+        return Err(format!(
+            "value class {name}: a secondary constructor is not lowered yet (row 15u39e10i10c)"
+        ));
+    }
     // The first property is the underlying value; the others are computed read-only properties, each
     // with a getter body and no backing field (`val version: Int get() = raw ushr 28`).
     let (underlying, computed) = match symbol.properties.split_first() {
@@ -663,7 +670,10 @@ pub fn value_class<'a>(
         Vec::new(),
     ));
 
-    // `constructor-impl(value)`: the value, checked as non-null when it is a reference.
+    // `constructor-impl(value)`: the value, checked as non-null when it is a reference. Its `init` blocks run
+    // first, on a copy of the value in the next slot, which their reads of the property take; the copy is
+    // returned (derived from kotlinc output, probes p1 to p6 of row 15u39e10i10: `iload_0; istore_1`, the
+    // `init` statements, `iload_1; ireturn`; a `String` copies after its `checkNotNullParameter`).
     let mut c = Code::default();
     let start = c.new_label();
     c.mark(start);
@@ -679,7 +689,35 @@ pub fn value_class<'a>(
             false,
         ));
     }
-    c.load(descriptor, slot);
+    if checked.init_blocks.is_empty() {
+        c.load(descriptor, slot);
+    } else {
+        // The lambdas of the constructor are `constructor_impl$lambda$N`, and its markers are named by the class
+        // alone (`$i$a$-check-Code$1`), as an `init` of a class is (derived from kotlinc output, probes p8 and p10).
+        c.owner = name.clone();
+        c.function_name = "constructor_impl".to_owned();
+        c.accessor_marker = Some(String::new());
+        let copy = c.temporary(descriptor);
+        c.load(descriptor, slot);
+        c.store(descriptor, copy);
+        for (_, _, body) in &checked.init_blocks {
+            value_init_block(&mut c, facades, body, &name, property, descriptor, copy)?;
+        }
+        c.load(descriptor, copy);
+        // A lambda that captures a value of the `init` is refused: kotlinc names the captured copy `$tmp0`
+        // (probe p8, `constructor_impl$lambda$0(I)` with `$tmp0`), which is not written yet (row 15u39e10i10a).
+        if c.lambdas
+            .iter()
+            .any(|lambda| !lambda.descriptor.starts_with("()"))
+        {
+            return Err(format!(
+                "value class {name}: a lambda of an `init` that captures a value is not lowered yet (row 15u39e10i10a)"
+            ));
+        }
+        // The lambdas that the `init` blocks made are static methods of the class, after the members' (kotlinc
+        // writes `constructor_impl$lambda$0` last).
+        lambdas.append(&mut c.lambdas);
+    }
     c.return_value(descriptor);
     let end = c.new_label();
     c.mark(end);
@@ -1346,6 +1384,42 @@ fn compare_primitives(code: &mut Code<'_>, descriptor: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// Runs one `init` block of a value class inside `constructor-impl`: its statements, with the constructor's
+/// parameter (the body's local of the property's name) read from `copy`. No line of the block, no `nop` and no
+/// line at its end (derived from kotlinc output, probe p1 of row 15u39e10i10: `line 4` is the `require` line and
+/// the method has no entry before it).
+fn value_init_block<'a>(
+    c: &mut Code<'a>,
+    facades: &Module<'a>,
+    body: &kt_front::fir::Body<'a>,
+    class: &str,
+    property: &str,
+    descriptor: &str,
+    copy: u16,
+) -> Result<(), String> {
+    c.set_names(&body.locals);
+    if let Some(id) = body.locals.iter().position(|local| {
+        local.name == property && local.kind == kt_front::fir::LocalKind::Parameter
+    }) {
+        c.alias(id as kt_front::fir::LocalId, copy, descriptor);
+    }
+    // The block's locals are not closed at its end: they last to the end of `constructor-impl`, which returns the
+    // copy after them (derived from kotlinc output, probe p8: `show` in slot 2 runs from 9 to the method's end).
+    // A statement that is not lowered (`this` of the class, which the static `constructor-impl` has not) is refused
+    // with this row (row 15u39e10i10b), never dropped.
+    let result = match &body.body {
+        Some(kt_front::fir::Expr::Block { statements, .. }) => statements
+            .iter()
+            .try_for_each(|statement| code::statement(c, facades, statement)),
+        Some(other) => code::statement(c, facades, &kt_front::fir::Statement::Expr(other.clone())),
+        None => Ok(()),
+    };
+    result.map_err(|error| {
+        format!("value class {class}: an `init` statement is not lowered yet (row 15u39e10i10b): {error}")
+    })?;
+    Ok(())
 }
 
 fn capitalize(name: &str) -> String {

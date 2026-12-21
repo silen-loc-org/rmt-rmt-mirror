@@ -1044,6 +1044,10 @@ pub struct Code<'a> {
     /// the copies of their `finally` blocks. A jump out of one with a `finally` copies it before the jump
     /// (`unwind_finally`, row 15u22f).
     pub(crate) try_frames: Vec<TryFrame<'a>>,
+    /// The `frames` depth outside an inlined lambda of a library body whose `try` has a `finally` (`use`), while
+    /// the lambda is lowered. A `return` to a frame below it, or to the function, leaves that `try` and would copy
+    /// its `finally` first, which is not lowered yet (row 15h243b). `None` outside such a lambda.
+    pub(crate) library_finally_frames: Option<usize>,
     /// The gaps of each `try` in `try_frames` by its id: the `finally` copies and the jumps that end
     /// with them (kotlinc's `TryInfo.gaps`), which its exception ranges leave out.
     pub(crate) try_gaps: HashMap<u32, Vec<(usize, usize)>>,

@@ -763,6 +763,14 @@ pub(super) fn expand_call<'a>(
         let insns = &library.code.insns;
         insns.iter().enumerate().any(|(index, insn)| {
             matches!(insn, Insn::Var(op::ALOAD, loaded) if *loaded as u32 == slot)
+                // A load stored at once into a local is a copy of the parameter's value (`fold`'s `var accumulator =
+                // initial`), not a call of it: the next call that follows is the `invoke` of the operation, a
+                // different value. Derived from kotlinc output (probe `p4` of row 15h243c: `aload_1; astore 4`,
+                // `aload_2; aload 4; aload 7; invoke`; a `List` fold with the same literal initial is a value).
+                && !matches!(
+                    insns[index + 1..].iter().find(|next| !matches!(next, Insn::Label(_))),
+                    Some(Insn::Var(op::ASTORE, _))
+                )
                 && (invoked_from_stack(insns, index)
                     || insns[index + 1..]
                         .iter()
@@ -3808,7 +3816,26 @@ pub(super) fn expand_call<'a>(
             // Derived from kotlinc output, probe `target/probe-15u39e10a2b2a` (fixture `vcmap15u39e10a2b2a`).
             code.platform_selector = platform_keys_receiver(receiver) || platform_argument;
             code.platform_entry_selector = platform_entries_receiver(receiver);
-            let consumed_lambda = inline_lambda(
+            // A lambda inlined in a `try` with a `finally` of the body (`use`): a non-local `return` out of it copies that
+            // `finally` first, which is not lowered yet (row 15h243b), so it is refused (`library_finally_frames`).
+            // Derived from kotlinc output, probe `usereturn15h243b` (the copy is the body's `finallyStart`..`finallyEnd`).
+            let finally_covered = library.code.handlers.iter().any(|handler| {
+                handler.catch_type.is_none()
+                    && matches!(
+                        (
+                            insns.iter().position(|insn| matches!(insn, Insn::Label(l) if *l == handler.start)),
+                            insns.iter().position(|insn| matches!(insn, Insn::Label(l) if *l == handler.end)),
+                        ),
+                        (Some(start), Some(end)) if start < index && index < end
+                    )
+            }) && (0..insns.len()).any(|at| is_finally_marker(insns, at));
+            let outer_finally = code.library_finally_frames;
+            if finally_covered {
+                code.library_finally_frames = Some(
+                    outer_finally.map_or(code.frames.len(), |base| base.min(code.frames.len())),
+                );
+            }
+            let lambda_lowered = inline_lambda(
                 code,
                 facades,
                 &lambda,
@@ -3885,7 +3912,9 @@ pub(super) fn expand_call<'a>(
                     }),
                     reused,
                 },
-            )?;
+            );
+            code.library_finally_frames = outer_finally;
+            let consumed_lambda = lambda_lowered?;
             let consumed = consumed_lambda;
             lambda_store_end.set(Some(lambda_key + parameter_widths.iter().sum::<u16>()));
             last_lambda_index.set(Some(index));
