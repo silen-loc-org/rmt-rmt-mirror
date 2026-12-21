@@ -125,7 +125,7 @@ pub struct SourceModule<'a> {
 /// and no nested class, companion or enum entry in its body. Other local classes stay refused.
 fn plain_local_class(class: &ClassDeclaration) -> bool {
     class.kind == ClassKind::Class
-        && class.modifiers.keywords.is_empty()
+        && class.modifiers.keywords.iter().all(|keyword| keyword == "data")
         && class.modifiers.annotations.is_empty()
         && class.type_parameters.is_empty()
         && class.constraints.is_empty()
@@ -153,13 +153,19 @@ fn plain_local_class(class: &ClassDeclaration) -> bool {
         })
 }
 
-/// The local classes declared in a block, and in the blocks of its `if` branches and nested blocks,
-/// in source order (probe `block`: kotlinc names a class of an `if` block as one of the function).
+/// The local classes declared in a block, and in the blocks of its `if` branches, its loops (`for`,
+/// `while`, `do`), its `try` and `catch` blocks and its `when` branches, in source order (probe `block`:
+/// kotlinc names a class of an `if` block as one of the function; probes `loop`, `tryw`: the same name
+/// in a loop, `try` and `when` block). A lambda's body is not walked (kotlinc names its class after the
+/// lambda, `$main$f$1$Lam`, row 15u37d4e).
 fn block_classes<'a>(block: &'a Block, out: &mut Vec<&'a ClassDeclaration>) {
     for statement in &block.statements {
         match statement {
             Statement::Declaration(Declaration::Class(class)) => out.push(class.as_ref()),
             Statement::Expression(expr) => expression_block_classes(expr, out),
+            Statement::For { body, .. }
+            | Statement::While { body, .. }
+            | Statement::DoWhile { body, .. } => expression_block_classes(body, out),
             _ => {}
         }
     }
@@ -174,6 +180,25 @@ fn expression_block_classes<'a>(expr: &'a Expr, out: &mut Vec<&'a ClassDeclarati
             expression_block_classes(then, out);
             if let Some(otherwise) = otherwise {
                 expression_block_classes(otherwise, out);
+            }
+        }
+        Expr::Try {
+            body,
+            catches,
+            finally,
+            ..
+        } => {
+            block_classes(body, out);
+            for catch in catches {
+                block_classes(&catch.body, out);
+            }
+            if let Some(finally) = finally {
+                block_classes(finally, out);
+            }
+        }
+        Expr::When { entries, .. } => {
+            for entry in entries {
+                expression_block_classes(&entry.body, out);
             }
         }
         _ => {}

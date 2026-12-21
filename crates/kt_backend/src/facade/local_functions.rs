@@ -44,7 +44,7 @@ fn register_body_locals<'a>(
 }
 
 /// The local functions of a body's statements, named after `enclosing`. A local of a local is lowered with no
-/// instance (`lower_function` passes `None` for a local), so its owner is the file's facade.
+/// instance (`lower_function` passes `None` for a local), so its owner comes from `instance` as the outer's did.
 fn register_statements<'a>(
     body: &Body<'a>,
     enclosing: &str,
@@ -76,7 +76,9 @@ fn register_statements<'a>(
         let name = format!("{enclosing}${}", local.name);
         facades.register_local(key, &owner, &name, captures.clone());
         facades.register_local_capture_names(key, capture_parameter_names(captures, locals));
-        register_statements(inner, &name, file, facades, None, locals);
+        // A local of a local is owned by the enclosing local's owner, as `lower_function` names it (the class of
+        // a member, or the file's facade).
+        register_statements(inner, &name, file, facades, instance, locals);
     }
 }
 

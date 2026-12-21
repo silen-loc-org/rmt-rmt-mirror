@@ -36,30 +36,7 @@ pub(super) fn delegated_user_getter(
         get.to_owned(),
         false,
     ));
-    // A generic `getValue` returns `Object`: the property's type is cast to, as kotlinc does (`checkcast
-    // java/lang/String`; an `Int` is `checkcast java/lang/Number; intValue`; probe `d1`, `Settings.getTheme`
-    // and `getVolume`).
-    let returned = &get[get
-        .rfind(')')
-        .expect("a descriptor has a closing parenthesis")
-        + 1..];
-    if returned != descriptor {
-        if crate::lambda::is_primitive_descriptor(returned) {
-            // A primitive result is boxed for an `Object` or wrapper property (validated by `accessor_descriptors`).
-            crate::lambda::box_value(&mut code, returned);
-        } else if descriptor == "I" {
-            code.insn(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
-            code.insn(Insn::Method(
-                op::INVOKEVIRTUAL,
-                "java/lang/Number".to_owned(),
-                "intValue".to_owned(),
-                "()I".to_owned(),
-                false,
-            ));
-        } else {
-            code.insn(Insn::Type(op::CHECKCAST, delegate_owner(descriptor)));
-        }
-    }
+    user_getter_result(&mut code, get, descriptor);
     code.return_value(descriptor);
     let end = code.new_label();
     code.mark(end);
@@ -80,6 +57,34 @@ pub(super) fn delegated_user_getter(
         annotable_parameters: None,
         invisible_parameter_annotations: Vec::new(),
         code: Some(code.finish(end)),
+    }
+}
+
+/// The result of a user delegate's `getValue` (`get`, its full descriptor), cast or boxed to the property's
+/// `descriptor`. A generic `getValue` returns `Object`: the property's type is cast to, as kotlinc does (`checkcast
+/// java/lang/String`; an `Int` is `checkcast java/lang/Number; intValue`; probe `d1`, `Settings.getTheme` and
+/// `getVolume`). Shared by the class's and the file facade's accessors.
+pub(crate) fn user_getter_result(code: &mut Code<'_>, get: &str, descriptor: &str) {
+    let returned = &get[get
+        .rfind(')')
+        .expect("a descriptor has a closing parenthesis")
+        + 1..];
+    if returned != descriptor {
+        if crate::lambda::is_primitive_descriptor(returned) {
+            // A primitive result is boxed for an `Object` or wrapper property (validated by `accessor_descriptors`).
+            crate::lambda::box_value(code, returned);
+        } else if descriptor == "I" {
+            code.insn(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                "java/lang/Number".to_owned(),
+                "intValue".to_owned(),
+                "()I".to_owned(),
+                false,
+            ));
+        } else {
+            code.insn(Insn::Type(op::CHECKCAST, delegate_owner(descriptor)));
+        }
     }
 }
 

@@ -900,7 +900,9 @@ pub fn metadata<'a>(
         .collect::<Result<Vec<_>, String>>()?;
     let mut copy = function_named("copy", parameters, class, member);
     copy.jvm_name = copy_suffix(properties).map(|suffix| format!("copy-{suffix}"));
-    if copy.jvm_name.is_some() {
+    // A local data class's `copy` writes its JVM descriptor, `(II)LDataKt$main$Pt;`: the metadata names the
+    // local class by its JVM name, which the reader does not map back (derived from kotlinc output, probe `data`).
+    if copy.jvm_name.is_some() || module.is_declared_local(class) {
         let descriptors = properties
             .iter()
             .map(|property| code::descriptor(&property.ty))

@@ -3426,14 +3426,29 @@ pub(super) fn expression_inner<'a>(
                 || erased
                     .as_ref()
                     .is_some_and(|erased| descriptor(&operand.ty()).is_ok_and(|d| d == *erased));
+            // `c as? Sku` of an `Any` over a reference value class is unboxed in the branch, its underlying value
+            // being the result (`instanceof; ifeq; aload; checkcast; unbox-impl; goto; aconst_null`; derived from
+            // kotlinc output, probe p1 of row 15u40f1, `localCastSafe`). Over a primitive the box is the result.
+            let unboxed = match target {
+                Type::Class { id, .. } if !is_any_value_class(&operand.ty()) => value_class_underlying(id)
+                    .filter(|underlying| underlying.starts_with('L'))
+                    .map(|underlying| (id.internal_name(), underlying)),
+                _ => None,
+            };
             if !operand_is_erased {
                 let cast = mutable.map_or(class, |(_, erased)| erased.to_owned());
                 code.insn(Insn::Type(op::CHECKCAST, cast));
+            }
+            if let Some((owner, underlying)) = &unboxed {
+                code.insn(Insn::Method(op::INVOKEVIRTUAL, owner.clone(), "unbox-impl".to_owned(), format!("(){underlying}"), false));
             }
             code.insn(Insn::Jump(op::GOTO, end));
             code.mark(null);
             code.op(op::ACONST_NULL);
             code.mark(end);
+            if let Some((_, underlying)) = unboxed {
+                return Ok(underlying);
+            }
             Ok(erased.unwrap_or(boxed_target))
         }
         // `x as Int` after `x is Int` (the operand is a smart cast of an `Any` value): kotlinc casts the unsmart-cast
@@ -3542,13 +3557,10 @@ pub(super) fn expression_inner<'a>(
                 && let Some(underlying) = value_class_underlying(id)
             {
                 // A non-null cast checks the value first (`dup; ldc "null cannot be cast to non-null type ..";
-                // checkNotNull`), as the generic cast does. A checked `val` is not lowered yet (row 15u40f1).
-                if !*nullable && call_checked {
-                    return Err(format!(
-                        "line {}: a value class cast of a checked local is not lowered yet (row 15u40f1)",
-                        expr.line()
-                    ));
-                }
+                // checkNotNull`), as the generic cast does. A `val` initialized by a call is checked too, read again
+                // after the check (`aload; ldc; checkNotNull; aload; checkcast`; derived from kotlinc output, probe p1 of
+                // row 15u40f1: `localCast`, `argCastLocal`, `qtyCast`). A consumer of `Any` keeps the checked object
+                // (`box_for` takes the `unbox-impl` away again).
                 // A local that is not a parameter of the method (a lambda's or an inlined lambda's parameter, a `val`) is
                 // checked too: kotlinc has no `checkNotNullParameter` for it (derived from kotlinc output, sweep `d24`
                 // `flags.fold(0) { acc, f -> .. (f as Flag).bit }`: `ldc "null cannot be cast to non-null type <root>.Flag"`).
@@ -6109,12 +6121,10 @@ pub(super) fn expression_inner<'a>(
                 && !is_boxed_nullable_primitive(&value.ty())
                 && !is_non_null_result(&value.ty())
                 && code.function_descriptor.rfind(')').is_some_and(|close| {
-                    // A nullable value class is its box (`LLabel;`), a non-null one its underlying value.
-                    let expected = match &value.ty() {
-                        Type::Class { id, nullable: true, .. } => Ok(format!("L{};", jvm_name(&id.internal_name()))),
-                        other => descriptor(other),
-                    };
-                    expected.is_ok_and(|expected| code.function_descriptor[close + 1..] != expected)
+                    // The value's own descriptor: a non-null value class is its underlying value, a nullable one its
+                    // box over a primitive (`LLabel;`) or its nullable underlying over a reference (`Sku?` is `String`,
+                    // as `descriptor` writes it; derived from kotlinc output, probe p1 of row 15u40f1, `localCastNullable`).
+                    descriptor(&value.ty()).is_ok_and(|expected| code.function_descriptor[close + 1..] != expected)
                 })
                 && !code.function_descriptor.rfind(')').is_some_and(|close| {
                     value_boxed_as(&value.ty(), &code.function_descriptor[close + 1..])

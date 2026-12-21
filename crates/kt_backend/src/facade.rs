@@ -57,6 +57,39 @@ pub(crate) fn interface_delegate(property: &CheckedProperty<'_>) -> bool {
             .is_some_and(|accessors| accessors.interface)
 }
 
+/// Whether a top-level property's delegate is a user class's, with `getValue` (and `setValue` for a `var`) as its
+/// member operators: its field holds the delegate, and its accessors call it with `null` as `thisRef`, as the
+/// class's do (derived from kotlinc output, probes `pval`, `pvar`, `ptwo`). Neither `lazy`, a `kotlin.properties`
+/// interface nor a `Map` (row 15r44a1a3).
+pub(crate) fn user_delegate(property: &CheckedProperty<'_>) -> bool {
+    property.delegate.is_some()
+        && property
+            .delegate_accessors
+            .as_ref()
+            .is_some_and(|accessors| !accessors.interface && !accessors.map)
+}
+
+/// Whether a top-level property's delegate is listed in the file's `$$delegatedProperties`: a `Delegates` one, or a
+/// user delegate (`facade/class.rs`, `emit_file_delegated_properties`).
+pub(crate) fn listed_delegate(property: &CheckedProperty<'_>) -> bool {
+    interface_delegate(property) || user_delegate(property)
+}
+
+/// The descriptor of a user delegate's field: the delegate's class, the type of the `by` expression (derived from
+/// kotlinc output, probe `pval`: `private static final Plain top$delegate`). `None` for any other delegate.
+pub(crate) fn user_delegate_descriptor(
+    property: &CheckedProperty<'_>,
+) -> Result<Option<String>, String> {
+    match property
+        .delegate
+        .as_ref()
+        .filter(|_| user_delegate(property))
+    {
+        Some(delegate) => code::descriptor(&delegate.ty()).map(Some),
+        None => Ok(None),
+    }
+}
+
 use crate::code::{self, Code, Fields};
 
 /// Class file version of Java 8, the default JVM target of kotlinc 2.4.

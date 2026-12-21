@@ -1122,6 +1122,18 @@ pub(crate) fn box_checked<'a>(code: &mut Code<'a>, pushed: &str, ty: &Type) -> S
         && pushed.starts_with('L')
     {
         let class = id.internal_name();
+        // A nullable cast from `Any` (`c as Sku?`) unboxed null-safely and boxed again right after: kotlinc keeps the
+        // checked object (`checkcast Sku; takeAny`), so both the unbox and the box are taken away (derived from kotlinc
+        // output, probe p2 of row 15u40f1, `argAnyNullable`). The pattern is `checkcast; dup; ifnull n; unbox-impl;
+        // goto e; n: pop; aconst_null; e:`, as the cast emits it.
+        let length = code.insns().len();
+        if let Some(cut) = length
+            .checked_sub(9)
+            .filter(|&start| nullable_unbox_tail(&code.insns()[start..], &class))
+        {
+            code.insns.truncate(cut + 1);
+            return format!("L{class};");
+        }
         let null = code.new_label();
         let end = code.new_label();
         code.op(op::DUP);
@@ -1143,6 +1155,30 @@ pub(crate) fn box_checked<'a>(code: &mut Code<'a>, pushed: &str, ty: &Type) -> S
     box_for(code, pushed, ty)
 }
 
+/// Whether the nine instructions `tail` are `checkcast class; dup; ifnull n; invokevirtual class.unbox-impl; goto e; n:
+/// pop; aconst_null; e:`, the null-safe unbox of a nullable value class over a reference (see `box_checked`).
+fn nullable_unbox_tail(tail: &[Insn], class: &str) -> bool {
+    let [
+        Insn::Type(op::CHECKCAST, cast),
+        Insn::Op(op::DUP),
+        Insn::Jump(op::IFNULL, null),
+        Insn::Method(op::INVOKEVIRTUAL, owner, name, _, false),
+        Insn::Jump(op::GOTO, end),
+        Insn::Label(null_label),
+        Insn::Op(op::POP),
+        Insn::Op(op::ACONST_NULL),
+        Insn::Label(end_label),
+    ] = tail
+    else {
+        return false;
+    };
+    cast == class
+        && owner == class
+        && name == "unbox-impl"
+        && null == null_label
+        && end == end_label
+}
+
 /// Boxes a primitive pushed for a value of type `ty`: a value class is boxed by its `box-impl`, any
 /// other type by its wrapper.
 pub fn box_for<'a>(code: &mut Code<'a>, pushed: &str, ty: &Type) -> String {
@@ -1150,6 +1186,18 @@ pub fn box_for<'a>(code: &mut Code<'a>, pushed: &str, ty: &Type) -> String {
         && value_class_underlying(id).as_deref() == Some(pushed)
     {
         let class = id.internal_name();
+        // `checkcast Sku; unbox-impl` of a cast from `Any`, boxed again right after: kotlinc keeps the checked object and
+        // never unboxes it (`val a: Any = c as Sku`, `takeAny(c as Sku)`, `return c as Sku` of `Any`; derived from
+        // kotlinc output, probe p1 and p2 of row 15u40f1). The `unbox-impl` is taken away.
+        let insns = code.insns();
+        let length = insns.len();
+        if length >= 2
+            && matches!(&insns[length - 1], Insn::Method(op::INVOKEVIRTUAL, owner, name, _, false) if *owner == class && name == "unbox-impl")
+            && matches!(&insns[length - 2], Insn::Type(op::CHECKCAST, target) if *target == class)
+        {
+            code.insns.remove(length - 1);
+            return format!("L{class};");
+        }
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             class.clone(),

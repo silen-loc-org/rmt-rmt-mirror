@@ -166,7 +166,7 @@ pub fn class<'a>(
     // The `$$delegatedProperties` array of the `Delegates` properties is the first field (derived from kotlinc
     // output, probe `d1`). A user delegate of a local `var` or `val` shares it (row 15u35a1).
     let local_user = local_delegates.iter().any(|local| local.user);
-    if properties.iter().any(interface_delegate) || local_user {
+    if properties.iter().any(listed_delegate) || local_user {
         fields.push(FieldNode {
             access: op::ACC_STATIC | op::ACC_FINAL | op::ACC_SYNTHETIC,
             name: DELEGATED_PROPERTIES.to_owned(),
@@ -284,10 +284,59 @@ pub fn class<'a>(
             members.push((
                 key,
                 vec![
-                    delegated_interface_accessor(facade, property, &descriptor, index, false)?,
-                    delegated_interface_accessor(facade, property, &descriptor, index, true)?,
+                    delegated_accessor(facade, property, &descriptor, index, false, None)?,
+                    delegated_accessor(facade, property, &descriptor, index, true, None)?,
                 ],
             ));
+            continue;
+        }
+        if let Some(field) = user_delegate_descriptor(property)? {
+            // A user delegate keeps its instance in a field of the delegate's class, and its accessors call `getValue`
+            // and `setValue` on it with `null` as `thisRef` (derived from kotlinc output, probe `pval`: `getTop` loads
+            // `top$delegate`, `aconst_null`, `$$delegatedProperties[0]`, `invokevirtual Plain.getValue`).
+            if property.symbol.receiver.is_some() {
+                return Err(format!(
+                    "{}: a top-level extension user delegate is not lowered yet (row 15r44a1a7a1)",
+                    property.symbol.name
+                ));
+            }
+            let accessors = property.delegate_accessors.as_ref().ok_or_else(|| {
+                format!(
+                    "{}: a user delegate without its accessors",
+                    property.symbol.name
+                )
+            })?;
+            fields.push(FieldNode {
+                access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+                name: format!("{}$delegate", property.symbol.name),
+                descriptor: field.clone(),
+                signature: None,
+                constant: None,
+                visible_annotations: Vec::new(),
+                // The delegate is not null, as the `Lazy` is (derived from kotlinc output, probe `pval`).
+                invisible_annotations: vec![annotation(NOT_NULL)],
+            });
+            let index = property.delegate_index;
+            let user = Some((field.as_str(), accessors));
+            let mut group = vec![delegated_accessor(
+                facade,
+                property,
+                &descriptor,
+                index,
+                false,
+                user,
+            )?];
+            if property.symbol.is_var {
+                group.push(delegated_accessor(
+                    facade,
+                    property,
+                    &descriptor,
+                    index,
+                    true,
+                    user,
+                )?);
+            }
+            members.push((key, group));
             continue;
         }
         if property.delegate.is_some() {
@@ -523,8 +572,9 @@ pub fn class<'a>(
                 })
                 .transpose()?;
             let private = property.symbol.visibility == Visibility::Private;
-            // A private `ReadWriteProperty` delegate keeps its getter and setter, which the metadata lists (probe `rf`).
-            let hidden = private && !interface_delegate(property);
+            // A private `ReadWriteProperty` or user delegate keeps its getter and setter, which the metadata lists
+            // (probes `rf`, `pprivate`).
+            let hidden = private && !listed_delegate(property);
             let is_const = code::is_const_property(&property.symbol);
             Ok(kt_metadata::PackagePropertySignature {
                 flexible: code::flexible_type_ref(&[], &scope, &property.symbol.ty)?,
@@ -558,7 +608,7 @@ pub fn class<'a>(
                 // (kotlinc `DescriptorSerializer.propertyProto`, as for a member, `class.rs`).
                 // A `Delegates` `var`'s setter is not the default: its flags are the not-default bit and its visibility
                 // (as the class's delegate setter, derived from kotlinc output, probe `d1`).
-                setter_flags: if interface_delegate(property) && property.symbol.is_var {
+                setter_flags: if listed_delegate(property) && property.symbol.is_var {
                     0x40 | (crate::class::visibility_bits(property.symbol.visibility) << 1)
                 } else if code::is_jvm_field(&property.symbol) && property.symbol.is_var {
                     // A `@JvmField` `var` has no setter: its default accessor flags are its visibility.
@@ -568,7 +618,7 @@ pub fn class<'a>(
                 },
                 // A `var` delegated to a `ReadWriteProperty` writes its setter's parameter `<set-?>`, as the class's
                 // setter does (derived from kotlinc output, probe `d1`).
-                setter_parameter: if interface_delegate(property) && property.symbol.is_var {
+                setter_parameter: if listed_delegate(property) && property.symbol.is_var {
                     Some("<set-?>".to_owned())
                 } else {
                     code::setter_parameter_name(&property.symbol)
@@ -611,7 +661,11 @@ pub fn class<'a>(
                 },
                 jvm_field: code::is_jvm_field(&property.symbol),
                 delegated: property.delegate.is_some(),
-                delegate_descriptor: interface_delegate(property).then(|| READ_WRITE.to_owned()),
+                delegate_descriptor: if interface_delegate(property) {
+                    Some(READ_WRITE.to_owned())
+                } else {
+                    user_delegate_descriptor(property)?
+                },
                 getter: ((!hidden
                     || code::has_custom_getter(&property.symbol)
                     || property.delegate.is_some())
@@ -661,19 +715,23 @@ pub fn class<'a>(
     })
 }
 
-/// The static getter of a top-level property that is not private: `getX()` returns the field.
-/// The getter (`setter` false) or the setter of a top-level `var` delegated to a `ReadWriteProperty`: the
-/// delegate's `getValue` or `setValue` with `null` as `thisRef` and `$$delegatedProperties[index]` as the
-/// property (derived from kotlinc output, probe `d1`, `getTotal`, `setTotal`). The value is cast from, or
-/// boxed to, `Object` as the class's accessors do (`class::interface_value_cast`).
-pub(super) fn delegated_interface_accessor(
+/// The getter (`setter` false) or the setter of a top-level property delegated to a `ReadWriteProperty` (`user` is
+/// `None`), or to a user class (`user` is its field's descriptor and accessors): the delegate's `getValue` or
+/// `setValue` with `null` as `thisRef` and `$$delegatedProperties[index]` as the property (derived from kotlinc
+/// output, probes `d1` for `Delegates`, `pval` and `pvar` for a user class). A `ReadWriteProperty` takes and returns
+/// `Object`, so the value is cast from, or boxed to, `Object` as the class's accessors do
+/// (`class::interface_value_cast`); a user class takes the property's own types (`class::user_getter_result`).
+pub(super) fn delegated_accessor(
     facade: &str,
     property: &CheckedProperty<'_>,
     descriptor: &str,
     index: usize,
     setter: bool,
+    user: Option<(&str, &kt_front::check::DelegateAccessors<'_>)>,
 ) -> Result<MethodNode, String> {
-    crate::class::interface_value_cast(&property.symbol.name, descriptor)?;
+    if user.is_none() {
+        crate::class::interface_value_cast(&property.symbol.name, descriptor)?;
+    }
     let mut code = Code::default();
     code.owner = facade.to_owned();
     let start = code.new_label();
@@ -700,11 +758,12 @@ pub(super) fn delegated_interface_accessor(
         }
     }
     code.line(property.line);
+    let field = user.map_or(READ_WRITE, |(field, _)| field);
     code.insn(Insn::Field(
         op::GETSTATIC,
         facade.to_owned(),
         format!("{}$delegate", property.symbol.name),
-        READ_WRITE.to_owned(),
+        field.to_owned(),
     ));
     code.op(op::ACONST_NULL);
     code.insn(Insn::Field(
@@ -715,27 +774,74 @@ pub(super) fn delegated_interface_accessor(
     ));
     code.push_int(index as i32);
     code.op(op::AALOAD);
-    if let Some(slot) = slot {
-        code.load(descriptor, slot);
-        crate::lambda::box_value(&mut code, descriptor);
-        code.insn(Insn::Method(
-            op::INVOKEINTERFACE,
-            "kotlin/properties/ReadWriteProperty".to_owned(),
-            "setValue".to_owned(),
-            "(Ljava/lang/Object;Lkotlin/reflect/KProperty;Ljava/lang/Object;)V".to_owned(),
-            true,
-        ));
-        code.op(op::RETURN);
-    } else {
-        code.insn(Insn::Method(
-            op::INVOKEINTERFACE,
-            "kotlin/properties/ReadWriteProperty".to_owned(),
-            "getValue".to_owned(),
-            "(Ljava/lang/Object;Lkotlin/reflect/KProperty;)Ljava/lang/Object;".to_owned(),
-            true,
-        ));
-        crate::lambda::unbox_result(&mut code, descriptor)?;
-        code.return_value(descriptor);
+    match (slot, user) {
+        (Some(slot), Some((field, accessors))) => {
+            let (_, set) =
+                crate::class::accessor_descriptors(accessors, &property.symbol.name, descriptor)?;
+            let set = set.ok_or_else(|| {
+                format!(
+                    "{}: a user delegate without `setValue`",
+                    property.symbol.name
+                )
+            })?;
+            code.load(descriptor, slot);
+            // A generic `setValue` takes `Object`: a primitive value is boxed first, and a `Number` parameter gets
+            // `checkcast Number` after it (`class::delegated_user_setter`, probes `v1`, `v9`).
+            let parameter = crate::lambda::parameter_descriptors(&set)[2];
+            if parameter != descriptor {
+                crate::lambda::box_value(&mut code, descriptor);
+                if parameter != "Ljava/lang/Object;" {
+                    code.insn(Insn::Type(
+                        op::CHECKCAST,
+                        crate::class::delegate_owner(parameter),
+                    ));
+                }
+            }
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                crate::class::delegate_owner(field),
+                "setValue".to_owned(),
+                set,
+                false,
+            ));
+            code.op(op::RETURN);
+        }
+        (None, Some((field, accessors))) => {
+            let (get, _) =
+                crate::class::accessor_descriptors(accessors, &property.symbol.name, descriptor)?;
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                crate::class::delegate_owner(field),
+                "getValue".to_owned(),
+                get.clone(),
+                false,
+            ));
+            crate::class::user_getter_result(&mut code, &get, descriptor);
+            code.return_value(descriptor);
+        }
+        (Some(slot), None) => {
+            code.load(descriptor, slot);
+            crate::lambda::box_value(&mut code, descriptor);
+            code.insn(Insn::Method(
+                op::INVOKEINTERFACE,
+                "kotlin/properties/ReadWriteProperty".to_owned(),
+                "setValue".to_owned(),
+                "(Ljava/lang/Object;Lkotlin/reflect/KProperty;Ljava/lang/Object;)V".to_owned(),
+                true,
+            ));
+            code.op(op::RETURN);
+        }
+        (None, None) => {
+            code.insn(Insn::Method(
+                op::INVOKEINTERFACE,
+                "kotlin/properties/ReadWriteProperty".to_owned(),
+                "getValue".to_owned(),
+                "(Ljava/lang/Object;Lkotlin/reflect/KProperty;)Ljava/lang/Object;".to_owned(),
+                true,
+            ));
+            crate::lambda::unbox_result(&mut code, descriptor)?;
+            code.return_value(descriptor);
+        }
     }
     let end = code.new_label();
     code.mark(end);
@@ -803,7 +909,7 @@ pub(super) fn emit_file_delegated_properties(
 ) {
     let mut entries: Vec<(usize, FileDelegate<'_, '_>)> = properties
         .iter()
-        .filter(|property| interface_delegate(property))
+        .filter(|property| listed_delegate(property))
         .map(|property| (property.delegate_index, FileDelegate::Property(property)))
         .collect();
     entries.extend(
@@ -826,7 +932,12 @@ pub(super) fn emit_file_delegated_properties(
         code.push_int(index as i32);
         let (class, name, signature) = match entry {
             FileDelegate::Property(property) => (
-                "kotlin/jvm/internal/MutablePropertyReference0Impl",
+                // A `val` user delegate is a `PropertyReference0Impl` (probe `pval`); a `var` is mutable.
+                if property.symbol.is_var {
+                    "kotlin/jvm/internal/MutablePropertyReference0Impl"
+                } else {
+                    "kotlin/jvm/internal/PropertyReference0Impl"
+                },
                 property.symbol.name.clone(),
                 format!(
                     "{}(){}",
@@ -1387,7 +1498,7 @@ pub(super) fn property_initializer<'a>(
     code.function_descriptor = "()V".to_owned();
     let start = code.new_label();
     code.mark(start);
-    if properties.iter().any(interface_delegate) || local_delegates.iter().any(|local| local.user) {
+    if properties.iter().any(listed_delegate) || local_delegates.iter().any(|local| local.user) {
         emit_file_delegated_properties(&mut code, facade, properties, local_delegates);
     }
     if let Some(file) = properties
@@ -1470,7 +1581,13 @@ pub(super) fn property_initializer<'a>(
             code.scope_enclosing = None;
             code.function_name = function;
             let pushed = pushed?;
-            if pushed != LAZY && !(pushed == READ_WRITE && interface_delegate(property)) {
+            // The field's type is the delegate's: `Lazy`, the `ReadWriteProperty` or the user delegate's class.
+            let expected = match user_delegate_descriptor(property)? {
+                Some(field) => field,
+                None if interface_delegate(property) => READ_WRITE.to_owned(),
+                None => LAZY.to_owned(),
+            };
+            if pushed != expected {
                 return Err(format!(
                     "{}: the delegate does not have the type of the delegate field",
                     property.symbol.name
@@ -1574,7 +1691,7 @@ pub(super) fn property_initializer<'a>(
     // probe `d1`, as an object's does, fixture `delegprop15r44a1a5`). The array holds the `Delegates` properties
     // and the local user delegates alike (`emit_file_delegated_properties`), so a top-level `by lazy` beside a
     // local user delegate has none either (probe `g`, row 15u35a5aa: kotlinc writes no `line 10: 26` in `<clinit>`).
-    if properties.iter().any(interface_delegate) || local_delegates.iter().any(|local| local.user) {
+    if properties.iter().any(listed_delegate) || local_delegates.iter().any(|local| local.user) {
         code.drop_all_lines();
     }
     code.op(op::RETURN);

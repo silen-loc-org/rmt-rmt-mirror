@@ -991,9 +991,13 @@ pub fn lower_function<'a>(
             let Owner::Local(key) = local.owner else {
                 continue;
             };
+            // A local of a local takes the owner of the enclosing local (a member's class, or the file's facade).
             let owner = match instance {
                 Some(class) => class.to_owned(),
-                None => facades.get(*file).cloned().unwrap_or_default(),
+                None => fields
+                    .local_owner
+                    .clone()
+                    .unwrap_or_else(|| facades.get(*file).cloned().unwrap_or_default()),
             };
             // The type parameters of a top-level generic function, which its locals see (a member's locals see
             // the class's through `local_this`).
@@ -1025,10 +1029,15 @@ pub fn lower_function<'a>(
                 return_alias: None,
             };
             // The `this` of a member is a parameter of the local function (kotlinc, probe `dfs$visit`).
-            // Only a local of a member is lowered this way; `this` in a top-level function has no class.
+            // The class is the member's, or, for a local of a local, the class the enclosing local takes as its
+            // `this$0` (derived from kotlinc output: probe `p1`, `run$outer$inner(LC;I)I` after `run$outer(LC;I)I`).
+            // In a top-level function there is no class.
+            let enclosing_this = instance
+                .map(str::to_owned)
+                .or_else(|| fields.local_this.clone());
             if captures.iter().any(|capture| match capture {
                 Capture::Local { .. } => false,
-                Capture::This => instance.is_none(),
+                Capture::This => enclosing_this.is_none(),
                 Capture::Receiver { .. } => true,
             }) {
                 return Err(format!(
@@ -1040,7 +1049,7 @@ pub fn lower_function<'a>(
                 local_name: Some(name.clone()),
                 local_owner: Some(owner.clone()),
                 local_captures: captures.clone(),
-                local_this: instance.map(str::to_owned),
+                local_this: enclosing_this,
                 type_params: enclosing_params,
                 ..Fields::default()
             };
@@ -1065,10 +1074,16 @@ pub fn lower_function<'a>(
                 };
                 facades.end_lambda_lines(file, lines, &method_name, &method_descriptor);
             }
-            let (method, produced, _) = lowered?;
+            let (method, mut produced, _) = lowered?;
+            // The local functions of this local come first: kotlinc lifts a local after the locals it declares
+            // (derived from kotlinc output: probe `p4`, `run$outer$inner(I)I` before `run$outer(LC;I)I`). Its
+            // produced methods start with those of its nested locals, `local_method_count` of them.
+            let nested = local_method_count(body).min(produced.len());
+            let rest = produced.split_off(nested);
+            local_methods.extend(produced);
             // kotlinc writes the local functions before the body's lambdas, and their lambdas after.
             local_methods.push(method);
-            local_lambdas.extend(produced);
+            local_lambdas.extend(rest);
         }
     }
 
@@ -2157,4 +2172,23 @@ pub fn lower_function<'a>(
             | fields.library_return_status,
     };
     Ok((method, lambdas, signature))
+}
+
+/// The methods a local function's body lowers to, its nested locals' included: one per local, the nested
+/// ones of each local before it (`lower_function` writes them in this order).
+fn local_method_count(body: &kt_front::fir::Body<'_>) -> usize {
+    let Some(Expr::Block { statements, .. }) = &body.body else {
+        return 0;
+    };
+    statements
+        .iter()
+        .map(|statement| match statement {
+            Statement::Function { function, body, .. }
+                if matches!(function.owner, Owner::Local(_)) =>
+            {
+                1 + local_method_count(body)
+            }
+            _ => 0,
+        })
+        .sum()
 }

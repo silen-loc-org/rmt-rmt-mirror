@@ -766,18 +766,12 @@ impl<'s, 'a> Checker<'s, 'a> {
     }
 
     /// The number of the file's `$$delegatedProperties` entries declared before the current declaration, in source
-    /// order: the top-level `Delegates` properties (`lazy` has none) and the local user delegates, checked so far
-    /// (row 15u35a1ba). The next entry takes this index.
+    /// order: the top-level `Delegates` and user-class delegates (`lazy` has none) and the local user delegates,
+    /// checked so far (rows 15u35a1ba, 15r44a1a7a). The next entry takes this index.
     pub fn file_delegate_count_before(&self) -> usize {
         self.properties
             .iter()
-            .filter(|property| {
-                property.delegate.is_some()
-                    && property
-                        .delegate_accessors
-                        .as_ref()
-                        .is_some_and(|accessors| accessors.interface)
-            })
+            .filter(|property| property.delegate.is_some() && property.delegate_accessors.is_some())
             .count()
             + self
                 .local_delegates

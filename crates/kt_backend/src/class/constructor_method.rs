@@ -1997,7 +1997,7 @@ pub(super) fn user_delegate_index(checked: &CheckedClass<'_>, name: &str) -> usi
 /// KProperty;)Ljava/lang/String;`; probe `d1`: `MapDelegate.getValue:(Ljava/lang/Object;Ljava/lang/Object;)
 /// Ljava/lang/Object;`, `checkcast Number; intValue` for `Int`, `Integer.valueOf` before `setValue`; probes `g2`,
 /// `v1`, `v8`, `v9`). Anything else is refused.
-pub(super) fn accessor_descriptors(
+pub(crate) fn accessor_descriptors(
     accessors: &kt_front::check::DelegateAccessors<'_>,
     name: &str,
     descriptor: &str,
@@ -2055,7 +2055,7 @@ pub(super) fn accessor_descriptors(
 }
 
 /// The owner of a delegate's field descriptor (`LUpper;` is `Upper`).
-pub(super) fn delegate_owner(descriptor: &str) -> String {
+pub(crate) fn delegate_owner(descriptor: &str) -> String {
     descriptor[1..descriptor.len() - 1].to_owned()
 }
 
