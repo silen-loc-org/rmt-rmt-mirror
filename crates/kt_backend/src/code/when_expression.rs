@@ -262,6 +262,52 @@ pub(crate) fn ends_with_nothing_exception(body: &Expr<'_>) -> bool {
         && is_nothing(&body.ty())
 }
 
+/// A safe call whose receiver is a primitive that is never null, so the call is not safe: `n?.plus(1)` on an `Int`,
+/// or `k?.plus(1)` after `k!!` smart-casts the local to `Int`. The frontend keeps the `Int?` type of such a call, but
+/// its value is a primitive, and kotlinc emits the call alone with the elvis dropped (derived from kotlinc output,
+/// probes `m`, `s`, `i` of row 15r35aq15g: `iload_0; iconst_1; iadd`, and `aload_0; intValue` after the `checkNotNull`
+/// of `!!`). Only the primitive classes of `kotlin/` (not a platform `Int!`, which may be null).
+pub(super) fn never_null_receiver_call(left: &Expr<'_>) -> bool {
+    let Expr::Call {
+        function,
+        dispatch,
+        extension,
+        safe: false,
+        ..
+    } = left
+    else {
+        return false;
+    };
+    let Some(receiver) = extension.as_deref().or(dispatch.as_deref()) else {
+        return false;
+    };
+    let Owner::Class(class) = &function.owner else {
+        return false;
+    };
+    if !matches!(
+        class.internal_name().as_str(),
+        "kotlin/Int"
+            | "kotlin/Long"
+            | "kotlin/Short"
+            | "kotlin/Byte"
+            | "kotlin/Double"
+            | "kotlin/Float"
+    ) {
+        return false;
+    }
+    let non_null = match receiver {
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            target,
+            ..
+        } => target.clone(),
+        _ => receiver.ty(),
+    };
+    !matches!(non_null, Type::Flexible(..))
+        && descriptor(&non_null)
+            .is_ok_and(|wanted| !wanted.starts_with('L') && !wanted.starts_with('['))
+}
+
 /// The right side of an elvis whose left value is a primitive (`n ?: abort(..)`): a call of a function returning
 /// `Nothing` is discarded and followed by kotlinc's `KotlinNothingValueException`, which ends the path, so the
 /// join gets only the left value's stack (derived from kotlinc output, `parsePort` in sweep `d37`).

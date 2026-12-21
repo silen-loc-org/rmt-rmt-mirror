@@ -4919,6 +4919,18 @@ pub(super) fn expression_inner<'a>(
                     Some(right),
                 );
             }
+            // A call on a receiver that is never null (`k?.plus(1) ?: 0` after `k!!`): the elvis is dropped, the call is
+            // the value and the right side is not computed (`never_null_receiver_call`; row 15r35aq15g).
+            if descriptor(&expr.ty()).is_ok_and(|wanted| !wanted.starts_with('L') && wanted != "V")
+                && never_null_receiver_call(left)
+            {
+                let wanted = descriptor(&expr.ty())?;
+                let value = expression(code, facades, left)?;
+                if value != wanted {
+                    return Err("an elvis of a primitive value is not lowered yet (row 15r35aq15f)".to_owned());
+                }
+                return Ok(value);
+            }
             // The elvis is a block whose temporary holds the left value: its declaration marks the
             // line where the left value starts, before the value is computed.
             // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable

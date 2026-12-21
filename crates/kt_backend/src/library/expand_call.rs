@@ -2006,6 +2006,9 @@ pub(super) fn expand_call<'a>(
     // The descriptor of the value stored in each parameter's local, which a cast of the body to
     // the same class after its load leaves redundant.
     let mut stored_parameter_types: HashMap<u32, String> = HashMap::new();
+    // The slot and class of a non-null receiver before its cast to the body's parameter class: an `is` of the
+    // body on the receiver with that class is true (`values().any { }`, row 15u39e10i13).
+    let mut exact_receiver_class: Option<(u32, String)> = None;
     // The temporary and descriptor of a receiver that is stored (not a caller's local), for the copy an outer
     // `this` hoist makes below.
     let mut receiver_temp: Option<(u16, String)> = None;
@@ -2230,6 +2233,18 @@ pub(super) fn expand_call<'a>(
             } else {
                 pushed
             };
+            // A non-null receiver keeps its own class for the body's `is` checks, before the cast below: kotlinc folds
+            // `this is C` on the receiver's static type, so a `MutableCollection` receiver of `any` (`Iterable`
+            // parameter) makes `this is Collection` true, while a `List` receiver keeps its `instanceof`. Derived from
+            // kotlinc output, probes `p1` and `p2` of row 15u39e10i13 (`target/probe-15u39e10i13`).
+            if index == 0
+                && receiver.is_some()
+                && pushed.starts_with('L')
+                && pushed != OBJECT
+                && !value.ty().is_marked_nullable()
+            {
+                exact_receiver_class = Some((slot_of[0], pushed[1..pushed.len() - 1].to_owned()));
+            }
             // An `@InlineOnly` receiver that the body never reads (`String.Companion.format`, whose body is
             // `java.lang.String.format(format, *args)`) is evaluated and dropped, not stored: kotlinc's
             // inliner pops it (`getstatic StringCompanionObject.INSTANCE; pop`), and the slot it would take
@@ -4718,6 +4733,21 @@ pub(super) fn expand_call<'a>(
             // kotlinc's redundant-cast elimination sees the stored value's type (`toTypedArray`'s
             // `checkcast Collection` of a receiver stored as a `Collection`).
             // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantCheckCastElimination.kt:transform
+            // The body's `is` of its receiver with the receiver's own class is true, so the load and the test become
+            // `iconst_1` (the `&&` after it folds as kotlinc's does). Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantCheckCastElimination.kt:transform
+            // Derived from kotlinc output, probe `p1` of row 15u39e10i13 (`anyValues`: `aload_1; checkcast Collection; isEmpty`).
+            Insn::Type(op::INSTANCEOF, class)
+                if !code.in_reference
+                    && let Some((receiver_slot, exact)) = &exact_receiver_class
+                    && exact == class
+                    && let Some(Insn::Var(op::ALOAD, slot)) =
+                        index.checked_sub(1).and_then(|i| insns.get(i))
+                    && *slot as u32 == *receiver_slot
+                    && matches!(code.insns().last(), Some(Insn::Var(op::ALOAD, _))) =>
+            {
+                code.pop_insn();
+                code.op(op::ICONST_1);
+            }
             Insn::Type(op::CHECKCAST, class)
                 if !code.in_reference
                     && let Some(Insn::Var(op::ALOAD, slot)) =
