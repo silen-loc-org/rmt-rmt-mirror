@@ -296,18 +296,112 @@ pub(super) fn increment_property<'a>(
     }
 }
 
-/// `a[i]++`, `++a[i]`, `a[i]--`, `--a[i]` on an `IntArray` or an `Array<Int>` (row 15u36a), with the array a local
-/// and the index a constant, a local, or another expression (kept in a temporary). Derived from kotlinc output
-/// (probes `a` and `a2`, the shapes of fixtures `z01` and `z38`): a postfix keeps the old element in a temporary
-/// and stores `temporary + delta`; a prefix stores `element + delta` first and reads the element again (a statement
-/// pops that read, `aaload; pop`, and a value unboxes it with `intValue`). An `Array<Int>` element is unboxed with
-/// `intValue` and boxed back with `valueOf`. Returns `None` when the target is not an array `get`.
+/// An array element that `increment_element` changes, by its kind: a primitive element (`IntArray`, `LongArray`,
+/// `ShortArray`, ...; the descriptor is the element's), a boxed `Int`, `Long` or `Double` (`Array<Long>`; the kind is
+/// the primitive), or an instance of a user class with an `inc` or `dec` member that returns the class (`Array<C>`;
+/// the class's internal name).
+enum ArrayElement {
+    Primitive(&'static str),
+    Boxed(&'static str),
+    User(String),
+}
+
+/// The box class of a primitive kind (`Integer`, `Long`, `Double`, `Float`, `Short`, `Byte`, `Character`).
+fn box_owner(kind: &str) -> &'static str {
+    match kind {
+        "I" => "java/lang/Integer",
+        "J" => "java/lang/Long",
+        "D" => "java/lang/Double",
+        "F" => "java/lang/Float",
+        "S" => "java/lang/Short",
+        "B" => "java/lang/Byte",
+        _ => "java/lang/Character",
+    }
+}
+
+/// The unboxing method of a box class (`intValue`, `longValue`, ..., `charValue`).
+fn unbox_name(kind: &str) -> &'static str {
+    match kind {
+        "I" => "intValue",
+        "J" => "longValue",
+        "D" => "doubleValue",
+        "F" => "floatValue",
+        "S" => "shortValue",
+        "B" => "byteValue",
+        _ => "charValue",
+    }
+}
+
+impl ArrayElement {
+    /// The descriptor of the array that holds the elements.
+    fn array_descriptor(&self) -> String {
+        match self {
+            ArrayElement::Primitive(desc) => format!("[{desc}"),
+            ArrayElement::Boxed(kind) => format!("[L{};", box_owner(kind)),
+            ArrayElement::User(class) => format!("[L{class};"),
+        }
+    }
+
+    /// The descriptor of the element as the stack holds it after its load (`S`, `B` and `C` are an `int`), and of
+    /// the temporary that keeps the old element of a postfix.
+    fn stack_descriptor(&self) -> String {
+        match self {
+            ArrayElement::Primitive(desc) | ArrayElement::Boxed(desc) => match *desc {
+                "S" | "B" | "C" => "I".to_owned(),
+                other => other.to_owned(),
+            },
+            ArrayElement::User(class) => format!("L{class};"),
+        }
+    }
+
+    /// The descriptor of the value that the expression has: the element's own type (`S`, `B`, `C` stay).
+    fn value_descriptor(&self) -> String {
+        match self {
+            ArrayElement::Primitive(desc) | ArrayElement::Boxed(desc) => (*desc).to_owned(),
+            ArrayElement::User(_) => self.stack_descriptor(),
+        }
+    }
+
+    /// The load and the store opcodes of the array.
+    fn access_ops(&self) -> (i32, i32) {
+        match self {
+            ArrayElement::Primitive("I") => (op::IALOAD, op::IASTORE),
+            ArrayElement::Primitive("J") => (op::LALOAD, op::LASTORE),
+            ArrayElement::Primitive("F") => (op::FALOAD, op::FASTORE),
+            ArrayElement::Primitive("D") => (op::DALOAD, op::DASTORE),
+            ArrayElement::Primitive("S") => (op::SALOAD, op::SASTORE),
+            ArrayElement::Primitive("B") => (op::BALOAD, op::BASTORE),
+            ArrayElement::Primitive(_) => (op::CALOAD, op::CASTORE),
+            ArrayElement::Boxed(_) | ArrayElement::User(_) => (op::AALOAD, op::AASTORE),
+        }
+    }
+
+    /// The pop that drops a read element as a statement: `pop2` for a wide primitive, `pop` otherwise.
+    fn pop_op(&self) -> i32 {
+        match self {
+            ArrayElement::Primitive("J" | "D") => op::POP2,
+            _ => op::POP,
+        }
+    }
+}
+
+/// `a[i]++`, `++a[i]`, `a[i]--`, `--a[i]` on an array element (row 15u36a, row 15u36a1), with the array a local
+/// and the index a constant, a local, or another expression (kept in a temporary). Element kinds: `IntArray`,
+/// `LongArray`, `ShortArray`, `ByteArray`, `CharArray`, `DoubleArray`, `FloatArray`, `Array<Int>`, `Array<Long>`,
+/// `Array<Double>` and `Array<C>` with a user `inc` or `dec` that returns `C`. Derived from kotlinc output (probes
+/// `a`, `a2` of row 15u36a, and `p1`, `shapes/*` of row 15u36a1; the shapes of fixtures `z01` and `z38`): a postfix
+/// keeps the old element in a temporary and stores `temporary + delta` (`inc` for a user class); a prefix stores
+/// `element + delta` first and reads the element again (a statement pops that read, `aaload; pop`, `laload; pop2`;
+/// a value reads it as the element's type). `Short`, `Byte` and `Char` elements are an `int` on the stack and narrow
+/// the sum (`i2s`, `i2b`, `i2c`); a boxed element is unboxed after its load and boxed before its store
+/// (`intValue`/`valueOf`, `longValue`/`valueOf`, `doubleValue`/`valueOf`). Returns `None` when the target is not an
+/// array `get`. Other element types (`Array<Float>`, `Array<String>`, ...) are refused.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn increment_element<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
     target: &Expr<'a>,
-    function: &str,
+    function: &Rc<FunctionSymbol<'a>>,
     prefix: bool,
     discarded: bool,
     tail: bool,
@@ -343,18 +437,38 @@ pub(super) fn increment_element<'a>(
             "line {line}: increment of an element of this array is not lowered yet (row {row})"
         )))
     };
-    let boxed = match id.internal_name().as_str() {
-        "kotlin/IntArray" => false,
-        "kotlin/Array"
-            if matches!(
-                type_args.as_slice(),
-                [TypeArg::Type(_, Type::Class { id, nullable: false, .. })]
-                    if id.internal_name() == "kotlin/Int"
-            ) =>
-        {
-            true
-        }
-        // Other arrays (`LongArray`, `Array<String>`) are not measured yet.
+    let element = match id.internal_name().as_str() {
+        "kotlin/IntArray" => ArrayElement::Primitive("I"),
+        "kotlin/LongArray" => ArrayElement::Primitive("J"),
+        "kotlin/DoubleArray" => ArrayElement::Primitive("D"),
+        "kotlin/FloatArray" => ArrayElement::Primitive("F"),
+        "kotlin/ShortArray" => ArrayElement::Primitive("S"),
+        "kotlin/ByteArray" => ArrayElement::Primitive("B"),
+        "kotlin/CharArray" => ArrayElement::Primitive("C"),
+        "kotlin/Array" => match type_args.as_slice() {
+            [
+                TypeArg::Type(
+                    _,
+                    Type::Class {
+                        id: element_id,
+                        nullable: false,
+                        ..
+                    },
+                ),
+            ] => match element_id.internal_name().as_str() {
+                "kotlin/Int" => ArrayElement::Boxed("I"),
+                "kotlin/Long" => ArrayElement::Boxed("J"),
+                "kotlin/Double" => ArrayElement::Boxed("D"),
+                "kotlin/Float" => ArrayElement::Boxed("F"),
+                "kotlin/Short" => ArrayElement::Boxed("S"),
+                "kotlin/Byte" => ArrayElement::Boxed("B"),
+                "kotlin/Char" => ArrayElement::Boxed("C"),
+                name if user_increment(function, name) => ArrayElement::User(name.to_owned()),
+                _ => return refused("15u36a1"),
+            },
+            _ => return refused("15u36a1"),
+        },
+        // Other arrays (`BooleanArray`, `Array<Float>`, ...) are not measured yet.
         name if name.starts_with("kotlin/") && name.ends_with("Array") => {
             return refused("15u36a1");
         }
@@ -363,13 +477,29 @@ pub(super) fn increment_element<'a>(
     if tail {
         return refused("15u36a3");
     }
-    // Only a local array is read and written again without a temporary; kotlinc's receiver shape for others is not measured.
-    if !matches!(&**array, Expr::GetLocal { .. }) {
-        return refused("15u36a2");
-    }
-    let array_descriptor = if boxed { "[Ljava/lang/Integer;" } else { "[I" };
-    let delta: i32 = if function == "inc" { 1 } else { -1 };
+    let array_descriptor = element.array_descriptor();
+    let stack = element.stack_descriptor();
+    let delta: i32 = if function.name == "inc" { 1 } else { -1 };
     let saved = code.save_slots();
+    // A local array is read in place. Any other array (a field, a call result) is evaluated once into a temporary
+    // before the index, and each access loads the temporary (`getA; astore tmp; iload i; iaload`; `arr()[i + j]++`
+    // is `invokestatic; astore tmp`, then the index temporary; derived from kotlinc output, probes `shapes2/n1`..`n9`).
+    let array_temp = if matches!(&**array, Expr::GetLocal { .. }) {
+        None
+    } else {
+        match expression(code, facades, array) {
+            Ok(pushed) if pushed == array_descriptor => {}
+            Ok(_) => {
+                return Some(Err(
+                    "an array element of another type is not lowered yet".to_owned()
+                ));
+            }
+            Err(error) => return Some(Err(error)),
+        }
+        let temp = code.temporary(&array_descriptor);
+        code.store(&array_descriptor, temp);
+        Some(temp)
+    };
     // An index that is neither a constant nor a local is evaluated into a temporary first (`counts[c - 'a']++`:
     // `iload; bipush 97; isub; istore tmp`), before the array is loaded.
     let index_temp = if matches!(index, Expr::Const { .. } | Expr::GetLocal { .. }) {
@@ -390,8 +520,13 @@ pub(super) fn increment_element<'a>(
     };
     // Pushes the array and the index, as each access does.
     let push_place = |code: &mut Code<'a>| -> Result<(), String> {
-        if expression(code, facades, array)? != array_descriptor {
-            return Err("an array element of another type is not lowered yet".to_owned());
+        match array_temp {
+            Some(temp) => code.load(&array_descriptor, temp),
+            None => {
+                if expression(code, facades, array)? != array_descriptor {
+                    return Err("an array element of another type is not lowered yet".to_owned());
+                }
+            }
         }
         match index_temp {
             Some(temp) => code.load("I", temp),
@@ -403,71 +538,84 @@ pub(super) fn increment_element<'a>(
         }
         Ok(())
     };
-    let load_op = if boxed { op::AALOAD } else { op::IALOAD };
-    let store_op = if boxed { op::AASTORE } else { op::IASTORE };
-    // The element as an `int` on the stack, after its load (`intValue` for an `Array<Int>`).
-    let unbox = |code: &mut Code<'a>| {
-        if boxed {
+    let (load_op, store_op) = element.access_ops();
+    // The element on the stack, after its load (`intValue`, `longValue` or `doubleValue` of a boxed element).
+    let read = |code: &mut Code<'a>| {
+        code.op(load_op);
+        if let ArrayElement::Boxed(kind) = element {
             code.insn(Insn::Method(
                 op::INVOKEVIRTUAL,
-                "java/lang/Integer".to_owned(),
-                "intValue".to_owned(),
-                "()I".to_owned(),
+                box_owner(kind).to_owned(),
+                unbox_name(kind).to_owned(),
+                format!("(){kind}"),
                 false,
             ));
         }
     };
-    // The sum `element + delta` as the element's type, stored back into the array.
+    // The sum `element + delta` as the element's kind, boxed back for a boxed element; a user class calls its
+    // `inc` or `dec` on the element. The sum is stored with the store opcode after it.
     let store_sum = |code: &mut Code<'a>, push_element: &dyn Fn(&mut Code<'a>)| {
         push_element(code);
-        add_increment(code, "I", delta);
-        if boxed {
-            code.insn(Insn::Method(
-                op::INVOKESTATIC,
-                "java/lang/Integer".to_owned(),
-                "valueOf".to_owned(),
-                "(I)Ljava/lang/Integer;".to_owned(),
-                false,
-            ));
+        match &element {
+            ArrayElement::Primitive(desc) => add_increment(code, desc, delta),
+            ArrayElement::Boxed(kind) => {
+                add_increment(code, kind, delta);
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    box_owner(kind).to_owned(),
+                    "valueOf".to_owned(),
+                    format!("({kind})L{};", box_owner(kind)),
+                    false,
+                ));
+            }
+            ArrayElement::User(class) => {
+                let method = function
+                    .jvm_name
+                    .clone()
+                    .unwrap_or_else(|| function.name.clone());
+                code.insn(Insn::Method(
+                    op::INVOKEVIRTUAL,
+                    class.clone(),
+                    method,
+                    format!("()L{class};"),
+                    false,
+                ));
+            }
         }
     };
+    let value = element.value_descriptor();
     let result = (|| -> Result<String, String> {
         if prefix {
             // `++a[i]`: the sum is stored, then the element is read again (a statement pops it).
             push_place(code)?;
             push_place(code)?;
-            store_sum(code, &|code| {
-                code.op(load_op);
-                unbox(code);
-            });
+            store_sum(code, &|code| read(code));
             // The sum is stored before the read: the store comes after the sum, as `iastore`.
             code.op(store_op);
             push_place(code)?;
             if discarded {
-                // A statement reads the element and pops it: no unboxing (`aaload; pop`).
+                // A statement reads the element and pops it: no unboxing (`aaload; pop`, `laload; pop2`).
                 code.op(load_op);
-                code.op(op::POP);
+                code.op(element.pop_op());
                 return Ok("V".to_owned());
             }
-            code.op(load_op);
-            unbox(code);
-            return Ok("I".to_owned());
+            read(code);
+            return Ok(value);
         }
         // `a[i]++`: the old element goes to a temporary, the store writes `temporary + delta`, and the temporary
         // is the value.
         push_place(code)?;
-        code.op(load_op);
-        unbox(code);
-        let temp = code.temporary("I");
-        code.store("I", temp);
+        read(code);
+        let temp = code.temporary(&stack);
+        code.store(&stack, temp);
         push_place(code)?;
-        store_sum(code, &|code| code.load("I", temp));
+        store_sum(code, &|code| code.load(&stack, temp));
         code.op(store_op);
         if discarded {
             return Ok("V".to_owned());
         }
-        code.load("I", temp);
-        Ok("I".to_owned())
+        code.load(&stack, temp);
+        Ok(value)
     })();
     // A statement keeps its temporaries until the block ends: the next statement's temporaries come after them
     // (derived from kotlinc output, probe `shifted`: `a[i + j]++; a[i + j]--` uses slots 3, 4, then 5, 6). A value
@@ -476,6 +624,19 @@ pub(super) fn increment_element<'a>(
         code.free_temporaries(saved);
     }
     Some(result)
+}
+
+/// Whether `function` is the `inc` or `dec` member of the user class `class` that returns the class itself, so an
+/// element of `Array<class>` can be changed by it (the conditions of `increment_object_local`). Derived from
+/// kotlinc output (probe `shapes/uc1`: `aaload; astore tmp; aload tmp; invokevirtual C.inc:()LC;; aastore`).
+fn user_increment(function: &FunctionSymbol<'_>, class: &str) -> bool {
+    matches!(function.name.as_str(), "inc" | "dec")
+        && matches!(&function.owner, Owner::Class(owner) if owner.internal_name() == class)
+        && function.params.is_empty()
+        && function.receiver.is_none()
+        && matches!(function.origin, Origin::Source { .. })
+        && self::descriptor(&function.return_type).ok().as_deref()
+            == Some(format!("L{class};").as_str())
 }
 
 /// Whether a descriptor is a primitive numeric type, which `inc` and `dec` change in place.

@@ -315,6 +315,9 @@ pub fn push_argument<'a>(
     argument: &Argument<'a>,
 ) -> Result<bool, String> {
     let unboxed_inline = std::mem::take(&mut code.inline_unboxed_argument);
+    // The raw marker of an enclosing argument (`id(l.get(0))`: the marker of `get` is set while its own argument `0`
+    // is pushed) is restored at the end: the nested argument's reset must not clear it before the outer call checks it.
+    let outer_raw = code.raw_generic_argument;
     let value = match argument {
         Argument::Value(value) => value,
         Argument::Default => {
@@ -451,12 +454,18 @@ pub fn push_argument<'a>(
     code.inline_object_sink = function.params.get(index).is_some_and(|parameter| {
         parameter_descriptor(parameter).as_deref() == Ok(OBJECT_DESCRIPTOR)
     }) && is_inline_value(facades, value);
-    code.raw_generic_argument = (matches!(value, Expr::Call { function: callee, .. } if matches!(callee.origin, Origin::Java))
+    // A generic Kotlin call's platform primitive given to an erased type parameter is passed unread too
+    // (`listOf(id(Integer.valueOf(3)))`, `out.add(id(node))`: kotlinc has no check, no unbox; derived from kotlinc
+    // output, probes `q1`, `q2` of row 15u39g).
+    code.raw_generic_argument = (matches!(value, Expr::Call { function: callee, .. }
+        if matches!(callee.origin, Origin::Java) || matches!(callee.return_type, Type::Param { .. }))
         && matches!(value.ty(), Type::Flexible(..))
         && descriptor(&value.ty()).is_ok_and(|d| !d.starts_with('L'))
         && function.params.get(index).is_some_and(|parameter| {
-            matches!(parameter.ty, Type::Param { .. })
-                && parameter_descriptor(parameter).as_deref() == Ok(OBJECT_DESCRIPTOR)
+            // An erased `Object` parameter: a type parameter (`id(x: T)`, `add(E)` of `ArrayList<Any>`) or `Any`
+            // (`r3(x: Any)`); kotlinc passes the value unread to all of them (derived from kotlinc output, probes
+            // `r1`, `r4` of row 15u39g).
+            parameter_descriptor(parameter).as_deref() == Ok(OBJECT_DESCRIPTOR)
         }))
     .then(|| std::ptr::from_ref(value) as usize);
     // A lambda's box of a value class over a primitive given to an `Object` parameter is passed as it is, not unboxed
@@ -483,7 +492,7 @@ pub fn push_argument<'a>(
     {
         code.free_temporaries(arg_saved_slots);
     }
-    code.raw_generic_argument = None;
+    code.raw_generic_argument = outer_raw;
     code.inline_value_sink = false;
     code.inline_object_sink = false;
     code.keep_platform_wrapper = false;

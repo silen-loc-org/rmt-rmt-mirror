@@ -478,7 +478,10 @@ pub(super) fn call_static_extension<'a>(
     }
     // A platform primitive of a Java call given as the erased receiver (`m.firstKey() to m.lastKey()`) is passed unread
     // (`raw_generic_argument`), as in `push_argument`.
-    code.raw_generic_argument = (matches!(receiver, Expr::Call { function: callee, .. } if matches!(callee.origin, Origin::Java))
+    // A generic Kotlin call's platform primitive as the erased receiver is passed unread too (`id(t.firstKey()) to 1`,
+    // derived from kotlinc output, probe `q2` of row 15u39g).
+    code.raw_generic_argument = (matches!(receiver, Expr::Call { function: callee, .. }
+        if matches!(callee.origin, Origin::Java) || matches!(callee.return_type, Type::Param { .. }))
         && matches!(receiver.ty(), Type::Flexible(..))
         && descriptor(&receiver.ty()).is_ok_and(|d| !d.starts_with('L'))
         && matches!(receiver_type, Type::Param { .. })

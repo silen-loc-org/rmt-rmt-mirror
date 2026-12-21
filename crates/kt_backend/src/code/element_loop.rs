@@ -61,6 +61,14 @@ pub(super) fn element_loop<'a>(
         );
     }
     code.line(line);
+    // `for (x in it.iterator())` over an `Iterator` value: the inline `Iterator<T>.iterator()` is `this`, and its
+    // expansion starts with a `nop` on the `for` line, before the receiver's line is written again (derived from
+    // kotlinc output, row 15u38a1, probes f1, f5: `line 3: 8` is the `nop`, `line 3: 9` the receiver's `aload_0`).
+    // Kotlin: libraries/stdlib/src/kotlin/collections/Iterators.kt:iterator
+    if identity_iterator_call(iterable) {
+        code.op(op::NOP);
+        code.line_again(line);
+    }
     let scope = code.open_scope();
     let ty = iterable.ty();
     // The `next()` of a Java collection's iterator is platform typed, so kotlinc checks its result before the element
@@ -88,8 +96,16 @@ pub(super) fn element_loop<'a>(
         .and_then(|array| primitive_array_element(&array));
     let is_array = primitive.is_some()
         || matches!(&ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Array");
+    // A value of a primitive iterator class (`IntIterator`, `CharIterator`, ...) iterates its primitive element
+    // (derived from kotlinc output, row 15u38a1, probes f1, f2, f4: `nextInt()I`, `nextChar()C`).
+    let primitive_iterator = erased_class(&ty)
+        .and_then(|id| super::call_member::primitive_iterator_element(&id.internal_name()));
     let element = match (&primitive, &ty) {
         (Some((_, element)), _) => element.clone(),
+        (None, _) if primitive_iterator.is_some() => Type::simple(kt_front::names::ClassId::new(
+            "kotlin",
+            primitive_iterator.unwrap_or("Int"),
+        )),
         // A source class with no type arguments of its own (`class Span : Iterable<Int>`) iterates the
         // element of its `Iterable` supertype.
         (None, Type::Class { id, args, .. })
@@ -294,6 +310,11 @@ pub(super) fn element_loop<'a>(
         let source_iterator = !own_iterator
             && !map
             && source_has_supertype(facades, &class, "kotlin/collections/Iterator");
+        // A primitive iterator value (`IntIterator`, `CharIterator`, ...) is its own iterator as a source `Iterator` is:
+        // no `iterator()` call, `checkcast java/util/Iterator` for `hasNext`, and `next()` is the class's `nextInt()I`,
+        // `nextChar()C` (derived from kotlinc output, row 15u38a1, probes f2 and f4).
+        // Kotlin: libraries/stdlib/src/kotlin/collections/Iterators.kt:iterator
+        let stored_iterator = source_iterator || primitive_iterator.is_some();
         if source_iterator {
             // Only a non-generic class whose `hasNext` and `next` are declared by it or by a source superclass
             // chain (not an interface), and whose element is a plain type, is lowered; the rest is refused.
@@ -311,7 +332,7 @@ pub(super) fn element_loop<'a>(
         }
         // The loop's iterator is the value itself for a source `Iterator` (typed as its class), and a temporary
         // `java/util/Iterator` otherwise.
-        let iterator_descriptor = if source_iterator {
+        let iterator_descriptor = if stored_iterator {
             iterable_descriptor.clone()
         } else {
             "Ljava/util/Iterator;".to_owned()
@@ -323,7 +344,7 @@ pub(super) fn element_loop<'a>(
             );
         }
         code.free_temporaries(iterator + 1);
-        if source_iterator {
+        if stored_iterator {
             // No call and no line mark: the value is stored as it is (kotlinc's line table has none here).
         } else if own_iterator {
             // No call: the iterable's value is the iterator, stored on the `for` line again (kotlinc's `line 3` at
@@ -371,7 +392,7 @@ pub(super) fn element_loop<'a>(
         let head = code.here();
         code.set_loop(loop_key, head, finish);
         code.load(&iterator_descriptor, iterator);
-        if source_iterator {
+        if stored_iterator {
             code.insn(Insn::Type(op::CHECKCAST, "java/util/Iterator".to_owned()));
         }
         code.insn(Insn::Method(
@@ -383,7 +404,16 @@ pub(super) fn element_loop<'a>(
         ));
         code.insn(Insn::Jump(op::IFEQ, finish));
         code.load(&iterator_descriptor, iterator);
-        if source_iterator {
+        if let Some(name) = primitive_iterator {
+            // The primitive `next` of the class (`nextInt()I`), with no wrapper and no cast.
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                jvm_name(&class.internal_name()),
+                format!("next{name}"),
+                format!("(){element_descriptor}"),
+                false,
+            ));
+        } else if source_iterator {
             // The class's own `next`, which returns the wrapper of a primitive element (it overrides the generic
             // `Iterator<T>.next(): T`, `overrides_generic_primitive`).
             code.insn(Insn::Method(
@@ -421,7 +451,7 @@ pub(super) fn element_loop<'a>(
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitVariable
         // A value class element (`UInt`) is unboxed by its `unbox-impl`, not as a `Number`, which it is not
         // (derived from kotlinc output, fixture uprint15u13f1: `for (v in xs.map { it.toUInt() })`).
-        if source_iterator {
+        if stored_iterator {
             // Unboxed above: a primitive wrapper by its value method, a reference element as it is.
         } else if platform_wrapper && element_descriptor.starts_with('L') {
             // The platform wrapper is cast to its exact class (`checkcast Long`), with no unboxing here.
@@ -557,6 +587,29 @@ pub(super) fn primitive_array_element(array: &str) -> Option<(&'static str, Type
         elem,
         Type::simple(kt_front::names::ClassId::new("kotlin", name)),
     ))
+}
+
+/// Whether the iterable is `iterator()` of an `Iterator` value (`it.iterator()` of an `Iterator<Int>`, of an `IntIterator`),
+/// the stdlib's inline `Iterator<T>.iterator()` that returns its receiver (`Iterators.kt`).
+fn identity_iterator_call(iterable: &Expr<'_>) -> bool {
+    let Expr::Call {
+        function,
+        extension: Some(receiver),
+        args,
+        ..
+    } = iterable
+    else {
+        return false;
+    };
+    function.name == "iterator"
+        && args.is_empty()
+        && matches!(&function.owner, Owner::Package { package, .. } if package == "kotlin.collections")
+        && erased_class(&receiver.ty()).is_some_and(|id| {
+            matches!(
+                id.internal_name().as_str(),
+                "kotlin/collections/Iterator" | "kotlin/collections/MutableIterator"
+            ) || super::call_member::primitive_iterator_element(&id.internal_name()).is_some()
+        })
 }
 
 /// The `xALOAD` of an array element of this descriptor (`BALOAD` for a `boolean` or `byte`).
