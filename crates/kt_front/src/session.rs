@@ -88,6 +88,9 @@ pub struct Session<'a> {
     packages: RefCell<HashMap<String, Rc<PackageScope<'a>>>>,
     pub diagnostics: RefCell<Vec<Diagnostic>>,
     inferred: RefCell<HashMap<usize, Type>>,
+    /// Whether a user inline function copies a crossinline parameter into a closure of its body, by the
+    /// function's declaration and the parameter's index (row 15h243a1).
+    copies: RefCell<HashMap<(usize, usize), bool>>,
 }
 
 /// Type-parameter ids of a metadata declaration and its containers, by metadata id and by name.
@@ -131,7 +134,17 @@ impl<'a> Session<'a> {
             packages: RefCell::new(HashMap::new()),
             diagnostics: RefCell::new(Vec::new()),
             inferred: RefCell::new(HashMap::new()),
+            copies: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// The copy decision of a crossinline parameter, if it is known (row 15h243a1).
+    pub fn copies_known(&self, key: (usize, usize)) -> Option<bool> {
+        self.copies.borrow().get(&key).copied()
+    }
+
+    pub fn set_copies(&self, key: (usize, usize), copies: bool) {
+        self.copies.borrow_mut().insert(key, copies);
     }
 
     fn report(&self, file: Option<usize>, line: u32, message: impl Into<String>) {

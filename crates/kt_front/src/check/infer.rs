@@ -384,6 +384,20 @@ impl<'s, 'a> Inference<'s, 'a> {
             .find(|ty| !self.mentions_unfixed(ty) && !matches!(ty, Type::Error))
     }
 
+    /// The equality bound of a variable that has no other bound yet, when it names no open variable
+    /// (`T` of `MutableList<T>` against an expected `MutableList<(Int) -> Int>`).
+    pub fn proper_equal_bound(&self, variable: TypeParamId) -> Option<Type> {
+        let state = self.variables.get(&variable)?;
+        if state.fixed.is_some() || !state.lower.is_empty() {
+            return None;
+        }
+        state
+            .equal
+            .iter()
+            .map(|ty| self.apply(ty))
+            .find(|ty| !self.mentions_unfixed(ty) && !matches!(ty, Type::Error))
+    }
+
     /// Fixes a variable from its bounds.
     pub fn fix(&mut self, variable: TypeParamId) -> Result<Type, String> {
         if let Some(fixed) = self.variables.get(&variable).and_then(|v| v.fixed.clone()) {

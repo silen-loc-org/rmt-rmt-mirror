@@ -189,6 +189,8 @@ pub(super) fn build_lambda_class<'a>(
     // The captured locals of the lambda parameters' lambdas that the copy takes (`inlined_captures`), which the
     // call reads in the caller's frame.
     let mut inlined_captures: Vec<kt_front::fir::LocalId> = Vec::new();
+    // Their declared types, which a read of a `Ref` cell's `element` checks to (`checkcast String`).
+    let mut inlined_types: Vec<(kt_front::fir::LocalId, Type)> = Vec::new();
     for capture in &lambda.captures {
         match capture {
             // A lambda parameter of the inline function being expanded is not a field of the copy, but the
@@ -220,21 +222,16 @@ pub(super) fn build_lambda_class<'a>(
                         if caller_param || captured.iter().any(|(known, _, _)| known == inner_id) {
                             continue;
                         }
-                        // A `var` that the copy reads or writes is kept in a `Ref` cell by kotlinc (`$hits$inlined`,
-                        // `Ref$IntRef`), and the caller's local with it; rmt copies it by value, so a write after the
-                        // call would be lost, and its copy's `InnerClasses` differ. Refused (row 15h243a).
-                        if *inner_var {
-                            return Err(
-                                "a var captured by a copy of a crossinline lambda is not lowered yet (row 15h243a)"
-                                    .to_owned(),
-                            );
-                        }
+                        // A `var` that the copy captures is kept in a `Ref` cell that the caller and the copy share
+                        // (`$hits$inlined`, `Ref$IntRef`): the field is the cell (row 15h243a1).
+                        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/AnonymousObjectTransformer.kt:generateConstructorAndFields (derived from kotlinc output, probe p1)
                         // The caller's local is not in this expansion's slots: its type is the capture's.
-                        let descriptor = code::descriptor(inner_ty)?;
+                        let descriptor = code::captured_descriptor(inner_ty, *inner_var)?;
                         field_signatures.push(descriptor.clone());
                         parameter_signatures.push(descriptor.clone());
                         captured.push((*inner_id, format!("${inner_name}$inlined"), descriptor));
                         inlined_captures.push(*inner_id);
+                        inlined_types.push((*inner_id, inner_ty.clone()));
                     }
                 }
             }
@@ -348,6 +345,7 @@ pub(super) fn build_lambda_class<'a>(
             .iter()
             .map(|(at, key, _)| (*key, captured[*at].1.clone(), captured[*at].2.clone()))
             .collect::<Vec<_>>(),
+        &inlined_types,
         &descriptors,
         &parameters,
         &return_descriptor,
@@ -785,12 +783,13 @@ pub(super) fn build_lambda_class<'a>(
             } else if inlined_captures.contains(id) {
                 // The caller's local of an inlined argument's lambda is read in the caller's frame (its id is the
                 // caller's, which the expansion's own locals may share).
+                // A shared local passes its cell (`load_capture`), as the caller's closures do (row 15h243a1).
                 code.swap_with_caller();
-                let loaded = crate::code::load_local(code, *id);
+                let loaded = crate::code::load_capture(code, *id);
                 code.swap_with_caller();
                 loaded?;
             } else {
-                crate::code::load_local(code, *id)?;
+                crate::code::load_capture(code, *id)?;
             }
         }
         code.insn(Insn::Method(
@@ -847,6 +846,7 @@ pub(super) fn lower_lambda_invoke<'a>(
     copy_source: Option<&str>,
     captured: &[(kt_front::fir::LocalId, String, String)],
     receivers: &[(u32, String, String)],
+    inlined_types: &[(kt_front::fir::LocalId, Type)],
     descriptors: &[String],
     parameters: &[Type],
     return_descriptor: &str,
@@ -929,6 +929,7 @@ pub(super) fn lower_lambda_invoke<'a>(
         .filter(|(id, _, _)| *id != THIS_CAPTURE && *id != RECEIVER_CAPTURE)
         .map(|(id, field, descriptor)| (*id, (field.clone(), descriptor.clone())))
         .collect();
+    body.captured_types.extend(inlined_types.iter().cloned());
     // A captured `this` is read from the class's `this$0` field.
     if let Some((_, field, descriptor)) = captured.iter().find(|(id, _, _)| *id == THIS_CAPTURE) {
         let outer = descriptor[1..descriptor.len() - 1].to_owned();

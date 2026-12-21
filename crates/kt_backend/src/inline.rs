@@ -567,6 +567,8 @@ fn expand_with<'a>(
         return_key: body.return_key,
         return_label,
         return_descriptor,
+        return_generic: matches!(callee.return_type, Type::Param { .. }),
+        returned_value: None,
         try_depth: code.try_frames.len(),
         slots: std::mem::take(&mut code.slots),
         names: std::mem::take(&mut code.names),
@@ -632,6 +634,16 @@ fn expand_with<'a>(
     code.user_inline_depth -= 1;
     code.lambda_anchor = anchor;
     let mut value = value?;
+    // A generic body whose tail is a `try` with a `return` in it: the `return`s jump to the expansion's end with
+    // their value, which keeps its own type (`returned_value`), so the tail's `V` is that value (probes `p9`, `p11`).
+    if value == "V"
+        && let Some(returned) = code
+            .frames
+            .last()
+            .and_then(|frame| frame.returned_value.clone())
+    {
+        value = returned;
+    }
     // A type parameter returned by the body whose argument is a value class kept unboxed (`pick(Sku(..), ..)`)
     // is the underlying value: the body's `if` is typed `Object` by the erasure, but its value is the `String`.
     if value == "Ljava/lang/Object;"
@@ -753,6 +765,17 @@ fn expand_with<'a>(
         // A `when` body's `nop` is on the `when`'s closing line (`}`), not the function's first line.
         let closing = match &body.body {
             Expr::When { end_line, .. } if ends_with_when => *end_line,
+            // A block body that ends with `return f()` (a lambda call) writes its `nop` on the `return`'s line, not
+            // the closing brace's (derived from kotlinc output, probes `p5` and `p7`: `ldc; nop; areturn` with the
+            // `nop` at the `return`'s output line; a `return x` or `val r = f(); return r` has no `nop`).
+            Expr::Block { statements, .. }
+                if !unit && ends_with_lambda && tail_is_lambda_call(&body.body) =>
+            {
+                match statements.last() {
+                    Some(Statement::Expr(Expr::Return { line, .. })) => *line,
+                    _ => body.end_line,
+                }
+            }
             _ => body.end_line,
         };
         let end_line = code.map_line(closing);

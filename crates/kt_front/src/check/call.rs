@@ -2469,6 +2469,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         }
         // Lambdas whose input types are known go first; a lambda waits while its inputs depend on
         // another lambda's result (FIR postpones such arguments until their inputs are ready).
+        let mut postponed_lambda = false;
         while !pending.is_empty() {
             let ready = pending
                 .iter()
@@ -2484,10 +2485,13 @@ impl<'s, 'a> Checker<'s, 'a> {
             // inputs: `"add" to { a, b -> a + b }` against `Pair<String, (Double, Double) -> Double>` (the
             // `B` of `to` is bounded above by the function type, `Pair<out A, out B>`).
             // Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/calls/stages/ArgumentCheckingProcessor.kt:createResolvedLambdaAtom
-            let target = match inference
-                .is_variable(&target)
-                .and_then(|variable| inference.proper_upper_bound(variable))
-            {
+            // An equality bound (`T` of `MutableList<T>` against `MutableList<(Int) -> Int>`) is a function type the
+            // same way (`mutableListOf({ it + 1 })`, probe `p3`).
+            let target = match inference.is_variable(&target).and_then(|variable| {
+                inference
+                    .proper_upper_bound(variable)
+                    .or_else(|| inference.proper_equal_bound(variable))
+            }) {
                 Some(bound) if function_type_parts(&bound).is_some() => bound,
                 _ => target,
             };
@@ -2564,6 +2568,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                     .sam_method(&target)?
                     .is_some_and(|method| method.origin == Origin::Java))
                 || (candidate.sam.is_some() && candidate.function.origin == Origin::Java);
+            // A lambda checked against a bare variable (`{ it + 1 }` for `T` of `listOf`, no function type yet) that
+            // fails is postponed until `T` is known (derived from kotlinc output, probes `p1`, `p5`, `n1`). Its call is
+            // checked again with the parameter's type, so it counts as fallen back and its errors are dropped by that
+            // re-check (`pre_value`).
+            let bare_variable = function_type.is_none() && inference.is_variable(&target).is_some();
             let target = inference.apply(&function_type.unwrap_or(target));
             let label = label.clone().or_else(|| Some(name.to_owned()));
             self.lambda_result_bound =
@@ -2579,11 +2588,15 @@ impl<'s, 'a> Checker<'s, 'a> {
                 });
             self.lambda_callee = Some(name.to_owned());
             self.lambda_platform_sam = platform_sam;
+            let errors_before = self.errors.len();
             let lambda_expr = self.lambda(lambda, Some(&target), label);
             self.lambda_platform_sam = false;
             self.lambda_callee = None;
             self.lambda_result_bound = None;
             let lambda_expr = lambda_expr?;
+            if bare_variable && self.errors.len() > errors_before {
+                postponed_lambda = true;
+            }
             // A lambda whose body is `Nothing` returns `Nothing`, which its type does not say until the result
             // is fixed: the result variable gets `Nothing` as a lower bound, as kotlinc has it.
             // A lambda with a parameter whose type is not written (`{ throw Exception(it) }`) waits for
@@ -2798,7 +2811,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
         }
         // A variable fixed without constraints, or to an approximated intersection, is checked again.
-        let fell_back = inference.fell_back() || inference.approximated();
+        let fell_back = inference.fell_back() || inference.approximated() || postponed_lambda;
         let return_type = self
             .session
             .mark_definitely_not_null(&return_type, &|id| inference.fixed_type(id));

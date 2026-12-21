@@ -6,14 +6,19 @@
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/ClosureAnnotator.kt:ClosureBuilder.buildClosure
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::classpath::Classpath;
 use crate::fir::{
     Argument, Body, Capture, Expr, Lambda, Local, LocalId, LocalKind, Statement, ThisTarget,
 };
 use crate::names::ClassId;
-use crate::symbols::Owner;
+use crate::symbols::{FunctionSymbol, Owner};
 use crate::types::Type;
+
+/// Whether a user inline function copies its crossinline parameter `index` into a closure of its body, so
+/// the copy of the lambda argument holds the captured locals (row 15h243a1).
+pub type CopyOracle<'r, 'a> = dyn Fn(&Rc<FunctionSymbol<'a>>, usize) -> bool + 'r;
 
 /// Collects the captures of one lambda or anonymous object. The `own` class of an anonymous object
 /// is its own `this`: a use of it is not a capture.
@@ -503,9 +508,12 @@ impl<'l> Captures<'l> {
 /// the write would be lost. Such a body is refused (row 15r44b).
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SharedVariablesLowering.kt:collectSharedVariables
 #[derive(Default)]
-struct SharedWrites<'c> {
+struct SharedWrites<'c, 'a> {
     /// The library of the module, which says which inline functions copy their lambda (row 15u21a1a).
     classpath: Option<&'c Classpath>,
+    /// Whether a user inline function copies its crossinline parameter `index` into a closure of its body,
+    /// so the copy of the lambda argument holds the captured locals (row 15h243a1).
+    copies: Option<&'c CopyOracle<'c, 'a>>,
     /// Every write to a local, at any depth, with its line.
     writes: Vec<(LocalId, u32)>,
     /// The locals that a non-inline closure (a lambda, a local function, an anonymous object) takes.
@@ -525,9 +533,14 @@ struct SharedWrites<'c> {
 /// kept in a `Ref` cell by the backend. An inline lambda's body is part of the code around it, so
 /// its writes are not captures.
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SharedVariablesLowering.kt:collectSharedVariables
-pub fn refuse_shared_writes(body: &mut Body<'_>, classpath: &Classpath) -> Result<(), String> {
+pub fn refuse_shared_writes<'a>(
+    body: &mut Body<'a>,
+    classpath: &Classpath,
+    copies: &CopyOracle<'_, 'a>,
+) -> Result<(), String> {
     let mut scan = SharedWrites {
         classpath: Some(classpath),
+        copies: Some(copies),
         ..SharedWrites::default()
     };
     for default in body.defaults.iter().flatten() {
@@ -576,13 +589,15 @@ pub fn refuse_shared_writes(body: &mut Body<'_>, classpath: &Classpath) -> Resul
 /// Marks the shared locals of an accessor's expression (a getter or a setter body, whose locals are
 /// the property's: `locals`), then refuses the writes that are not lowered (row 15r44b, row 15r44g).
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/SharedVariablesLowering.kt:collectSharedVariables
-pub fn refuse_shared_writes_accessor(
+pub fn refuse_shared_writes_accessor<'a>(
     locals: &mut [Local],
-    expr: &Expr<'_>,
+    expr: &Expr<'a>,
     classpath: &Classpath,
+    copies: &CopyOracle<'_, 'a>,
 ) -> Result<(), String> {
     let mut scan = SharedWrites {
         classpath: Some(classpath),
+        copies: Some(copies),
         ..SharedWrites::default()
     };
     scan.expr(expr);
@@ -628,11 +643,17 @@ pub fn ref_cell(ty: &Type) -> Option<&'static str> {
 
 /// Refuses the members of an anonymous object whose writes reach a local the object captures
 /// (row 15r44b). The writes of the enclosing body are checked by `refuse_shared_writes`.
-pub fn refuse_shared_member_writes(
-    bodies: &[&Body<'_>],
+pub fn refuse_shared_member_writes<'a>(
+    bodies: &[&Body<'a>],
     captures: &[Capture],
+    classpath: &Classpath,
+    copies: &CopyOracle<'_, 'a>,
 ) -> Result<(), String> {
-    let mut scan = SharedWrites::default();
+    let mut scan = SharedWrites {
+        classpath: Some(classpath),
+        copies: Some(copies),
+        ..SharedWrites::default()
+    };
     for body in bodies {
         for default in body.defaults.iter().flatten() {
             scan.expr(default);
@@ -653,7 +674,7 @@ pub fn refuse_shared_member_writes(
     scan.check(&[])
 }
 
-impl SharedWrites<'_> {
+impl<'a> SharedWrites<'_, 'a> {
     /// Refuses a write to a captured local that is not a shared one (its kind is not lowered).
     fn check(&self, locals: &[Local]) -> Result<(), String> {
         match self.writes.iter().find(|(id, _)| {
@@ -685,7 +706,7 @@ impl SharedWrites<'_> {
         }
     }
 
-    fn argument(&mut self, argument: &Argument<'_>) {
+    fn argument(&mut self, argument: &Argument<'a>) {
         match argument {
             Argument::Value(value) => self.expr(value),
             Argument::Vararg(values, _) => {
@@ -697,13 +718,13 @@ impl SharedWrites<'_> {
         }
     }
 
-    fn optional(&mut self, value: Option<&Expr<'_>>) {
+    fn optional(&mut self, value: Option<&Expr<'a>>) {
         if let Some(value) = value {
             self.expr(value);
         }
     }
 
-    fn statement(&mut self, statement: &Statement<'_>) {
+    fn statement(&mut self, statement: &Statement<'a>) {
         match statement {
             Statement::Expr(value) => self.expr(value),
             Statement::Local { id, value, .. } => {
@@ -758,7 +779,7 @@ impl SharedWrites<'_> {
         }
     }
 
-    fn expr(&mut self, expr: &Expr<'_>) {
+    fn expr(&mut self, expr: &Expr<'a>) {
         match expr {
             Expr::GetLocal { id, .. } => self.reference(*id),
             Expr::Const { .. }
@@ -797,9 +818,14 @@ impl SharedWrites<'_> {
                             .is_some_and(|parameter| !parameter.noinline);
                     // A lambda that the inline function copies into an object of its own is a closure
                     // of the caller, which shares the `var`s it captures (row 15u21a1a).
+                    // A user inline function's crossinline parameter that its body copies into a closure is
+                    // copied the same way (row 15h243a1), read from its checked body.
                     let copied = self
                         .classpath
-                        .is_some_and(|classpath| classpath.copies_lambda(function, index));
+                        .is_some_and(|classpath| classpath.copies_lambda(function, index))
+                        || (inlined
+                            && matches!(argument, Argument::Value(Expr::Lambda(_)))
+                            && self.copies.is_some_and(|copies| copies(function, index)));
                     match argument {
                         Argument::Value(Expr::Lambda(lambda)) if inlined && !copied => {
                             self.inline_depth += 1;
@@ -931,11 +957,37 @@ impl SharedWrites<'_> {
 
 /// Refuses an expression of a body whose non-inline closures capture a local that it writes (row
 /// 15r44b): an accessor or a constructor body, checked in the code around it.
-pub fn refuse_shared_writes_expr(expr: &Expr<'_>, classpath: &Classpath) -> Result<(), String> {
+pub fn refuse_shared_writes_expr<'a>(
+    expr: &Expr<'a>,
+    classpath: &Classpath,
+    copies: &CopyOracle<'_, 'a>,
+) -> Result<(), String> {
     let mut scan = SharedWrites {
         classpath: Some(classpath),
+        copies: Some(copies),
         ..SharedWrites::default()
     };
     scan.expr(expr);
     scan.check(&[])
+}
+
+/// The locals of a body that one of its non-inline closures captures: a lambda, an anonymous object or a
+/// local function (row 15h243a1, the copy decision of a crossinline parameter).
+pub fn closure_captured<'a>(
+    body: &Body<'a>,
+    classpath: &Classpath,
+    copies: &CopyOracle<'_, 'a>,
+) -> HashSet<LocalId> {
+    let mut scan = SharedWrites {
+        classpath: Some(classpath),
+        copies: Some(copies),
+        ..SharedWrites::default()
+    };
+    for default in body.defaults.iter().flatten() {
+        scan.expr(default);
+    }
+    if let Some(value) = &body.body {
+        scan.expr(value);
+    }
+    scan.captured
 }

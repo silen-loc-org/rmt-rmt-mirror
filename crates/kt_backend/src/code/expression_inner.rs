@@ -6314,7 +6314,14 @@ pub(super) fn expression_inner<'a>(
                 .rev()
                 .find(|frame| frame.return_key == Some(*target))
                 .expect("a frame with the target is found");
-            let (label, wanted, depth) = (frame.return_label, frame.return_descriptor.clone(), frame.try_depth);
+            let (label, wanted, depth, generic) =
+                (frame.return_label, frame.return_descriptor.clone(), frame.try_depth, frame.return_generic);
+            // The value of a generic function's `return` keeps its own type where the erased `Object` would be
+            // (`String` for `T = String`, `I` for `T = Int`, no box): a `finally` copy stores it in a temporary
+            // of that type. Derived from kotlinc output, probes `p9` (`wrap { "v" + "w" }`: `astore_1`, the copy,
+            // `aload_1`, `goto`, `areturn` in a `String` method) and `p11` (`wrap { 40 + 2 }`: `bipush 42;
+            // istore_1`, the copy, `iload_1`, `goto`, `ireturn`). A non-generic `Object` return still boxes.
+            let mut stored = wanted.clone();
             if let Some(value) = value {
                 let descriptor = expression(code, facades, value)?;
                 if descriptor != wanted {
@@ -6323,6 +6330,11 @@ pub(super) fn expression_inner<'a>(
                         && crate::lambda::boxed(&descriptor) == wanted
                     {
                         crate::lambda::box_value(code, &descriptor);
+                    } else if wanted == "Ljava/lang/Object;"
+                        && descriptor != "V"
+                        && (descriptor.starts_with(['L', '[']) || generic)
+                    {
+                        stored = descriptor;
                     } else {
                         return Err(format!(
                             "a return of {descriptor} from an inline function of {wanted} is not lowered yet (line {line})"
@@ -6336,11 +6348,11 @@ pub(super) fn expression_inner<'a>(
             let saved_temporaries = code.save_slots();
             let end = unwinding.then(|| code.new_label());
             if let Some(end) = end {
-                let temp = (value.is_some() && wanted != "V").then(|| code.temporary(&wanted));
+                let temp = (value.is_some() && wanted != "V").then(|| code.temporary(&stored));
                 match temp {
                     Some(temp) => {
-                        copy_locals_from_store(code, facades, &wanted, temp, depth, end)?;
-                        code.load(&wanted, temp);
+                        copy_locals_from_store(code, facades, &stored, temp, depth, end)?;
+                        code.load(&stored, temp);
                     }
                     None => unwind_finally(code, facades, depth, end)?,
                 }
@@ -6350,6 +6362,14 @@ pub(super) fn expression_inner<'a>(
                 code.mark(end);
             }
             code.free_temporaries(saved_temporaries);
+            // A generic value keeps its type as the expansion's value (`returned_value`, read by `inline_body`'s
+            // caller), so the expansion's end returns it with its own opcode (`areturn`, `ireturn`), as kotlinc
+            // does (probes `p9`, `p11`). The part itself stays `V`: its value jumps, it is not merged into the `try`.
+            if stored != wanted
+                && let Some(frame) = code.frames.iter_mut().rev().find(|frame| frame.return_key == Some(*target))
+            {
+                frame.returned_value = Some(stored);
+            }
             Ok("V".to_owned())
         }
         Expr::Return { value, line, .. } => {

@@ -792,6 +792,17 @@ fn referenced_nested(
             owners.extend(referenced_names(insn));
         }
     }
+    // A copy of a crossinline lambda that holds a `Ref` cell of a captured `var` (`$hits$inlined`) lists no cell
+    // (kotlinc's regenerated copy does not record them, derived from kotlinc output, probe `p1`: its `run` reads
+    // the cell's `element` and its constructor takes it, yet `InnerClasses` names the copy only).
+    if class.name.contains("$$inlined$")
+        && class
+            .fields
+            .iter()
+            .any(|field| field.descriptor.starts_with("Lkotlin/jvm/internal/Ref$"))
+    {
+        owners.retain(|owner| !owner.starts_with("kotlin/jvm/internal/Ref$"));
+    }
     // The local superclass of a referenced anonymous object is listed too (`object : O(2)` lists `MainKt$main$O`,
     // derived from kotlinc output, probe `openobj`); a nested superclass is not (probe `nestobj`).
     let mut superclasses = Vec::new();

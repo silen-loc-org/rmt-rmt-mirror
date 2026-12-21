@@ -26,8 +26,8 @@ use kt_parse::ast::{
 };
 
 use crate::captures::{
-    Captures, refuse_shared_member_writes, refuse_shared_writes, refuse_shared_writes_accessor,
-    refuse_shared_writes_expr,
+    Captures, closure_captured, refuse_shared_member_writes, refuse_shared_writes,
+    refuse_shared_writes_accessor, refuse_shared_writes_expr,
 };
 use crate::fir::{self, Body, Capture, Expr, Local, LocalAccessor, LocalId, LocalKind, ThisTarget};
 use crate::module::class_name;
@@ -1623,7 +1623,12 @@ impl<'s, 'a> Checker<'s, 'a> {
             &[],
             &self.local_captures,
         );
-        refuse_shared_member_writes(&bodies, &captures)?;
+        refuse_shared_member_writes(
+            &bodies,
+            &captures,
+            self.session.classpath,
+            &|function, index| self.copies_crossinline(function, index),
+        )?;
         for capture in &captures {
             match capture {
                 Capture::Local {
@@ -1782,7 +1787,9 @@ impl<'s, 'a> Checker<'s, 'a> {
             receiver_key: None,
             return_key: None,
         };
-        refuse_shared_writes(&mut body, self.session.classpath)?;
+        refuse_shared_writes(&mut body, self.session.classpath, &|function, index| {
+            self.copies_crossinline(function, index)
+        })?;
         Ok(body)
     }
 
@@ -1865,7 +1872,9 @@ impl<'s, 'a> Checker<'s, 'a> {
                 returned: Vec::new(),
             });
             let checked = self.block(block, None, true)?;
-            refuse_shared_writes_expr(&checked, self.session.classpath)?;
+            refuse_shared_writes_expr(&checked, self.session.classpath, &|function, index| {
+                self.copies_crossinline(function, index)
+            })?;
             body = Some(checked);
             self.targets.pop();
         }
@@ -2177,7 +2186,12 @@ impl<'s, 'a> Checker<'s, 'a> {
             &member_receivers,
             &self.local_captures,
         );
-        refuse_shared_member_writes(&all_bodies, &all_captures)?;
+        refuse_shared_member_writes(
+            &all_bodies,
+            &all_captures,
+            self.session.classpath,
+            &|function, index| self.copies_crossinline(function, index),
+        )?;
         let captures: Vec<(Capture, bool)> = all_captures
             .into_iter()
             .map(|capture| {
@@ -2931,7 +2945,9 @@ impl<'s, 'a> Checker<'s, 'a> {
             receiver_key: symbol.receiver.as_ref().map(|_| key),
             return_key: Some(key),
         };
-        refuse_shared_writes(&mut result, self.session.classpath)?;
+        refuse_shared_writes(&mut result, self.session.classpath, &|function, index| {
+            self.copies_crossinline(function, index)
+        })?;
         self.locals = saved_locals;
         self.scopes = saved_scopes;
         if let Some((getters, setters)) = saved_delegates {
@@ -3179,11 +3195,15 @@ impl<'s, 'a> Checker<'s, 'a> {
                         None
                     };
                     let checked = self.expr(value, expected.as_ref())?;
-                    refuse_shared_writes_accessor(
-                        &mut self.locals,
+                    let mut locals = std::mem::take(&mut self.locals);
+                    let result = refuse_shared_writes_accessor(
+                        &mut locals,
                         &checked,
                         self.session.classpath,
-                    )?;
+                        &|function, index| self.copies_crossinline(function, index),
+                    );
+                    self.locals = locals;
+                    result?;
                     if getter && !declared && declaration.initializer.is_none() {
                         ty = checked.ty();
                     }
@@ -3214,11 +3234,15 @@ impl<'s, 'a> Checker<'s, 'a> {
                 {
                     // A getter block with its own statements: its `return` is the getter's target.
                     let checked = self.block(block, expected_block.as_ref(), true)?;
-                    refuse_shared_writes_accessor(
-                        &mut self.locals,
+                    let mut locals = std::mem::take(&mut self.locals);
+                    let result = refuse_shared_writes_accessor(
+                        &mut locals,
                         &checked,
                         self.session.classpath,
-                    )?;
+                        &|function, index| self.copies_crossinline(function, index),
+                    );
+                    self.locals = locals;
+                    result?;
                     let Expr::Block { statements, .. } = &checked else {
                         return Err(
                             "a getter block does not check to a block (row 15r44c7f)".to_owned()
@@ -3240,11 +3264,15 @@ impl<'s, 'a> Checker<'s, 'a> {
                 } else if let FunctionBody::Block(block) = written {
                     // Only a setter gets here: a block getter is refused above.
                     let checked = self.block(block, None, true)?;
-                    refuse_shared_writes_accessor(
-                        &mut self.locals,
+                    let mut locals = std::mem::take(&mut self.locals);
+                    let result = refuse_shared_writes_accessor(
+                        &mut locals,
                         &checked,
                         self.session.classpath,
-                    )?;
+                        &|function, index| self.copies_crossinline(function, index),
+                    );
+                    self.locals = locals;
+                    result?;
                     if let Some(value) = value_local {
                         self.last_setter = Some(CheckedSetter {
                             body: checked,
@@ -3593,6 +3621,46 @@ impl<'s, 'a> Checker<'s, 'a> {
     }
 
     /// A checker positioned to check a declaration of this owner.
+    /// Whether the user inline function `function` copies its crossinline parameter `index` into a closure of
+    /// its body (`Runnable { action() }`), so the copy of the lambda argument holds the captured locals
+    /// (row 15h243a1). Read from the function's checked body, which is checked here if it is not yet.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/AnonymousObjectTransformer.kt (derived from kotlinc output, probes p1 to p7)
+    fn copies_crossinline(&self, function: &Rc<FunctionSymbol<'a>>, index: usize) -> bool {
+        let Some(declaration) = function.declaration else {
+            return false;
+        };
+        if !function.flags.inline
+            || function.flags.body_class.is_some()
+            || !function
+                .params
+                .get(index)
+                .is_some_and(|param| param.crossinline)
+        {
+            return false;
+        }
+        let key = (declaration as *const _ as usize, index);
+        if let Some(known) = self.session.copies_known(key) {
+            return known;
+        }
+        // A recursive call reads no copy until the body is checked.
+        self.session.set_copies(key, false);
+        let Ok(mut checker) = self.checker_for(&function.owner, function.origin) else {
+            return false;
+        };
+        let Ok((body, _)) = checker.check_function(function) else {
+            return false;
+        };
+        let captured = closure_captured(&body, self.session.classpath, &|inner, i| {
+            self.copies_crossinline(inner, i)
+        });
+        let copies = body
+            .parameters
+            .get(index)
+            .is_some_and(|param| captured.contains(param));
+        self.session.set_copies(key, copies);
+        copies
+    }
+
     fn checker_for(&self, owner: &Owner, origin: Origin) -> Result<Checker<'s, 'a>, String> {
         let file = match origin {
             Origin::Source { file } => file,

@@ -72,6 +72,11 @@ pub struct Frame<'a> {
     pub(crate) return_key: Option<u32>,
     pub(crate) return_label: usize,
     pub(crate) return_descriptor: String,
+    /// The callee returns a type parameter: its `return_descriptor` is the erased `Object`, and a `return` in
+    /// the body keeps the value's own type (`I` for `T = Int`), as kotlinc's substituted temporary has it.
+    pub(crate) return_generic: bool,
+    /// The value a `return` of a generic body left at the expansion's end, with its own type (see `return_generic`).
+    pub(crate) returned_value: Option<String>,
     /// The `try_frames` depth when the expansion began: a `return` of it copies the `finally` blocks of the
     /// `try`s above this depth only (row 15u22f1).
     pub(crate) try_depth: usize,
