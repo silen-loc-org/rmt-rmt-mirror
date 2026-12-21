@@ -899,6 +899,7 @@ pub fn value_class<'a>(
         order: 0,
         declared: 0,
         has_field: true,
+        receiver: None,
         field_name: None,
         explicit_accessor_flags: false,
         setter_flags: 0,
@@ -1154,6 +1155,7 @@ fn property_signature_of(
             .declaration
             .map_or(0, |declaration| declaration.line),
         has_field: false,
+        receiver: None,
         field_name: None,
         explicit_accessor_flags: false,
         setter_flags: 0,

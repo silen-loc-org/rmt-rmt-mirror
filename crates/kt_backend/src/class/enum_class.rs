@@ -1133,6 +1133,7 @@ pub(super) fn interface_class<'a>(
                 .declaration
                 .map_or(0, |declaration| declaration.order),
             has_field: false,
+            receiver: None,
             field_name: None,
             explicit_accessor_flags: false,
             setter_flags: 0,
@@ -1772,6 +1773,7 @@ pub(super) fn enum_class<'a>(
                 .declaration
                 .map_or(0, |declaration| declaration.order),
             has_field: true,
+            receiver: None,
             field_name: None,
             // A `@JvmField` property has no getter: it writes its accessor flags (its visibility) and `hasAnnotations`
             // in its flags (derived from kotlinc output, probe `p2`).
@@ -2088,6 +2090,7 @@ pub(super) fn enum_body_property_signature(
         has_field,
         field_name: None,
         explicit_accessor_flags: jvm_field,
+        receiver: None,
         setter_flags: if jvm_field && property.is_var {
             accessor_visibility
         } else {

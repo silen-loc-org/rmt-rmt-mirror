@@ -5570,6 +5570,46 @@ pub(super) fn expression_inner<'a>(
             ));
             Ok(descriptor)
         }
+        // A member extension property of a source class (a companion's `val String.twice`) is read through its getter on
+        // the dispatch receiver, which takes the extension receiver as its first parameter, as a member extension
+        // function call is (derived from kotlinc output, probe `f1`, row 15r44a5f: `aload_0; aload_1; invokevirtual getTwice`).
+        Expr::GetProperty {
+            property: kt_front::fir::PropertyTarget::Property(symbol),
+            dispatch: Some(dispatch),
+            extension: Some(receiver),
+            ..
+        } if matches!(symbol.owner, Owner::Class(_))
+            && matches!(symbol.origin, Origin::Source { .. })
+            && symbol.receiver.is_some() =>
+        {
+            let Owner::Class(class) = &symbol.owner else {
+                // Not reached from user input: the match guard above already matched this shape.
+                unreachable!("the guard matches a class property")
+            };
+            let owner = class.internal_name();
+            let receiver_type = symbol.receiver.clone().expect("the guard checked the receiver");
+            let receiver_descriptor = descriptor(&receiver_type)?;
+            let descriptor = descriptor(&symbol.ty)?;
+            expression(code, facades, dispatch)?;
+            let pushed = expression(code, facades, receiver)?;
+            if pushed != receiver_descriptor {
+                checkcast_parameter(code, receiver, &pushed, &receiver_type)?;
+            }
+            // A private getter of the companion is called with `invokespecial` (derived from kotlinc output, probe `f3`).
+            let opcode = if symbol.visibility == kt_front::symbols::Visibility::Private {
+                op::INVOKESPECIAL
+            } else {
+                op::INVOKEVIRTUAL
+            };
+            code.insn(Insn::Method(
+                opcode,
+                owner,
+                crate::mangle::getter_name(&symbol.name, &symbol.ty),
+                format!("({receiver_descriptor}){descriptor}"),
+                false,
+            ));
+            Ok(descriptor)
+        }
         // A top-level extension property is read through its static getter, which takes the receiver.
         Expr::GetProperty {
             property: kt_front::fir::PropertyTarget::Property(symbol),
@@ -6514,6 +6554,12 @@ pub(super) fn expression_inner<'a>(
                 return Err(format!(
                     "line {line}: increment of a smart-cast value in this form is not lowered yet (row 15u12a)"
                 ));
+            }
+            // A `lateinit` companion `var` of a class type with its own `inc` member (row 15r44a5i1).
+            if let Some(result) =
+                increment_lateinit_companion(code, facades, target, function, *prefix, discarded, tail && !*prefix)
+            {
+                return result;
             }
             increment_property(code, facades, target, &function.name, *prefix, discarded, tail, *line)
         }

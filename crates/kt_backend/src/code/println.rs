@@ -754,10 +754,32 @@ pub(super) fn call_local<'a>(
     no_defaults(mask, &function.name)?;
     let descriptor =
         crate::facade::with_local_captures(&function_descriptor(function)?, &captures, &owner)?;
+    // A local function is private to its owner, so a class other than the owner calls it through the owner's
+    // `access$<name>` (kotlinc's `SyntheticAccessorLowering`, derived from kotlinc output: probes `r44g3c`,
+    // `MainKt.access$make$inc(Ref$IntRef)` called by `MainKt$make$o$1`).
+    let mut target = name.clone();
+    if code.owner != owner {
+        let mut names = facades.local_capture_names(key);
+        if function.receiver.is_some() {
+            names.push("$receiver".to_owned());
+        }
+        names.extend(function.params.iter().map(|param| param.name.clone()));
+        facades.request_member_at(
+            &owner,
+            crate::access::Synthetic::StaticCall {
+                name: name.clone(),
+                descriptor: descriptor.clone(),
+                names,
+            },
+            code.last_line().unwrap_or(u32::MAX),
+            code.static_initializer,
+        );
+        target = crate::access::call_accessor(&name);
+    }
     code.insn(Insn::Method(
         op::INVOKESTATIC,
         owner,
-        name,
+        target,
         descriptor.clone(),
         false,
     ));

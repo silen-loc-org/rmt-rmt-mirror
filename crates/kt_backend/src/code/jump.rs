@@ -792,11 +792,28 @@ pub(super) fn check_branch(pushed: &str, result: &str) -> Result<(), String> {
     }
 }
 
-/// An `if` of type `Unit` whose branches are plain expressions (not blocks), lowered by `unit_if_branches`.
+/// A branch of a `Unit` `if` that is a plain expression, or a block whose only statement is the `Unit` object
+/// (`{ Unit }`). Derived from kotlinc output, probe `u1`: `if (c) { Unit } else { Unit }` as a value is
+/// `ifeq 4; 4: getstatic kotlin/Unit.INSTANCE; astore_1`, the same as the plain form.
+pub(super) fn is_plain_unit_branch(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Block { statements, .. } => {
+            matches!(statements.as_slice(), [Statement::Expr(tail)] if is_unit_object(tail))
+        }
+        _ => true,
+    }
+}
+
+/// A branch that writes no code of its own: the `Unit` object, or a block of only `Unit` (see `is_plain_unit_branch`).
+pub(super) fn is_unit_value_branch(expr: &Expr<'_>) -> bool {
+    is_unit_object(expr) || (matches!(expr, Expr::Block { .. }) && is_plain_unit_branch(expr))
+}
+
+/// An `if` of type `Unit` whose branches are plain expressions (not blocks, but `{ Unit }`), lowered by `unit_if_branches`.
 pub(super) fn is_unit_if_shape(ty: &Type, then: &Expr<'_>, otherwise: &Expr<'_>) -> bool {
     is_unit(ty)
-        && !matches!(then, Expr::Block { .. })
-        && !matches!(otherwise, Expr::Block { .. })
+        && is_plain_unit_branch(then)
+        && is_plain_unit_branch(otherwise)
         // A branch that jumps (`continue`, `break`, `return`) is lowered by its `if`'s own path.
         && !is_nothing(&then.ty())
         && !is_nothing(&otherwise.ty())
@@ -845,7 +862,7 @@ pub(crate) fn unit_if_branches<'a>(
     branch(code, facades, otherwise)?;
     lateinit_join(code, split, is_nothing(&otherwise.ty()));
     // Two `Unit` branches write no code, so kotlinc has no entry at the join (`val w = if (c) Unit else Unit`).
-    if join_line && !(is_unit_object(then) && is_unit_object(otherwise)) {
+    if join_line && !(is_unit_value_branch(then) && is_unit_value_branch(otherwise)) {
         code.line_again(line);
     }
     code.mark(end);

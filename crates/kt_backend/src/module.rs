@@ -305,6 +305,9 @@ pub struct Module<'a> {
     class_lines: HashMap<String, u32>,
     /// The facade and the method name of each local function that is lowered, by the checker's key.
     local_functions: RefCell<HashMap<u32, LocalFunction>>,
+    /// The parameter names of the captured values of each local function, by the checker's key (the names its
+    /// accessor takes when a class other than the owner calls it).
+    local_capture_names: RefCell<HashMap<u32, Vec<String>>>,
     /// The lambdas of a function's local functions, which kotlinc writes after the lambdas of the
     /// function's default values: held until the `$default` method is lowered.
     trailing_lambdas: RefCell<HashMap<usize, Vec<kt_asm::tree::MethodNode>>>,
@@ -926,6 +929,7 @@ impl<'a> Module<'a> {
             members: RefCell::new(Vec::new()),
             in_lambda_method: Cell::new(false),
             local_functions: RefCell::new(HashMap::new()),
+            local_capture_names: RefCell::new(HashMap::new()),
             trailing_lambdas: RefCell::new(HashMap::new()),
             delegate_getters: RefCell::new(HashSet::new()),
             delegate_names: RefCell::new(HashMap::new()),
@@ -1969,6 +1973,19 @@ impl<'a> Module<'a> {
         self.local_functions
             .borrow_mut()
             .insert(key, (owner.to_owned(), name.to_owned(), captures));
+    }
+
+    pub fn register_local_capture_names(&self, key: u32, names: Vec<String>) {
+        self.local_capture_names.borrow_mut().insert(key, names);
+    }
+
+    /// The parameter names of the captured values of a local function (empty when none are registered).
+    pub fn local_capture_names(&self, key: u32) -> Vec<String> {
+        self.local_capture_names
+            .borrow()
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// The owner and the method name of a local function that has been lowered.

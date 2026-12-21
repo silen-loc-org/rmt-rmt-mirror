@@ -54,6 +54,7 @@ const FIELD_CLASS_VERSION_TABLE: u32 = 32;
 const FIELD_VALUE_PARAMETER_VARARG_ELEMENT_TYPE: u32 = 4;
 const FIELD_VALUE_PARAMETER_FLAGS: u32 = 1;
 const FIELD_PROPERTY_NAME: u32 = 2;
+const FIELD_PROPERTY_RECEIVER_TYPE: u32 = 5;
 const FIELD_PROPERTY_RETURN_TYPE: u32 = 3;
 const FIELD_PROPERTY_SIGNATURE: u32 = 100;
 const FIELD_PROPERTY_JVM_FLAGS: u32 = 101;
@@ -166,6 +167,9 @@ pub struct PropertySignature {
     pub nullable: bool,
     pub alias: Option<AliasRef>,
     pub extension: bool,
+    /// The receiver of an extension property (`String` of `val String.twice`), written as `receiver_type` (field 5),
+    /// after the return type (derived from kotlinc output, probe `f1`, row 15r44a5f).
+    pub receiver: Option<ValueParameter>,
     /// Backing-field annotations, such as `kotlin/jvm/JvmField` (field 34).
     pub backing_field_annotations: Vec<MetaAnnotation>,
     /// A platform type (`ThreadLocal<MessageDigest!>!`), written whole in place of the class, its
@@ -264,6 +268,12 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
         FIELD_PROPERTY_RETURN_TYPE,
         property_type_message(strings, property),
     );
+    if let Some(receiver) = &property.receiver {
+        message.message(
+            FIELD_PROPERTY_RECEIVER_TYPE,
+            value_type_message(strings, receiver),
+        );
+    }
     if property.getter_flags != 0 || property.explicit_accessor_flags {
         message.int32(FIELD_PROPERTY_GETTER_FLAGS, property.getter_flags);
     }

@@ -1067,22 +1067,29 @@ impl<'s, 'a> Checker<'s, 'a> {
             return Ok(None);
         }
         for element in self.tower.clone().iter().rev() {
-            let candidates = match element {
-                TowerElement::Importing(kind) => {
-                    lookup::importing_scope_callables(self.session, self.file, *kind, name)?
-                        .properties
-                }
-                TowerElement::Receiver(owner) => {
-                    // Member extension properties.
-                    lookup::member_properties(self.session, &owner.ty, name)?
-                        .into_iter()
-                        .filter(|m| m.symbol.receiver.is_some())
-                        .map(|m| m.symbol)
-                        .collect()
-                }
-                TowerElement::Static(_) => Vec::new(),
-            };
-            for property in candidates {
+            // A member extension property is read on its implicit dispatch receiver (the enclosing class's `this`, or
+            // the companion's), which is kept with it (`dispatch`), as a member extension function call's is.
+            let candidates: Vec<(Rc<crate::symbols::PropertySymbol<'a>>, Option<Expr<'a>>)> =
+                match element {
+                    TowerElement::Importing(kind) => {
+                        lookup::importing_scope_callables(self.session, self.file, *kind, name)?
+                            .properties
+                            .into_iter()
+                            .map(|property| (property, None))
+                            .collect()
+                    }
+                    TowerElement::Receiver(owner) => {
+                        // Member extension properties.
+                        let owner_value = self.receiver_expr(owner, line);
+                        lookup::member_properties(self.session, &owner.ty, name)?
+                            .into_iter()
+                            .filter(|m| m.symbol.receiver.is_some())
+                            .map(|m| (m.symbol, Some(owner_value.clone())))
+                            .collect()
+                    }
+                    TowerElement::Static(_) => Vec::new(),
+                };
+            for (property, dispatch) in candidates {
                 let Some(receiver) = &property.receiver else {
                     continue;
                 };
@@ -1097,7 +1104,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 let ty = inference.apply(&substitute(&declared, &map));
                 return Ok(Some(Expr::GetProperty {
                     property: PropertyTarget::Property(property),
-                    dispatch: None,
+                    dispatch: dispatch.map(Box::new),
                     extension: Some(Box::new(value)),
                     safe,
                     ty: if safe { ty.with_nullable(true) } else { ty },

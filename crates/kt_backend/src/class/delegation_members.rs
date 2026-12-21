@@ -1476,6 +1476,7 @@ pub(super) fn delegation_members(
                     order: 0,
                     declared: u32::MAX,
                     has_field: false,
+                    receiver: None,
                     field_name: None,
                     explicit_accessor_flags: false,
                     setter_flags: 0,

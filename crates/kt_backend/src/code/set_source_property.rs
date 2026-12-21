@@ -2059,7 +2059,12 @@ pub(super) fn set_source_property<'a>(
     // output (fixture `overridesetter15u41g1`: `ov = ov + 1` in `open class` is `invokevirtual setOv`; `override
     // var granted` in `final class User` is `invokevirtual setGranted`; a final `var plain` in an open class is
     // `putfield`). Same rule as the read path above. Upstream source not fetched.
+    // A companion's `var` has no field in the companion: its static field lives in the outer class, so a store on the
+    // companion's own `this` (also the receiver of `run { n = 3 }` inside the companion) goes through the companion
+    // branch below (`invokevirtual setN`, derived from kotlinc output, probe `c2` of row 15r44c8b; a `putfield` on the
+    // companion failed with `NoSuchFieldError`).
     let direct_store = inside
+        && facades.companion_of(&owner_name).is_none()
         && symbol.modality != kt_front::symbols::Modality::Open
         && !symbol
             .declaration

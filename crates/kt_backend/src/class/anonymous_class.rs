@@ -1478,6 +1478,7 @@ pub(super) fn anonymous_class<'a>(
                 .declaration
                 .map_or(0, |declaration| declaration.order),
             has_field: !computed,
+            receiver: None,
             field_name: None,
             explicit_accessor_flags: false,
             setter_flags: 0,

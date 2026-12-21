@@ -199,6 +199,11 @@ fn compile_pass<'a>(
             let first = &errors[0];
             return Err(format!("{}:{}: {}", file.path, first.line, first.message));
         }
+        facade::register_file_local_functions(
+            &check.functions[index],
+            &check.classes[index],
+            &shared,
+        );
         let source_file = std::path::Path::new(&file.path)
             .file_name()
             .and_then(|name| name.to_str())

@@ -592,11 +592,18 @@ pub(super) fn companion_setter<'a>(
     }
     code.line(line);
     code.load(descriptor, slot);
-    // The companion of an interface owns its field: it stores it with `putstatic` (kotlinc, probe `e`).
-    if facades.is_interface(outer) {
+    // The companion of an interface owns its field: it stores it with `putstatic` (kotlinc, probe `e`). A public
+    // `lateinit` field of the outer class is stored the same way (probe `i1`).
+    if facades.is_interface(outer) || property.is_lateinit {
+        // The interface's companion owns its field; a `lateinit` field is the outer class's.
+        let owner = if facades.is_interface(outer) {
+            companion
+        } else {
+            outer
+        };
         code.insn(Insn::Field(
             op::PUTSTATIC,
-            companion.to_owned(),
+            owner.to_owned(),
             property.name.clone(),
             descriptor.to_owned(),
         ));

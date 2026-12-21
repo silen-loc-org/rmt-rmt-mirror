@@ -1165,6 +1165,40 @@ pub(super) fn getter_method<'a>(
     code.this_local(class, start);
     // The field keeps the property's own type; the getter's may be the wrapper of a generic override.
     let field_descriptor = code::descriptor(&property.ty)?;
+    // An extension property's getter takes its receiver as its first parameter, `$this$name`, checked for null unless
+    // it is private, as the top-level getter is (derived from kotlinc output, probes `f1` to `f3`, row 15r44a5f).
+    let receiver_descriptor = property
+        .receiver
+        .as_ref()
+        .map(code::descriptor)
+        .transpose()?;
+    let mut parameter_annotations: Vec<Vec<_>> = Vec::new();
+    if let (Some(receiver_ty), Some(receiver_desc)) = (&property.receiver, &receiver_descriptor) {
+        let slot =
+            code.anonymous_parameter(&format!("$this${}", property.name), receiver_desc, start);
+        code.receiver = Some(slot);
+        // A private getter has no nullability annotations (derived from kotlinc output, probe `f3`).
+        let private = property.visibility == kt_front::symbols::Visibility::Private;
+        if !private {
+            parameter_annotations.push(
+                nullability(receiver_ty)
+                    .map(annotation)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            );
+        }
+        if !private && nullability(receiver_ty) == Some(NOT_NULL) {
+            code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+            code.insn(Insn::Ldc(Constant::String("<this>".to_owned())));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+    }
     // A getter of an anonymous object reads the values it captures through its fields, as a method does.
     if let Some(fields) = captured {
         code.captured_fields = fields.captured.clone();
@@ -1266,22 +1300,30 @@ pub(super) fn getter_method<'a>(
     let end = code.new_label();
     code.mark(end);
     // A non-null value boxed for a reference getter (an override of a `Long?` getter) is `NotNull`.
-    let return_annotation = nullability(&property.ty).or_else(|| {
-        (descriptor.starts_with('L') && !code::is_nullable(&property.ty))
-            .then_some("Lorg/jetbrains/annotations/NotNull;")
-    });
+    // A private getter has none (derived from kotlinc output, probe `f3`: `private final String getPlain()`).
+    let return_annotation = if property.visibility == kt_front::symbols::Visibility::Private {
+        None
+    } else {
+        nullability(&property.ty).or_else(|| {
+            (descriptor.starts_with('L') && !code::is_nullable(&property.ty))
+                .then_some("Lorg/jetbrains/annotations/NotNull;")
+        })
+    };
     let return_annotations = return_annotation.map(annotation).into_iter().collect();
     Ok(MethodNode {
         access: getter_access(property),
         name: getter.to_owned(),
-        descriptor: format!("(){descriptor}"),
+        descriptor: format!(
+            "({}){descriptor}",
+            receiver_descriptor.as_deref().unwrap_or("")
+        ),
         signature: None,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: return_annotations,
         visible_parameter_annotations: Vec::new(),
         annotable_parameters: None,
-        invisible_parameter_annotations: Vec::new(),
+        invisible_parameter_annotations: parameter_annotations,
         code: Some(code.finish(end)),
     })
 }

@@ -636,8 +636,10 @@ pub(super) fn increment_member<'a>(
     if !is_numeric_primitive(&descriptor) {
         return Err(refused("15r44e"));
     }
-    // The receiver of an inline lambda (`apply { k++ }`, `run { this.k++ }`) inside the class is its own instance, which
-    // kotlinc reads through the field (`getfield`) where rmt calls the accessors. Not measured, so refused (row 15r44c8b).
+    // The receiver of an inline lambda with a receiver (`apply { k++ }`) inside an object or a companion is the object's
+    // own `this`, which kotlinc copies with a `checkcast` that rmt does not write (derived from kotlinc output, probes
+    // `o1`, `c1`: `aload_0; checkcast Counter; astore_2`, and the same gap in the assignment, probes `o2`, `c2`).
+    // Refused until that copy is lowered (row 15r44c8b1).
     if matches!(
         receiver,
         Expr::This {
@@ -645,8 +647,9 @@ pub(super) fn increment_member<'a>(
             ..
         }
     ) && code.this_class.as_deref() == Some(owner_name.as_str())
+        && (is_object_class(&owner_name) || facades.companion_of(&owner_name).is_some())
     {
-        return Err(refused("15r44c8b"));
+        return Err(refused("15r44c8b1"));
     }
     // A companion's `var` lives in a static field of its outer class (rows 15r44a5, 15r44a5g, 15r44a5i).
     if let Some((outer, _)) = facades.companion_of(&owner_name) {
@@ -661,6 +664,7 @@ pub(super) fn increment_member<'a>(
             prefix,
             discarded,
             tail,
+            None,
         );
     }
     // The own code of an object reads and writes its static field (`increment_object`).
@@ -703,11 +707,22 @@ pub(super) fn increment_member<'a>(
     }
     // The receiver is a `this` of the current class, a local, or an object; any other receiver needs a
     // temporary, as kotlinc makes one (row 15r44a2).
-    let own_this = matches!(
+    // The receiver of an inline lambda with a receiver (`apply { k++ }`, `run { this.k++ }`) inside the class is loaded
+    // from its slot, as an assignment to it is (`load_setter_receiver`), and its field is read and written with
+    // `getfield` and `putfield` (row 15r44c8b).
+    let own_class_this = matches!(
         receiver,
         Expr::This { target: kt_front::fir::ThisTarget::Class(class), .. }
             if code.this_class.as_deref() == Some(class.internal_name().as_str())
-    ) && !code.foreign_this;
+    );
+    let lambda_this = matches!(
+        receiver,
+        Expr::This {
+            target: kt_front::fir::ThisTarget::Receiver(_),
+            ..
+        }
+    ) && code.this_class.as_deref() == Some(owner_name.as_str());
+    let own_this = (own_class_this || lambda_this) && !code.foreign_this;
     // A call or a property read as the receiver is evaluated once into a temporary, which every access loads
     // (`make().n++`: `invokestatic make; astore; aload; getN; istore; aload; iload; +1; setN`, derived from kotlinc
     // output, probe `r2a`). A safe call's receiver is a null test, not lowered yet (row 15r44a2).
@@ -939,6 +954,7 @@ pub(super) fn increment_companion<'a>(
     prefix: bool,
     discarded: bool,
     tail: bool,
+    user: Option<&Rc<FunctionSymbol<'a>>>,
 ) -> Result<String, String> {
     let refused = |row: &str| {
         format!(
@@ -949,7 +965,9 @@ pub(super) fn increment_companion<'a>(
     let Origin::Source { .. } = symbol.origin else {
         return Err(refused("15r44a5i"));
     };
-    if symbol.is_lateinit || symbol.declaration.is_some_and(|d| d.delegate.is_some()) {
+    if (symbol.is_lateinit && user.is_none())
+        || symbol.declaration.is_some_and(|d| d.delegate.is_some())
+    {
         return Err(refused("15r44a5i"));
     }
     let receiver_ok = matches!(
@@ -1025,6 +1043,32 @@ pub(super) fn increment_companion<'a>(
         return Err(refused("15r44a5g1"));
     }
     let delta: i32 = if function == "inc" { 1 } else { -1 };
+    // A class-typed property steps through its own `inc` or `dec` member, called on the value and stored back (row
+    // 15r44a5i1; derived from kotlinc output, probe `i1`: `getN; astore; getstatic Companion; aload; invokevirtual
+    // Num.inc; setN`). The member's owner is the value's class.
+    let user_call = user.map(|function| {
+        let class = match &function.owner {
+            Owner::Class(class) => class.internal_name(),
+            _ => String::new(),
+        };
+        let method = function
+            .jvm_name
+            .clone()
+            .unwrap_or_else(|| function.name.clone());
+        (class, method)
+    });
+    let bump = |code: &mut Code<'a>| match &user_call {
+        Some((class, method)) => {
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                class.clone(),
+                method.clone(),
+                format!("(){descriptor}"),
+                false,
+            ));
+        }
+        None => add_increment(code, &descriptor, delta),
+    };
     let saved = code.save_slots();
     if pop_first {
         expression(code, facades, receiver)?;
@@ -1148,7 +1192,7 @@ pub(super) fn increment_companion<'a>(
             load_receiver(code, facades)?;
         }
         read(code, facades)?;
-        add_increment(code, &descriptor, delta);
+        bump(code);
         write(code, facades);
         if tail {
             code.free_temporaries(saved);
@@ -1170,7 +1214,7 @@ pub(super) fn increment_companion<'a>(
         load_receiver(code, facades)?;
     }
     code.load(&descriptor, temporary);
-    add_increment(code, &descriptor, delta);
+    bump(code);
     write(code, facades);
     if discarded {
         code.free_temporaries(saved);
@@ -1179,6 +1223,73 @@ pub(super) fn increment_companion<'a>(
     code.load(&descriptor, temporary);
     code.free_temporaries(saved);
     Ok(descriptor)
+}
+
+/// `++`/`--` of a `lateinit` companion `var` of a class type whose own `inc` or `dec` member returns the class (row
+/// 15r44a5i1): the companion's accessors read and store the value, and the member is called on it
+/// (`increment_companion` with the user member). Returns `None` for other targets. Derived from kotlinc output, probe `i1`.
+pub(super) fn increment_lateinit_companion<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    target: &Expr<'a>,
+    function: &Rc<FunctionSymbol<'a>>,
+    prefix: bool,
+    discarded: bool,
+    tail: bool,
+) -> Option<Result<String, String>> {
+    let Expr::GetProperty {
+        property: kt_front::fir::PropertyTarget::Property(symbol),
+        dispatch: Some(receiver),
+        extension: None,
+        safe: false,
+        ..
+    } = target
+    else {
+        return None;
+    };
+    if !symbol.is_lateinit || !symbol.is_var || !matches!(symbol.origin, Origin::Source { .. }) {
+        return None;
+    }
+    let Owner::Class(owner) = &symbol.owner else {
+        return None;
+    };
+    let owner_name = owner.internal_name();
+    let (outer, _) = facades.companion_of(&owner_name)?;
+    let descriptor = self::descriptor(&symbol.ty).ok()?;
+    if is_numeric_primitive(&descriptor) || !descriptor.starts_with('L') {
+        return None;
+    }
+    let refused = || {
+        Some(Err(format!(
+            "{}: increment of this property is not lowered yet (row 15r44a5i)",
+            symbol.name
+        )))
+    };
+    // The member must be the value's own `inc` or `dec`: no parameters, no receiver, a source member returning the class.
+    let Owner::Class(member_class) = &function.owner else {
+        return refused();
+    };
+    if member_class.internal_name() != descriptor[1..descriptor.len() - 1]
+        || !function.params.is_empty()
+        || function.receiver.is_some()
+        || !matches!(function.origin, Origin::Source { .. })
+        || self::descriptor(&function.return_type).ok().as_deref() != Some(descriptor.as_str())
+    {
+        return refused();
+    }
+    Some(increment_companion(
+        code,
+        facades,
+        symbol,
+        &owner_name,
+        &outer,
+        receiver,
+        &function.name,
+        prefix,
+        discarded,
+        tail,
+        Some(function),
+    ))
 }
 
 /// `n++`, `++n`, `n += 1` in an object's own code on its property (row 15r44a1, sweep `s23`). The backing
@@ -1957,16 +2068,37 @@ pub(super) fn set_java_property<'a>(
             symbol.name
         ));
     };
+    let receiver =
+        dispatch.ok_or_else(|| format!("the property {} needs a receiver", symbol.name))?;
+    let descriptor = descriptor(&symbol.ty)?;
+    // A public instance field of a Java class (`p.y = v` of `java.awt.Point`, row 15r44a1b1): the receiver, the
+    // value, then `putfield` on the receiver's class, with no setter. Derived from kotlinc output (probe `a1e` of
+    // row 15r44a1b1 and fixture `javaset15r44a1b1`: `aload_0; iconst_5; putfield Point.y:I`).
+    if symbol.origin == Origin::Java && symbol.java_field && !symbol.is_static {
+        expression(code, facades, receiver)?;
+        let pushed = expression(code, facades, value)?;
+        if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {
+            return Err(format!(
+                "the value of property {} does not have its type",
+                symbol.name
+            ));
+        }
+        let named = receiver_class(receiver).unwrap_or_else(|| class.clone());
+        code.insn(Insn::Field(
+            op::PUTFIELD,
+            jvm_name(&named.internal_name()),
+            symbol.name.clone(),
+            descriptor,
+        ));
+        return Ok(());
+    }
     if symbol.origin != Origin::Java || symbol.java_field {
         return Err(format!(
             "assigning property {} is not lowered yet ({:?} java_field={})",
             symbol.name, symbol.origin, symbol.java_field
         ));
     }
-    let receiver =
-        dispatch.ok_or_else(|| format!("the property {} needs a receiver", symbol.name))?;
     expression(code, facades, receiver)?;
-    let descriptor = descriptor(&symbol.ty)?;
     let pushed = expression(code, facades, value)?;
     if pushed != descriptor && !(pushed.starts_with('L') && descriptor.starts_with('L')) {
         return Err(format!(
@@ -2327,10 +2459,11 @@ pub(super) fn get_property<'a>(
         })
         .flatten();
     // The outer class reads a companion property with a custom getter through the getter (`Companion.getBase()`,
-    // probe of fixture `compgetinit15r44a5c`); a plain one is read from its field.
+    // probe of fixture `compgetinit15r44a5c`); a plain one is read from its field. A `lateinit` one is read through its
+    // getter, which checks it (probe `i1` extended, row 15r44a5i1).
     if let Some(outer) = companion_outer
         .as_ref()
-        .filter(|outer| code.owner == **outer && !has_custom_getter(symbol))
+        .filter(|outer| code.owner == **outer && !has_custom_getter(symbol) && !symbol.is_lateinit)
     {
         code.insn(Insn::Field(
             op::GETSTATIC,

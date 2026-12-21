@@ -520,6 +520,7 @@ pub fn class<'a>(
                 .declaration
                 .map_or(0, |declaration| declaration.order),
             has_field,
+            receiver: None,
             field_name: delegate_field
                 .as_ref()
                 .map(|_| format!("{}$delegate", property.name)),

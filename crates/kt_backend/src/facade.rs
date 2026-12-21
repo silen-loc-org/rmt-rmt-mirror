@@ -30,9 +30,11 @@ use kt_metadata::{
 use std::rc::Rc;
 
 mod class;
+mod local_functions;
 mod lower_function;
 mod multifile_stubs;
 pub use class::*;
+pub use local_functions::*;
 pub use lower_function::*;
 pub use multifile_stubs::*;
 

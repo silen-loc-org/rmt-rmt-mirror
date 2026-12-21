@@ -882,6 +882,27 @@ pub(super) fn companion_statics<'a>(
             ));
             continue;
         }
+        // A public `lateinit var` of a companion has no initializer: its field is a public static field of the outer
+        // class, with no nullability annotation and no store in the static initializer, and the companion's accessors
+        // read and write it directly (derived from kotlinc output, probe `i1`, row 15r44a5i1). A private one and a
+        // `lateinit val` keep the refusal below.
+        if initialized.initializer.is_none()
+            && property.is_lateinit
+            && property.is_var
+            && property.visibility != Visibility::Private
+            && !facades.is_interface(&name)
+        {
+            statics.push(FieldNode {
+                access: op::ACC_PUBLIC | op::ACC_STATIC,
+                name: property.name.clone(),
+                descriptor: code::descriptor(&property.ty)?,
+                signature: generic_property_signature(&property.ty, &[], facades)?,
+                constant: None::<Constant>,
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+            });
+            continue;
+        }
         let Some(initializer) = &initialized.initializer else {
             return Err(format!(
                 "companion {companion_name}: a property without an initializer is not lowered yet"
@@ -1317,8 +1338,11 @@ pub(super) fn companion_class<'a>(
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/MoveCompanionObjectFieldsLowering.kt:MoveOrCopyCompanionObjectFieldsLowering.handle
     // A computed property (a custom getter and no initializer) has no field: its getter is a method of the
     // companion, which reads the outer class's fields (`computed_property`).
+    // An extension property with a getter and no `var` is a computed property of the companion (row 15r44a5f).
     let value_properties = symbol.properties.iter().all(|property| {
-        property.receiver.is_none() && true && !matches!(&property.ty, Type::Param { .. })
+        (property.receiver.is_none() || (!property.is_var && code::has_custom_getter(property)))
+            && true
+            && !matches!(&property.ty, Type::Param { .. })
     });
     // The properties of a companion may also be private delegated ones, whose delegates are in the
     // outer class.
@@ -1473,6 +1497,7 @@ pub(super) fn companion_class<'a>(
                             .map_or(0, |declaration| declaration.order),
                         declared: line,
                         has_field: true,
+                        receiver: None,
                         field_name: None,
                         explicit_accessor_flags: false,
                         setter_flags: 0,
@@ -1504,6 +1529,42 @@ pub(super) fn companion_class<'a>(
                 }
                 if computed_property(checked, property) {
                     let descriptor = code::descriptor(&property.ty)?;
+                    // An extension property's getter takes its receiver first; a receiver with type arguments is not lowered yet
+                    // (row 15r44a5f1). Derived from kotlinc output, probe `f1`.
+                    let receiver_descriptor = property
+                        .receiver
+                        .as_ref()
+                        .map(code::descriptor)
+                        .transpose()?;
+                    let receiver_parameter = match &property.receiver {
+                        Some(recv) => {
+                            if !code::type_argument_refs(&[], &[], recv)?.is_empty() {
+                                return Err(format!(
+                                    "companion {name}: a property with a receiver of a type with arguments is not lowered yet (row 15r44a5f1)"
+                                ));
+                            }
+                            if !property.type_params.is_empty() {
+                                return Err(format!(
+                                    "companion {name}: a generic property with a receiver is not lowered yet (row 15r44a5f3)"
+                                ));
+                            }
+                            Some(kt_metadata::ValueParameter {
+                                noinline: false,
+                                crossinline: false,
+                                name: "<this>".to_owned(),
+                                class_name: code::metadata_class(recv)?,
+                                nullable: code::is_marked_nullable(recv),
+                                type_parameter: None,
+                                arguments: Vec::new(),
+                                declares_default: false,
+                                alias: code::type_alias_ref(&[], &[], recv)?,
+                                extension: recv.is_extension_function(),
+                                vararg_element: None,
+                                flexible: None,
+                            })
+                        }
+                        None => None,
+                    };
                     let mut getter = crate::mangle::getter_name(&property.name, &property.ty);
                     if code::module_mangled(property) {
                         getter = format!("{getter}${}", facades.module_suffix());
@@ -1529,8 +1590,12 @@ pub(super) fn companion_class<'a>(
                         facades,
                     )?;
                     getter_method.signature =
-                        generic_property_signature(&property.ty, &[], facades)?
-                            .map(|signature| format!("(){signature}"));
+                        generic_property_signature(&property.ty, &[], facades)?.map(|signature| {
+                            format!(
+                                "({}){signature}",
+                                receiver_descriptor.as_deref().unwrap_or("")
+                            )
+                        });
                     let mut group = vec![getter_method];
                     if jvm_static_property(property) {
                         group.push(property_annotations_method(
@@ -1550,6 +1615,7 @@ pub(super) fn companion_class<'a>(
                             .map_or(0, |declaration| declaration.order),
                         declared: line,
                         has_field: false,
+                        receiver: receiver_parameter,
                         field_name: None,
                         explicit_accessor_flags: false,
                         setter_flags: 0,
@@ -1582,7 +1648,10 @@ pub(super) fn companion_class<'a>(
                         backing_field_annotations: Vec::new(),
                         jvm_flags: 0,
                         getter_name: getter.clone(),
-                        getter_descriptor: format!("(){descriptor}"),
+                        getter_descriptor: format!(
+                            "({}){descriptor}",
+                            receiver_descriptor.as_deref().unwrap_or("")
+                        ),
                         setter_name: String::new(),
                         setter_descriptor: String::new(),
                         annotations: if jvm_static_property(property) {
@@ -1786,6 +1855,7 @@ pub(super) fn companion_class<'a>(
                             .map_or(0, |declaration| declaration.order),
                         declared: line,
                         has_field: true,
+                        receiver: None,
                         field_name: Some(format!("{}$delegate", property.name)),
                         arguments: code::type_argument_refs(&[], &[], &property.ty)?,
                         type_parameter: None,
@@ -1892,6 +1962,7 @@ pub(super) fn companion_class<'a>(
                             .map_or(0, |declaration| declaration.order),
                         declared: line,
                         has_field: true,
+                        receiver: None,
                         field_name: Some(format!("{}$delegate", property.name)),
                         arguments: code::type_argument_refs(&[], &[], &property.ty)?,
                         type_parameter: None,
@@ -2008,6 +2079,25 @@ pub(super) fn companion_class<'a>(
                                 ));
                                 code.return_value(&descriptor);
                                 code
+                            } else if property.is_lateinit {
+                                // The public field is read directly, checked as a `lateinit` getter's (probe `i1`).
+                                let mut code = Code::default();
+                                let start = code.new_label();
+                                code.mark(start);
+                                code.this_local(&name, start);
+                                code.line(line);
+                                code.insn(Insn::Field(
+                                    op::GETSTATIC,
+                                    outer.clone(),
+                                    property.name.clone(),
+                                    descriptor.clone(),
+                                ));
+                                code::lateinit_getter_return(
+                                    &mut code,
+                                    &property.name,
+                                    &descriptor,
+                                );
+                                code
                             } else {
                                 value_getter_code(&name, &outer, &property.name, &descriptor, line)
                             };
@@ -2034,7 +2124,10 @@ pub(super) fn companion_class<'a>(
                     // lowered, in the companion's member order (`SyntheticAccessorLowering`).
                     let mut group = vec![getter_method];
                     // A value class's companion accessors are written by the value class (`value.rs`).
-                    let accessors_here = !interface_outer && !code::is_value_class_name(&outer);
+                    // A public `lateinit` field is accessed directly, so the outer class has no `access$getX$cp` for it (probe `i1`).
+                    let accessors_here = !interface_outer
+                        && !code::is_value_class_name(&outer)
+                        && !property.is_lateinit;
                     if accessors_here {
                         facades.request_member_at(
                             &outer,
@@ -2118,8 +2211,13 @@ pub(super) fn companion_class<'a>(
                 // A `var` never has `HAS_CONSTANT`; its setter is the one written when it is not private.
                 let has_const_init =
                     has_constant_initializer(checked, &property.name) && !property.is_var;
-                let var_bits = if property.is_var {
+                // A `lateinit` property has the `IS_LATEINIT` flag (row 15r44a5i1, probe `i1`).
+                let var_bits = (if property.is_var {
                     IS_VAR_BIT | HAS_SETTER_BIT
+                } else {
+                    0
+                }) | if property.is_lateinit {
+                    LATEINIT_BIT
                 } else {
                     0
                 };
@@ -2137,6 +2235,7 @@ pub(super) fn companion_class<'a>(
                         .declaration
                         .map_or(0, |declaration| declaration.order),
                     has_field: true,
+                    receiver: None,
                     field_name: None,
                     // A `@JvmField` `var` writes the default setter flags (it has no setter method).
                     // An `internal` `@JvmStatic` property's `0` accessor flags are written (derived from kotlinc
