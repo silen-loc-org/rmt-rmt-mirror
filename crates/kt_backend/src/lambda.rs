@@ -1602,11 +1602,12 @@ fn lambda_with<'a>(
             } else {
                 code.next_lambda_index(facades)
             };
-            if code.is_lambda {
-                format!("{}${ordinal}", code.function_name)
-            } else if let Some(base) = &code.value_member_lambda_base {
+            if let Some(base) = &code.value_member_lambda_base {
                 // A lambda of a member of a value class takes its method's JVM name, `-` as `_` (`scaled_impl$lambda$0`).
+                // A lambda in a suspend lambda's body is named after `invokeSuspend` (`invokeSuspend$lambda$0`).
                 format!("{base}$lambda${ordinal}")
+            } else if code.is_lambda {
+                format!("{}${ordinal}", code.function_name)
             } else {
                 format!("{}$lambda${ordinal}", code.function_name)
             }
@@ -1691,11 +1692,16 @@ fn lambda_with<'a>(
         return crate::reference::sam_value_class_instance(code, facades, lambda, number, ordinal);
     }
     let outer_this = outer_this_capture(code, lambda);
+    let ctor_this = ctor_this_capture(code, lambda);
     let mut captured_descriptors = Vec::new();
     for capture in &lambda.captures {
         captured_descriptors.push(match capture {
             Capture::Local { id, .. } => code::local_descriptor(code, *id)?,
             Capture::This if outer_this.is_some() => outer_this
+                .as_ref()
+                .map(|(_, _, d)| d.clone())
+                .unwrap_or_default(),
+            Capture::This if ctor_this.is_some() => ctor_this
                 .as_ref()
                 .map(|(_, _, d)| d.clone())
                 .unwrap_or_default(),
@@ -1752,6 +1758,15 @@ fn lambda_with<'a>(
                 // The underlying value is the lambda's first parameter, read by the body as the member's `this`.
                 let slot = body.anonymous_parameter("$arg0", descriptor, start);
                 body.value_this = Some((slot, descriptor.clone()));
+            }
+            Capture::This if ctor_this.is_some() => {
+                let slot = body.anonymous_parameter("this$0", descriptor, start);
+                body.this_slot = Some(slot);
+                if let Some((_, outer, _)) = &ctor_this {
+                    body.this_class = Some(outer.clone());
+                    body.outer_field = None;
+                    body.foreign_this = true;
+                }
             }
             Capture::This => {
                 let slot = body.anonymous_parameter("this$0", descriptor, start);
@@ -2020,6 +2035,11 @@ fn lambda_with<'a>(
                     code.load(&underlying, slot);
                 }
             }
+            Capture::This if ctor_this.is_some() => {
+                if let Some((slot, _, descriptor)) = &ctor_this {
+                    code.load(descriptor, *slot);
+                }
+            }
             Capture::This => {
                 load_current_this(code)?;
                 if let Some((_, field, descriptor)) = &outer_this
@@ -2072,12 +2092,17 @@ fn lambda_with<'a>(
                 .collect::<String>()
         ) + &boxed(&return_descriptor)
     };
+    // The method is in the class that holds the lambda's code (the state machine of a suspend lambda, else the facade).
+    let holder = code
+        .lambda_owner
+        .clone()
+        .unwrap_or_else(|| code.owner.clone());
     let implementation = Handle {
         tag: op::H_INVOKESTATIC,
-        owner: code.owner.clone(),
+        owner: holder.clone(),
         name: jvm_name,
         descriptor: method_descriptor,
-        is_interface: facades.is_interface(&code.owner),
+        is_interface: facades.is_interface(&holder),
     };
     let bootstrap = Handle {
         tag: op::H_INVOKESTATIC,
@@ -2848,6 +2873,26 @@ pub fn invoke<'a>(
         return Ok(underlying);
     }
     unbox_result(code, &result)
+}
+
+/// In a constructor of an anonymous object (its property initializers and `init` blocks), a lambda that uses
+/// only the enclosing class's `this` captures the constructor's `$receiver` parameter, not a field: the
+/// constructor reads the outer instance from its parameter, as it does for a direct read (derived from kotlinc
+/// output, probes `p1` and `p5`: `Host$make$1.<init>(LHost;)V` does `aload_0; aload_1; invokedynamic`, and the
+/// lambda is `f$lambda$0(LHost;)I` with the `this$0` local; the field is stored only when a member reads it,
+/// probe `p7`, which still captures the parameter). The parameter's slot, the enclosing class and its descriptor.
+fn ctor_this_capture(code: &Code<'_>, lambda: &Lambda<'_>) -> Option<(u16, String, String)> {
+    let (slot, descriptor) = code.inline_this.clone()?;
+    let outer = descriptor.strip_prefix('L')?.strip_suffix(';')?.to_owned();
+    let own = code.this_class.as_deref()?;
+    (outer != own
+        && !lambda.this_classes.is_empty()
+        && lambda.this_classes.iter().all(|class| {
+            class
+                .as_ref()
+                .is_some_and(|class| class.internal_name() == outer)
+        }))
+    .then_some((slot, outer, descriptor))
 }
 
 /// In a member of an anonymous object, a lambda that uses only the enclosing class's `this` captures

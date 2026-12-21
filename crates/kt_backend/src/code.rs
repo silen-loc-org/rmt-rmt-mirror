@@ -39,6 +39,7 @@ mod primitive_cast;
 mod println;
 mod progression_header;
 mod progression_loop;
+mod provide_delegate;
 mod push_argument;
 mod safe_access_link;
 mod set_source_property;
@@ -1003,6 +1004,10 @@ pub struct Code<'a> {
     /// kotlinc output, probes `target/probe-15u39e7/p3`, `p4`). `None` outside a value class member. A suspend
     /// lambda's body names them after `invokeSuspend` (`$this$invokeSuspend$lambda$0`, `suspend.rs:general_body`).
     pub(crate) value_member_lambda_base: Option<String>,
+    /// The class that the lambda methods of this code are methods of, when it is not the file facade: the state
+    /// machine of a suspend lambda, whose lambdas are its own private static methods (`invokeSuspend$lambda$0`, derived
+    /// from kotlinc output, pending `tests/pending/seqlam15h254e2`). `None` is the code's owner.
+    pub(crate) lambda_owner: Option<String>,
     /// In a member of an anonymous object, the `this$0` field that holds the enclosing class's
     /// `this`: the enclosing class, the field's name and its descriptor.
     pub(crate) outer_field: Option<(String, String, String)>,

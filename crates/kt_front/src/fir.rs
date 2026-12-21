@@ -498,6 +498,31 @@ pub enum Expr<'a> {
         ty: Type,
         line: u32,
     },
+    /// A delegate passed through its `provideDelegate` operator before its `getValue` (row 15h254d3): kotlinc stores the
+    /// result in the `name$delegate` field or local. `function` is the operator (a member of the delegate's class, or an
+    /// extension in scope), called with `this_ref` as `thisRef` and `$$delegatedProperties[index]` as the property.
+    /// `ty` is the operator's return type, the type of the delegate that `getValue` is resolved on.
+    ProvideDelegate {
+        delegate: Box<Expr<'a>>,
+        function: Rc<FunctionSymbol<'a>>,
+        index: usize,
+        this_ref: ProvideThis,
+        ty: Type,
+        line: u32,
+    },
+}
+
+/// The `thisRef` argument of a `provideDelegate` call (row 15h254d3). Derived from kotlinc output: a property of a class
+/// is `this`, an object's is its `INSTANCE`, a companion's is the outer class's `Companion` (the companion's own
+/// `$$delegatedProperties`), a top-level property's and a local delegate's are `null`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProvideThis {
+    Null,
+    This,
+    /// The object's `INSTANCE` (the code's class is the object).
+    Object,
+    /// The companion's `Companion` field of the code's class, with the companion's internal name.
+    Companion(String),
 }
 
 /// The `getValue` or `setValue` of a user delegate of a local delegated property, with the index of the
@@ -629,7 +654,8 @@ impl Expr<'_> {
             | Expr::ClassLiteral { line, .. }
             | Expr::AnonymousObject { line, .. }
             | Expr::IncDec { line, .. }
-            | Expr::SafeIncDec { line, .. } => *line,
+            | Expr::SafeIncDec { line, .. }
+            | Expr::ProvideDelegate { line, .. } => *line,
             Expr::Lambda(lambda) => lambda.line,
         }
     }
@@ -658,7 +684,8 @@ impl Expr<'_> {
             | Expr::ClassLiteral { ty, .. }
             | Expr::AnonymousObject { ty, .. }
             | Expr::IncDec { ty, .. }
-            | Expr::SafeIncDec { ty, .. } => ty.clone(),
+            | Expr::SafeIncDec { ty, .. }
+            | Expr::ProvideDelegate { ty, .. } => ty.clone(),
             Expr::Template { .. } => Type::string(),
             Expr::SetLocal { .. } | Expr::SetProperty { .. } | Expr::SafeCompound { .. } => {
                 Type::unit()

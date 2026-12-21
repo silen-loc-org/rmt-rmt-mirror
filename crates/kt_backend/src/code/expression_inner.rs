@@ -5255,6 +5255,16 @@ pub(super) fn expression_inner<'a>(
             code.mark(end);
             Ok(descriptor)
         }
+        Expr::ProvideDelegate {
+            delegate,
+            function,
+            index,
+            this_ref,
+            ty,
+            ..
+        } => super::provide_delegate::emit_provide_delegate(
+            code, facades, delegate, function, *index, this_ref, ty,
+        ),
         Expr::NotNull { operand, .. } => {
             // `value!!`: the value is checked with `Intrinsics.checkNotNull`, which keeps it on the
             // stack.

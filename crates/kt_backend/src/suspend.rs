@@ -1295,9 +1295,12 @@ pub(crate) fn general_body<'a>(
     lambda: &Lambda<'a>,
     general: &General,
     name: &str,
-) -> Result<kt_asm::tree::CodeNode, String> {
+) -> Result<(kt_asm::tree::CodeNode, Vec<kt_asm::tree::MethodNode>), String> {
     let mut body = code.lambda_child(name);
     body.suspend_state = true;
+    // The lambdas of the body are methods of the state machine (`invokeSuspend$lambda$0`, derived from kotlinc
+    // output, pending `tests/pending/seqlam15h254e2`): their handles name this class, not the facade.
+    body.lambda_owner = Some(name.to_owned());
     // The body's inline markers are named after the state machine's class (`$i$a$-run-MainKt$gen$1$1`), and the
     // receivers of its inlined lambdas after `invokeSuspend` (`$this$invokeSuspend$lambda$0`), as kotlinc names
     // them (derived from kotlinc output, fixture `seqref15u35f2b3b`).
@@ -1339,7 +1342,8 @@ pub(crate) fn general_body<'a>(
     crate::lambda::lower_body(&mut body, facades, &lambda.body, "V", lambda.line)?;
     let end = body.new_label();
     body.mark(end);
-    Ok(body.finish(end))
+    let lambdas = std::mem::take(&mut body.lambdas);
+    Ok((body.finish(end), lambdas))
 }
 
 /// The `DebugMetadata` of a general state machine (`transform::StateMachine`): the same tables as `debug_metadata`.
@@ -1390,6 +1394,7 @@ fn general_class(
     element: &str,
     machine: transform::StateMachine,
     captured: &[(String, String, Option<String>)],
+    lambdas: Vec<kt_asm::tree::MethodNode>,
 ) -> ClassNode {
     let boxed = boxed_name(element);
     let class_signature = format!(
@@ -1474,8 +1479,11 @@ fn general_class(
             ),
             create(name, captured),
             invoke(name, &boxed),
-            bridge(name),
-        ],
+        ]
+        .into_iter()
+        .chain(lambdas)
+        .chain([bridge(name)])
+        .collect(),
     }
 }
 
@@ -1494,9 +1502,11 @@ pub(crate) fn general_lambda<'a>(
     // The inlined lines of the body are numbered in the class's own source map, as `sequence_lambda`'s are (row
     // 15u35f2h4: `SourceDebugExtension` of `fake.kt` for an inlined `run`). The file's lines are set aside meanwhile.
     let stash = facades.begin_body(code.file);
-    let machine = general_body(code, facades, lambda, general, &name)
-        .and_then(|body| transform::transform(&name, lambda.line, body));
-    let machine = match machine {
+    let machine =
+        general_body(code, facades, lambda, general, &name).and_then(|(body, lambdas)| {
+            transform::transform(&name, lambda.line, body).map(|machine| (machine, lambdas))
+        });
+    let (machine, lambdas) = match machine {
         Ok(machine) => machine,
         Err(error) => {
             facades.end_body(code.file, stash);
@@ -1524,7 +1534,15 @@ pub(crate) fn general_lambda<'a>(
             }
         }
     }
-    let mut class = general_class(&name, code, &source_file, &element, machine, &captured);
+    let mut class = general_class(
+        &name,
+        code,
+        &source_file,
+        &element,
+        machine,
+        &captured,
+        lambdas,
+    );
     let smap = crate::source_map(
         facades,
         code.file,

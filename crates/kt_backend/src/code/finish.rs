@@ -61,6 +61,7 @@ impl<'a> Code<'a> {
                 ))
             })),
             is_lambda: true,
+            lambda_owner: self.lambda_owner.clone(),
             types: self.types.clone(),
             shared_locals: self.shared_locals.clone(),
             lateinit_locals: self.lateinit_locals.clone(),

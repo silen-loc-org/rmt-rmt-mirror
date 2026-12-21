@@ -416,6 +416,7 @@ impl<'l> Captures<'l> {
                 self.expr(value);
             }
             Expr::TypeOp { operand, .. } | Expr::NotNull { operand, .. } => self.expr(operand),
+            Expr::ProvideDelegate { delegate, .. } => self.expr(delegate),
             Expr::Elvis { left, right, .. }
             | Expr::Equality { left, right, .. }
             | Expr::Comparison { left, right, .. }
@@ -885,6 +886,7 @@ impl<'a> SharedWrites<'_, 'a> {
                 self.expr(value);
             }
             Expr::TypeOp { operand, .. } | Expr::NotNull { operand, .. } => self.expr(operand),
+            Expr::ProvideDelegate { delegate, .. } => self.expr(delegate),
             Expr::Elvis { left, right, .. }
             | Expr::Equality { left, right, .. }
             | Expr::Comparison { left, right, .. }

@@ -2701,6 +2701,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             Expr::SetLocal { value, .. }
             | Expr::Throw { value, .. }
             | Expr::TypeOp { operand: value, .. } => self.assign_numbers_expr(value),
+            Expr::ProvideDelegate { delegate, .. } => self.assign_numbers_expr(delegate),
             Expr::Return { value: Some(v), .. } => self.assign_numbers_expr(v),
             Expr::Template { parts, .. } => {
                 for part in parts {
@@ -3161,6 +3162,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             });
             let mut checked = self.expr(delegate, expected_delegate.as_ref())?;
             self.assign_property_numbers(symbol, &mut checked, true);
+            let (index, this_ref) = self.property_provide_target(&symbol.owner)?;
+            let checked = self.provide_delegate_wrap(checked, index, this_ref, declaration.line)?;
             let delegate_type = checked.ty();
             let inline_delegate = is_delegates_inline(&checked);
             let not_null = is_delegates_not_null(&checked);
@@ -3605,6 +3608,116 @@ impl<'s, 'a> Checker<'s, 'a> {
                 self.error(line, refuse);
                 Ok((Type::Error, None))
             }
+        }
+    }
+
+    /// Passes a delegate through its `provideDelegate` operator (row 15h254d3) when its type has one: a member of the
+    /// delegate's class, else an extension in scope (a member wins). kotlinc calls it with `thisRef` and
+    /// `$$delegatedProperties[index]`, and resolves `getValue` and `setValue` on the result. Derived from kotlinc output
+    /// (probe `p1`: `Tracker.provideDelegate(Object, KProperty)` for a member, `MainKt.provideDelegate(Plain, Object,
+    /// KProperty)` for an extension, `aconst_null` for a top-level or local property, `aload_0` for a class's).
+    pub fn provide_delegate_wrap(
+        &mut self,
+        delegate: Expr<'a>,
+        index: usize,
+        this_ref: fir::ProvideThis,
+        line: u32,
+    ) -> Result<Expr<'a>, String> {
+        let ty = delegate.ty();
+        let Some(id) = ty.class_id().cloned() else {
+            return Ok(delegate);
+        };
+        if id.package == "kotlin" && id.relative == "Lazy" {
+            return Ok(delegate);
+        }
+        let member = lookup::member_functions(self.session, &ty, "provideDelegate")?
+            .into_iter()
+            .find(|member| {
+                member.symbol.flags.operator
+                    && member.symbol.params.len() == 2
+                    && matches!(&member.symbol.owner, Owner::Class(_))
+            });
+        let (function, result) = if let Some(member) = member {
+            let substitution = self.member_substitution(&ty, &member.symbol)?;
+            let result = substitute(&self.function_return_type(&member.symbol)?, &substitution);
+            (member.symbol, result)
+        } else {
+            let mut found = None;
+            'kinds: for kind in IMPORT_KINDS.iter() {
+                let scope = lookup::importing_scope_callables(
+                    self.session,
+                    self.file,
+                    *kind,
+                    "provideDelegate",
+                )?;
+                for function in scope.functions {
+                    if function.flags.operator
+                        && function.params.len() == 2
+                        && let Some(receiver) = &function.receiver
+                        && self.session.is_subtype(&ty, receiver)?
+                    {
+                        found = Some(function);
+                        break 'kinds;
+                    }
+                }
+            }
+            let Some(function) = found else {
+                return Ok(delegate);
+            };
+            let result = self.function_return_type(&function)?;
+            (function, result)
+        };
+        if let Owner::Class(owner) = &function.owner
+            && self
+                .session
+                .class(owner)?
+                .is_some_and(|class| class.kind == ClassKind::Interface)
+        {
+            self.error(
+                line,
+                "a `provideDelegate` of an interface is not lowered yet (row 15h254d4)",
+            );
+            return Ok(delegate);
+        }
+        if !function.type_params.is_empty() || matches!(result, Type::Error) {
+            self.error(
+                line,
+                "a generic `provideDelegate` is not lowered yet (row 15h254d4)",
+            );
+            return Ok(delegate);
+        }
+        Ok(Expr::ProvideDelegate {
+            delegate: Box::new(delegate),
+            function,
+            index,
+            this_ref,
+            ty: result,
+            line,
+        })
+    }
+
+    /// The `$$delegatedProperties` index and the `thisRef` of a property's `provideDelegate` (row 15h254d3): a file's
+    /// property takes the facade's next index and `null`; a class's its class's next index, with `this` for a class or an
+    /// anonymous object, `INSTANCE` for an object, and the outer class's `Companion` for a companion's property (whose
+    /// array is the companion's own).
+    pub fn property_provide_target(
+        &mut self,
+        owner: &Owner,
+    ) -> Result<(usize, fir::ProvideThis), String> {
+        match owner {
+            Owner::Package { .. } => {
+                Ok((self.file_delegate_count_before(), fir::ProvideThis::Null))
+            }
+            Owner::Class(id) => {
+                let kind = self.session.class(id)?.map(|class| class.kind);
+                let this_ref = match kind {
+                    Some(ClassKind::Object) => fir::ProvideThis::Object,
+                    Some(ClassKind::Companion) => fir::ProvideThis::Companion(id.internal_name()),
+                    _ => fir::ProvideThis::This,
+                };
+                Ok((self.class_user_delegates, this_ref))
+            }
+            Owner::Local(_) => Ok((self.class_user_delegates, fir::ProvideThis::This)),
         }
     }
 

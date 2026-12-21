@@ -940,7 +940,13 @@ pub(super) fn expand_call<'a>(
             // inlines the local itself when no other argument can change it (derived from kotlinc output:
             // `val r = runCatching { 5 }; println(r.getOrNull())` reads `r`'s slot three times, fixture `printlnwide15u22c1`).
             // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genValueAndPut
-            if local_descriptor == descriptors[index]
+            // A reference array local (`Array<String>`, `[Ljava/lang/String;`) given to an erased `T[]` parameter
+            // (`[Ljava/lang/Object;`) is the same array for the body: it is read in place too, with no cast
+            // (derived from kotlinc output: `val e = d.copyOf()` of `d: Array<String>` is `aload_1; astore_0;
+            // aload_0; dup; arraylength`; without the alias the second read used a slot that was never stored).
+            let erased_reference_array =
+                local_descriptor.starts_with("[L") && descriptors[index] == "[Ljava/lang/Object;";
+            if (local_descriptor == descriptors[index] || erased_reference_array)
                 && (loads.get(&slot_of[index]) == Some(&1)
                     || (passed.len() == 1 && loads.contains_key(&slot_of[index])))
             {
@@ -4714,10 +4720,20 @@ pub(super) fn expand_call<'a>(
                     let target = i32::from(keyed.unwrap_or_else(|| new_slot(*slot as u32)));
                     // A receiver read in place that the body reads again right after its first read is `dup`ed, as
                     // kotlinc has it (`aload_0; dup; arraylength` for `s.copyOf()` of a `DoubleArray` parameter).
+                    // An in-place receiver that is not a local (`prop.copyOf()`: `getstatic`) has no slot to read again: the
+                    // body's second read, right after its first (which the stack already holds), is `dup`ed as well
+                    // (derived from kotlinc output: `getstatic; dup; arraylength`, while `aload_0` was never stored).
+                    let stacked_second_read = in_place
+                        && opcode == op::ALOAD
+                        && *slot as u32 == slot_of[0]
+                        && loads.get(&slot_of[0]) == Some(&2)
+                        && !aliases.contains_key(&slot_of[0])
+                        && matches!(insns[..index].iter().rev().find(|insn| !matches!(insn, Insn::Label(_))), Some(Insn::Var(op::ALOAD, first)) if *first as u32 == slot_of[0]);
                     if opcode == op::ALOAD
-                        && aliases.contains_key(&(*slot as u32))
-                        && !pending_casts.contains_key(&(*slot as u32))
-                        && matches!(code.insns().iter().rev().find(|insn| !matches!(insn, Insn::Label(_))), Some(Insn::Var(op::ALOAD, last)) if *last == target)
+                        && (stacked_second_read
+                            || (aliases.contains_key(&(*slot as u32))
+                                && !pending_casts.contains_key(&(*slot as u32))
+                                && matches!(code.insns().iter().rev().find(|insn| !matches!(insn, Insn::Label(_))), Some(Insn::Var(op::ALOAD, last)) if *last == target)))
                     {
                         code.op(op::DUP);
                     } else {

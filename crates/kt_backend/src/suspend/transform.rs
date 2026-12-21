@@ -48,7 +48,7 @@ pub(crate) struct StateMachine {
 }
 
 /// The type of a spilled slot: its load and store opcodes, its field letter and its field descriptor.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Kind {
     Object,
     Int,
@@ -128,6 +128,20 @@ struct Slot {
     /// A dead object that is not visible either (an unnamed `for` iterator) is stored as a plain `null`, where a dead
     /// named one goes through `SpillingKt.nullOutSpilledVariable` (fixtures `seqgen15u35f2h10`, `seqobj15u35f2b2`).
     plain_null: bool,
+    /// The `LocalVariableTable` record that holds the slot at the point (its index in the body's locals), if any.
+    record: Option<usize>,
+}
+
+/// The kind of a `LocalVariableTable` descriptor, when it is a spilled kind.
+fn kind_of_descriptor(descriptor: &str) -> Option<Kind> {
+    match descriptor.chars().next()? {
+        'L' | '[' => Some(Kind::Object),
+        'I' | 'Z' | 'B' | 'C' | 'S' => Some(Kind::Int),
+        'J' => Some(Kind::Long),
+        'F' => Some(Kind::Float),
+        'D' => Some(Kind::Double),
+        _ => None,
+    }
 }
 
 fn int_insn(value: i32) -> Insn {
@@ -239,8 +253,13 @@ pub(crate) fn transform(
     let flow = flow(&insns, &label_pos)?;
     let defined_before = |slot: i32, at: usize| (flow.defined_in[at] & bit(slot)) != 0;
     let read_after = |slot: i32, at: usize| (flow.live_out[at] & bit(slot)) != 0;
-    let visible = |slot: i32, at: usize| {
-        body.locals.iter().any(|local| {
+    // The LocalVariableTable record that holds a slot at a point: the first one whose range covers it, as kotlinc's
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/coroutines/CoroutineTransformerMethodVisitor.kt:findLocalCorrespondingToSpillableVariable
+    // (`start <= at < end`; the record's end is after the point's call). A slot reused for another variable (a `for`
+    // loop's `Int` in the slot of an inlined `map`'s array) has one record per variable, so the record gives the kind
+    // and the name of the variable at that point.
+    let covering = |slot: i32, at: usize| -> Option<usize> {
+        body.locals.iter().position(|local| {
             local.index == slot
                 && pos_of(local.start, &label_pos) <= at
                 && at < pos_of(local.end, &label_pos)
@@ -258,14 +277,23 @@ pub(crate) fn transform(
                 .filter(move |&slot| read_after(slot, at))
         })
         .collect();
-    let mut point_slots: Vec<Vec<(i32, Kind, bool, bool)>> = Vec::new();
-    let mut spilled: BTreeMap<i32, Kind> = BTreeMap::new();
+    // The spilled slots of each point: the slot, its kind at the point, nulled, plain null, and its LocalVariableTable record.
+    type PointSlot = (i32, Kind, bool, bool, Option<usize>);
+    let mut point_slots: Vec<Vec<PointSlot>> = Vec::new();
+    // A spilled variable is a slot and a kind: a slot reused for another kind has a field of each.
+    let mut spilled: BTreeSet<(i32, Kind)> = BTreeSet::new();
     for &at in &points {
-        let mut slots = Vec::new();
-        for (&slot, &kind) in &kinds {
+        let mut slots: Vec<PointSlot> = Vec::new();
+        for (&slot, &stored) in &kinds {
             if !defined_before(slot, at) {
                 continue;
             }
+            let record = covering(slot, at);
+            // The kind at this point is the record's (the variable that holds the slot here); a slot without a record
+            // keeps the kind of its first store.
+            let kind = record
+                .and_then(|index| kind_of_descriptor(&body.locals[index].descriptor))
+                .unwrap_or(stored);
             let live = read_after(slot, at);
             // A named variable is spilled when it is visible or live; an unnamed object (a `for` loop's iterator) when
             // it is live at some point, and then it is stored as `null` after the loop (kotlinc's `isNull` spill;
@@ -273,34 +301,39 @@ pub(crate) fn transform(
             let named = kinds_named.contains_key(&slot);
             let spilled_here = match kind {
                 _ if slot == SCOPE_SLOT => true,
-                Kind::Object => live || named || live_somewhere.contains(&slot),
-                _ => live || visible(slot, at),
+                Kind::Object => {
+                    live || record.is_some() || (!named && live_somewhere.contains(&slot))
+                }
+                _ => live || record.is_some(),
             };
             if !spilled_here {
                 continue;
             }
-            spilled.insert(slot, kind);
+            spilled.insert((slot, kind));
             let nulled = kind == Kind::Object && !live;
             let plain_null = nulled && slot != SCOPE_SLOT && !kinds_named.contains_key(&slot);
-            slots.push((slot, kind, nulled, plain_null));
+            slots.push((slot, kind, nulled, plain_null, record));
         }
         // kotlinc spills the objects first (the scope among them, by slot), then the primitives, by slot; the reload
         // takes them in reverse (`spillVariables`, `generateSpillAndUnspill`; fixture `seqgen15u35f2h10`).
-        slots.sort_by_key(|(slot, kind, _, _)| (*kind != Kind::Object, *slot));
+        slots.sort_by_key(|(slot, kind, _, _, _)| (*kind != Kind::Object, *slot));
         point_slots.push(slots);
     }
     // Field names: `<letter>$n`, numbered per letter in slot order over the whole method.
-    let mut field_of: HashMap<i32, String> = HashMap::new();
+    let mut field_of: HashMap<(i32, Kind), String> = HashMap::new();
     let mut counts: BTreeMap<char, usize> = BTreeMap::new();
-    for (&slot, &kind) in &spilled {
+    for &(slot, kind) in &spilled {
         let count = counts.entry(kind.letter()).or_insert(0);
-        field_of.insert(slot, format!("{}${count}", kind.letter()));
+        field_of.insert((slot, kind), format!("{}${count}", kind.letter()));
         *count += 1;
     }
     let mut fields: Vec<(String, String)> = Vec::new();
-    for (&slot, &kind) in &spilled {
+    for &(slot, kind) in &spilled {
         if slot != SCOPE_SLOT {
-            fields.push((field_of[&slot].clone(), kind.descriptor().to_owned()));
+            fields.push((
+                field_of[&(slot, kind)].clone(),
+                kind.descriptor().to_owned(),
+            ));
         }
     }
     let point_slots: Vec<Vec<Slot>> = point_slots
@@ -308,12 +341,13 @@ pub(crate) fn transform(
         .map(|slots| {
             slots
                 .into_iter()
-                .map(|(slot, kind, nulled, plain_null)| Slot {
+                .map(|(slot, kind, nulled, plain_null, record)| Slot {
                     slot,
                     kind,
-                    field: field_of[&slot].clone(),
+                    field: field_of[&(slot, kind)].clone(),
                     nulled,
                     plain_null,
+                    record,
                 })
                 .collect()
         })
@@ -448,7 +482,7 @@ pub(crate) fn transform(
     ));
 
     // The LocalVariableTable pieces of a reloaded slot: each restarts after its reload store, `(slot, state)`.
-    let mut reload_starts: BTreeMap<(i32, usize), usize> = BTreeMap::new();
+    let mut reload_starts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     let mut cursor = 0;
     for (k, &at) in points.iter().enumerate() {
         // The body up to the point's invoke; the point's spills and label come before the invoke.
@@ -538,7 +572,10 @@ pub(crate) fn transform(
             out.push(Insn::Var(slot.kind.store(), slot.slot));
             let restored = fresh();
             out.push(Insn::Label(restored));
-            reload_starts.insert((slot.slot, resume_state), restored);
+            // A reload of a slot with no record (a temporary) has no LocalVariableTable piece.
+            if let Some(index) = slot.record {
+                reload_starts.insert((index, resume_state), restored);
+            }
         }
         out.push(Insn::Var(op::ALOAD, 1));
         out.push(method(
@@ -660,12 +697,12 @@ pub(crate) fn transform(
             _ => default,
         }
     };
-    for local in &body.locals {
+    for (index, local) in body.locals.iter().enumerate() {
         if local.index <= 1 || local.index == SCOPE_SLOT {
             continue;
         }
         let reloaded_states: Vec<usize> = (1..=points.len())
-            .filter(|state| reload_starts.contains_key(&(local.index, *state)))
+            .filter(|state| reload_starts.contains_key(&(index, *state)))
             .collect();
         if reloaded_states.is_empty() {
             locals.push(local.clone());
@@ -680,6 +717,8 @@ pub(crate) fn transform(
             index: local.index,
         });
         for state in reloaded_states {
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/coroutines/CoroutineTransformerMethodVisitor.kt:splitLvtRecord
+            // (the record of a spilled variable ends at its resume state; the piece after the reload keeps the old end).
             // A piece ends at the next resume state, or where the local's own scope ends when that comes first (a
             // loop variable is not live after the loop, so its piece ends at the loop's exit; kotlinc's
             // `LocalVariableTable` of fixture `seqcapture15u35f2d` and probe `ticker`).
@@ -695,6 +734,16 @@ pub(crate) fn transform(
                 Some(next) => next,
                 None => last_end(local.end),
             };
+            // A piece whose scope ends before its reload is not written: its range is negative (a reload right after
+            // the point's call, where the record ends before the resume's restore).
+            let restart = reload_starts[&(index, state)];
+            if out_pos
+                .get(&end)
+                .zip(out_pos.get(&restart))
+                .is_some_and(|(end_at, start_at)| end_at <= start_at)
+            {
+                continue;
+            }
             tails.push((
                 state,
                 local.index,
@@ -702,7 +751,7 @@ pub(crate) fn transform(
                     name: local.name.clone(),
                     descriptor: local.descriptor.clone(),
                     signature: None,
-                    start: reload_starts[&(local.index, state)],
+                    start: reload_starts[&(index, state)],
                     end,
                     index: local.index,
                 },
@@ -744,9 +793,12 @@ pub(crate) fn transform(
             let name = if slot.slot == SCOPE_SLOT {
                 scope_name.clone()
             } else {
-                match local_name(slot.slot) {
-                    Some(name) => name,
-                    None => continue,
+                match slot.record {
+                    Some(index) => body.locals[index].name.clone(),
+                    None => match local_name(slot.slot) {
+                        Some(name) => name,
+                        None => continue,
+                    },
                 }
             };
             spills.push(Spill {

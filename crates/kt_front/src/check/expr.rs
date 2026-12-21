@@ -3185,18 +3185,6 @@ impl<'s, 'a> Checker<'s, 'a> {
                         let checked = self.expr(delegate, expected.as_ref());
                         self.name_path.pop();
                         let checked = checked?;
-                        // A user class delegate (`var n by D()`) is read through its `getValue` and written through its
-                        // `setValue`, with the property reference in `$$delegatedProperties` (row 15u35a1). Derived
-                        // from kotlinc output, probe `v` and `w`. `lazy` keeps its `Lazy` (`accessors` is `None`).
-                        let (value_type, accessors) = self.member_delegate(
-                            &checked.ty(),
-                            property.mutable,
-                            property.line,
-                            crate::check::is_delegates_inline(&checked),
-                            false,
-                            false,
-                        )?;
-                        let value_type = declared.clone().unwrap_or(value_type);
                         // A member function's user delegates index the class's `$$delegatedProperties` (row 15u35a2b),
                         // a file's the facade's (row 15u35a1).
                         let member = matches!(
@@ -3213,6 +3201,25 @@ impl<'s, 'a> Checker<'s, 'a> {
                         } else {
                             self.file_delegate_count_before()
                         };
+                        // A user delegate's `provideDelegate` (row 15h254d3): a local's `thisRef` is `null` (probe `p1`).
+                        let checked = self.provide_delegate_wrap(
+                            checked,
+                            index,
+                            crate::fir::ProvideThis::Null,
+                            property.line,
+                        )?;
+                        // A user class delegate (`var n by D()`) is read through its `getValue` and written through its
+                        // `setValue`, with the property reference in `$$delegatedProperties` (row 15u35a1). Derived
+                        // from kotlinc output, probe `v` and `w`. `lazy` keeps its `Lazy` (`accessors` is `None`).
+                        let (value_type, accessors) = self.member_delegate(
+                            &checked.ty(),
+                            property.mutable,
+                            property.line,
+                            crate::check::is_delegates_inline(&checked),
+                            false,
+                            false,
+                        )?;
+                        let value_type = declared.clone().unwrap_or(value_type);
                         // A `val` `Map` delegate is a user delegate with no accessor: its reference is in
                         // `$$delegatedProperties`, and its getter reads the map (row 15u35a1a).
                         // A `var` `Map` delegate is written with `Map.put` (row 15u35a1aa), so its setter is `set_map`.

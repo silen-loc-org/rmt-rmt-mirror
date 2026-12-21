@@ -260,6 +260,7 @@ impl Collector<'_, '_> {
                 self.expr(receiver, false)?;
                 self.expr(value, false)
             }
+            Expr::ProvideDelegate { delegate, .. } => self.expr(delegate, false),
             Expr::TypeOp { operand, .. } | Expr::NotNull { operand, .. } => {
                 self.expr(operand, false)
             }
