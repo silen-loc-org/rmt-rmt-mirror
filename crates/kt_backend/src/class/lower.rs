@@ -160,6 +160,9 @@ pub fn class<'a>(
     if symbol.is_value {
         return crate::value::value_class(checked, companion, source_file, facades, module);
     }
+    if symbol.kind == ClassKind::Annotation {
+        return annotation_class(checked, source_file, facades, module);
+    }
     if symbol.kind == ClassKind::Interface {
         return interface_class(
             checked,
@@ -2068,6 +2071,12 @@ pub fn class<'a>(
         .map(|d| d.meta.clone())
         .chain(
             checked
+                .runtime_annotations
+                .iter()
+                .map(|class| kt_metadata::MetaAnnotation::new(class)),
+        )
+        .chain(
+            checked
                 .binary_annotations
                 .iter()
                 .map(|class| kt_metadata::MetaAnnotation {
@@ -2214,6 +2223,14 @@ pub fn class<'a>(
     if let Some(deprecation) = &class_deprecation {
         visible_annotations.push(deprecation.class_file.clone());
     }
+    // A source annotation class with the default `RUNTIME` retention is a visible annotation without values
+    // (derived from kotlinc output, fixture `annot15h254c`: `RuntimeVisibleAnnotations` `Mark()`).
+    visible_annotations.extend(
+        checked
+            .runtime_annotations
+            .iter()
+            .map(|class| annotation(&format!("L{class};"))),
+    );
     visible_annotations.push(metadata_annotation(CLASS_KIND, d1, d2));
     // The synthetic marker constructor of a sealed class (or of a class with a value class parameter)
     // is the class's last method, after the inherited default forwarders and the bridges: kotlinc adds

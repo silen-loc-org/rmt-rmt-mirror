@@ -292,11 +292,14 @@ impl ClassNode {
         let is_other = |annotation: &&AnnotationNode| {
             annotation.descriptor != METADATA && annotation.descriptor != SMAP
         };
-        for annotation in self.visible_annotations.iter().filter(is_other) {
-            writer.add_annotation(&annotation.descriptor, true, &borrow(&annotation.values));
-        }
+        // The invisible annotations are visited first: `@DslMarker annotation class Mark` creates
+        // `kotlin/DslMarker` in the pool before the synthetic `Retention` (probe `pd1`). The attributes
+        // are still written visible first, by the writer.
         for annotation in self.invisible_annotations.iter().filter(is_other) {
             writer.add_annotation(&annotation.descriptor, false, &borrow(&annotation.values));
+        }
+        for annotation in self.visible_annotations.iter().filter(is_other) {
+            writer.add_annotation(&annotation.descriptor, true, &borrow(&annotation.values));
         }
         for annotation in self
             .visible_annotations

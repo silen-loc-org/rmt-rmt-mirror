@@ -99,6 +99,10 @@ pub struct InlinedClass<'a> {
     /// The JVM enclosing method of the copy when it differs from `method` (a copy made by a property
     /// initializer is enclosed by the constructor).
     pub enclosing: Option<String>,
+    /// The `EnclosingMethod` of a copy made in a lambda's body, with its descriptor: the method the lambda
+    /// expression is in (`V2Kt.g`, with `g`'s descriptor), or `<clinit>` (`()V`) in a top-level property's
+    /// lambda (`Pa4Kt.<clinit>`). Derived from kotlinc output, probes `pa4` and `shapes/v2`, `v3`, `v4`.
+    pub lambda_enclosing: Option<(String, String)>,
     pub descriptor: String,
     /// The library function whose body makes the copy (`sortedByDescending`).
     pub callee: String,

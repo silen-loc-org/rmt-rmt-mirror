@@ -2349,9 +2349,20 @@ impl<'s, 'a> Checker<'s, 'a> {
                             .iter()
                             .any(|ty| !integer_fits(ty))
                             || inference.proper_upper_bound(variable).is_some_and(|upper| {
-                                self.session
-                                    .is_subtype(&Type::simple(kotlin("Int")), &upper)
-                                    .unwrap_or(false)
+                                // An upper bound that no integer literal type fits (`BigDecimal`, `Double`) also takes
+                                // the literal's `Int` as a lower bound: the variable then fixes to `Int`, which the
+                                // bound refuses, so the candidate is rejected (`val x: BigDecimal = Result.success(4)
+                                // .getOrDefault(0)` is `initializer type mismatch: expected 'BigDecimal', actual 'Int'`
+                                // with kotlinc; probe pa1, row 15h254b). Kotlin: compiler/resolution.common/src/org/jetbrains/
+                                // kotlin/resolve/calls/inference/components/ResultTypeResolver.kt:isSuitableType (fetched at
+                                // 9180ce6a7a7d3627f88b424717583f28ddca052d: upper bounds are checked against the candidate);
+                                // the no-fit case itself is derived from kotlinc output.
+                                let fits = |name: &str| {
+                                    self.session
+                                        .is_subtype(&Type::simple(kotlin(name)), &upper)
+                                        .unwrap_or(false)
+                                };
+                                fits("Int") || !(fits("Long") || fits("Short") || fits("Byte"))
                             }))
                     {
                         inference.add_subtype(&Type::simple(kotlin("Int")), &target)?;

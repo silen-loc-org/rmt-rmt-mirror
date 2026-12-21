@@ -159,6 +159,11 @@ pub struct CheckedClass<'a> {
     /// source order (`kotlin/ExposedCopyVisibility`): kotlinc writes them to the class's
     /// `RuntimeInvisibleAnnotations` and to its metadata.
     pub binary_annotations: Vec<String>,
+    /// The internal names of the class's argument-less annotations that are source annotation classes with the
+    /// default `RUNTIME` retention, in source order: kotlinc writes them to the class's `RuntimeVisibleAnnotations`
+    /// and to its metadata (derived from kotlinc output, probe `pd2`, fixture `annot15h254c`). An annotation class
+    /// with an explicit `@Retention` is not listed (row 15h254c1).
+    pub runtime_annotations: Vec<String>,
     /// The line of the first enum entry (the class's line for a class without entries), which an
     /// enum's static initializer is at.
     pub entry_line: u32,
@@ -1320,12 +1325,56 @@ impl<'s, 'a> Checker<'s, 'a> {
         Ok(elements)
     }
 
+    /// The internal names of a class's argument-less annotations that are source annotation classes without an
+    /// explicit `@Retention`, which is `RUNTIME` (`runtime_annotations`). An annotation that does not resolve, or
+    /// is a library class, is not listed. Derived from kotlinc output (probe `pd2`, fixture `annot15h254c`).
+    fn runtime_class_annotations(&self, modifiers: &kt_parse::ast::Modifiers) -> Vec<String> {
+        let mut names = Vec::new();
+        for annotation in &modifiers.annotations {
+            if annotation.target.is_some() || !annotation.arguments.is_empty() {
+                continue;
+            }
+            let Ok(Type::Class { id, .. }) = self.session.type_of(&annotation.ty, &self.context)
+            else {
+                continue;
+            };
+            let Some(source) = self.session.module.classes.get(&id) else {
+                continue;
+            };
+            let declared = &source.declaration.modifiers;
+            if !declared.has("annotation")
+                || declared
+                    .annotations
+                    .iter()
+                    .any(|annotation| annotation.simple_name() == Some("Retention"))
+            {
+                continue;
+            }
+            names.push(id.internal_name());
+        }
+        names
+    }
+
     fn check_class(&mut self, id: &ClassId) -> Result<usize, String> {
         let Some(class) = self.session.class(id)? else {
             return Ok(0);
         };
         self.check_class_jvm_fields(id, &class)?;
         let declaration: &'a ClassDeclaration = self.session.module.classes[id].declaration;
+        // An annotation class's own `@Target` and `@Retention` are written as meta-annotations with enum
+        // arguments, which are not lowered yet (row 15h254c2): refused rather than written as the default.
+        if declaration.modifiers.has("annotation")
+            && declaration
+                .modifiers
+                .annotations
+                .iter()
+                .any(|annotation| matches!(annotation.simple_name(), Some("Target" | "Retention")))
+        {
+            return Err(format!(
+                "class {}: an annotation class with `@Target` or `@Retention` is not lowered yet (row 15h254c2)",
+                id.internal_name()
+            ));
+        }
         let saved_tower = self.tower.clone();
         let saved_context = self.context.clone();
         let saved_member_delegates = std::mem::take(&mut self.member_local_delegates);
@@ -1590,6 +1639,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 .map_or(declaration.line, |primary| primary.line),
             deprecated: crate::deprecation::deprecated(&declaration.modifiers),
             binary_annotations: binary_class_annotations(&declaration.modifiers),
+            runtime_annotations: self.runtime_class_annotations(&declaration.modifiers),
             enclosing: if self.session.module.local_simple_names.contains_key(id) {
                 self.enclosing.clone()
             } else {
@@ -2231,6 +2281,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             start_line: line,
             constructor_line: line,
             constructor_end_line: line,
+            runtime_annotations: Vec::new(),
             deprecated: Ok(None),
             binary_annotations: Vec::new(),
             enclosing: self.enclosing.clone(),
@@ -3819,9 +3870,11 @@ fn approximate_flexible(ty: Type) -> Type {
 }
 
 /// The class annotations without arguments whose retention is `BINARY`, as internal names. Only the
-/// standard library's `ExposedCopyVisibility` is known; its retention is `BINARY`.
+/// standard library's `ExposedCopyVisibility` and `DslMarker` are known; both retentions are `BINARY`.
 // Kotlin: libraries/stdlib/src/kotlin/annotations/ExposedCopyVisibility.kt (`@Retention(BINARY)`),
 // derived from kotlinc output too (http4k `UriTemplate`: `RuntimeInvisibleAnnotations`).
+// `DslMarker` is derived from kotlinc output only: `@DslMarker annotation class Mark` writes
+// `RuntimeInvisibleAnnotations` `kotlin.DslMarker` on `Mark` (probe `pd1`, row 15h254c).
 fn binary_class_annotations(modifiers: &kt_parse::ast::Modifiers) -> Vec<String> {
     modifiers
         .annotations
@@ -3829,6 +3882,7 @@ fn binary_class_annotations(modifiers: &kt_parse::ast::Modifiers) -> Vec<String>
         .filter(|annotation| annotation.arguments.is_empty() && annotation.target.is_none())
         .filter_map(|annotation| match annotation.simple_name() {
             Some("ExposedCopyVisibility") => Some("kotlin/ExposedCopyVisibility".to_owned()),
+            Some("DslMarker") => Some("kotlin/DslMarker".to_owned()),
             _ => None,
         })
         .collect()

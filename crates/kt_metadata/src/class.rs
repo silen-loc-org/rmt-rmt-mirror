@@ -96,6 +96,9 @@ pub const COMPANION_KIND: i32 = 6 << 6;
 /// The class kind of an interface, in the flags of its class.
 pub const INTERFACE_KIND: i32 = 1 << 6;
 
+/// The class kind of an annotation class, in the flags of its class (`ClassKind.ANNOTATION_CLASS`, 4).
+pub const ANNOTATION_KIND: i32 = 4 << 6;
+
 /// The JVM class flags of an interface without default bodies, which kotlinc writes as the class's
 /// `jvm_class_flags` extension: compiled in JVM default mode, and in compatibility mode.
 pub const INTERFACE_JVM_FLAGS: i32 = 3;
@@ -455,14 +458,22 @@ fn constructor_message(strings: &mut StringTable, constructor: &ConstructorSigna
         let value = value_parameter(strings, parameter, outer);
         message.message(FIELD_CONSTRUCTOR_VALUE_PARAMETER, value);
     }
-    let name = constructor.jvm_name.as_deref().unwrap_or("<init>");
-    let signature = method_signature(strings, name, &constructor.descriptor);
+    // A constructor with no JVM method (an annotation class's, which has no `<init>`, derived from kotlinc
+    // output: `B\u0000` in `Mark`'s `d1`, no `<init>` in `d2`) has no signature.
+    let signature = if constructor.descriptor.is_empty() {
+        None
+    } else {
+        let name = constructor.jvm_name.as_deref().unwrap_or("<init>");
+        Some(method_signature(strings, name, &constructor.descriptor))
+    };
     // The annotations are numbered after the signature, as kotlinc requests them.
     for annotation in &constructor.annotations {
         let value = annotation_message(strings, annotation);
         message.message(FIELD_CONSTRUCTOR_ANNOTATION, value);
     }
-    message.message(FIELD_CONSTRUCTOR_SIGNATURE, signature);
+    if let Some(signature) = signature {
+        message.message(FIELD_CONSTRUCTOR_SIGNATURE, signature);
+    }
     message
 }
 

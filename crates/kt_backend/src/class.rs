@@ -35,6 +35,7 @@ use crate::data;
 
 use crate::data::method;
 
+mod annotation_class;
 mod anonymous_class;
 mod companion_class;
 mod constructor_method;
@@ -44,6 +45,7 @@ mod enum_class;
 mod java_collection_bridges;
 mod lower;
 mod member_extension;
+pub(crate) use annotation_class::*;
 pub use anonymous_class::*;
 pub use companion_class::*;
 pub(crate) use constructor_method::*;

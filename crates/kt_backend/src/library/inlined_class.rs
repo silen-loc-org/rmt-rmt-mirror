@@ -362,6 +362,20 @@ pub(super) fn copy_captured_lambdas<'a>(
                         .as_ref()
                         .map(|(_, enclosing)| enclosing.clone())
                         .or_else(|| code.enclosing_method.clone()),
+                    // Derived from kotlinc output (upstream not fetched). A copy in a lambda's body is enclosed by the method the lambda is in, not by the lambda's own
+                    // method (`V2Kt.g`, not `V2Kt.g$lambda$0`); a top-level property's lambda by `<clinit>`, unlike
+                    // a plain anonymous object there, which is enclosed by the class alone. Derived from kotlinc
+                    // output: probes `pa4` (`Pa4Kt.<clinit>`), `shapes/v2`, `shapes/v3` and `shapes/v4`.
+                    lambda_enclosing: match &code.scope_enclosing {
+                        _ if !code.is_lambda => None,
+                        Some(Some((method, descriptor))) => {
+                            Some((method.clone(), descriptor.clone()))
+                        }
+                        Some(None) if code.class_scope.is_some() => {
+                            Some(("<clinit>".to_owned(), "()V".to_owned()))
+                        }
+                        _ => None,
+                    },
                     // A copy in a static initializer is enclosed by `<clinit>`, whose descriptor is `()V`
                     // (derived from kotlinc output: `Config$special$$inlined$vetoable$1`, probe `c1`).
                     descriptor: match code.initializer_copy.as_ref() {
@@ -1139,13 +1153,15 @@ pub fn inlined_class<'a>(
         source_debug: Some(debug.clone()),
         outer: Some((
             class.owner.clone(),
-            Some((
-                class
-                    .enclosing
-                    .clone()
-                    .unwrap_or_else(|| class.method.clone()),
-                class.descriptor.clone(),
-            )),
+            Some(class.lambda_enclosing.clone().unwrap_or_else(|| {
+                (
+                    class
+                        .enclosing
+                        .clone()
+                        .unwrap_or_else(|| class.method.clone()),
+                    class.descriptor.clone(),
+                )
+            })),
         )),
         inner_classes: vec![kt_asm::tree::InnerClassNode {
             name: class.name.clone(),
