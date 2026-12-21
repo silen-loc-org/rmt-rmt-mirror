@@ -730,6 +730,32 @@ fn branch_leaves<'b, 'a>(branch: &'b kt_front::fir::WhenBranch<'a>) -> Vec<&'b E
     branch.conditions.iter().flat_map(or_leaves).collect()
 }
 
+/// Whether a `Boolean` subject is a branch condition that kotlinc tests by jumps instead of materializing it:
+/// `&&`, `||`, `!`, a comparison, a primitive `==` and a null test. A reference `==` (`Intrinsics.areEqual`) and an
+/// `is` are values (`when_expression`). Derived from kotlinc output (probes a1..a2, b1..b2, c1..c2, d1..d2, e1, e3,
+/// g1..g9, row 15u22b3baa).
+fn is_branch_condition(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::And { .. } | Expr::Or { .. } | Expr::Comparison { .. } => true,
+        Expr::Equality { left, right, .. } => {
+            is_null_constant(left)
+                || is_null_constant(right)
+                || (!is_reference_operand(left) && !is_reference_operand(right))
+        }
+        Expr::Call {
+            function,
+            dispatch: Some(_),
+            args,
+            ..
+        } => {
+            args.is_empty()
+                && function.name == "not"
+                && matches!(&function.owner, Owner::Class(class) if class.internal_name() == "kotlin/Boolean")
+        }
+        _ => false,
+    }
+}
+
 /// The number of constant checks of a `when` (its `or` leaves over all branches).
 fn boolean_check_count(branches: &[kt_front::fir::WhenBranch<'_>]) -> usize {
     branches
@@ -1127,6 +1153,30 @@ pub(super) fn when_expression<'a>(
             .iter()
             .flat_map(|branch| branch.conditions.iter())
             .any(|condition| case_value(condition, *temporary).is_err());
+    // A `Boolean` subject that is a branch condition with only `else` is tested by jumps to the `else` body, which
+    // follows: kotlinc does not materialize it (`iload_0; ifeq 8; iload_1; ifeq 8; iconst_1` for `when (c && d) { else -> 1 }`).
+    // The `when` line keeps an optional `nop` after the jumps (probe h2, a multi-line subject). Derived from kotlinc
+    // output (probes a1, a2, b1, b2, c1, c2, d1, d2, e1, e3, g1, g4, g6, g7, g8, h1, h2, row 15u22b3baa); no upstream path cited.
+    if named_subject.is_none()
+        && boolean_check_count(branches) == 0
+        && descriptor(&value.ty()).is_ok_and(|d| d == "Z")
+        && is_branch_condition(value)
+    {
+        let body = code.new_label();
+        code.line(line);
+        jump(code, facades, value, body, false)?;
+        code.mark(body);
+        code.line(line);
+        code.optional_nop();
+        let else_index = branches
+            .iter()
+            .position(|branch| branch.conditions.is_empty());
+        when_fallback(
+            code, facades, branches, else_index, result, exhaustive, line,
+        )?;
+        code.free_temporaries(saved);
+        return Ok(result.unwrap_or("V").to_owned());
+    }
     let (slot, descriptor) = match &**value {
         _ if this_slot.is_some() => this_slot.clone().expect("the subject is a this in a slot"),
         // A shared local's slot holds its `Ref` cell, not its value (row 15r44g): read it as an expression.
@@ -1153,12 +1203,16 @@ pub(super) fn when_expression<'a>(
         // materializes it and compares it with the constant, no temporary (derived from kotlinc output, probe
         // `p4`, `g2`: `iload_0; iconst_1; if_icmple; iconst_1; goto; iconst_0; iconst_1; if_icmpne`). Two or more
         // checks store it (see `boolean_when`).
-        // A call with only `else` is evaluated and popped (`boolean_when`, probe b2, row 15u22b3bb).
+        // A call with only `else` is evaluated and popped (`boolean_when`, probe b2, row 15u22b3bb). So is a reference
+        // `==` (`Intrinsics.areEqual`) and an `is` (`instanceof`), which kotlinc does not branch on (probes e2, f1, row 15u22b3baa).
         other
             if named_subject.is_none()
                 && (boolean_check_count(branches) == 1
                     || (boolean_check_count(branches) == 0
-                        && matches!(other, Expr::Call { .. })))
+                        && matches!(
+                            other,
+                            Expr::Call { .. } | Expr::Equality { .. } | Expr::TypeOp { .. }
+                        )))
                 && crate::code::descriptor(&other.ty()).is_ok_and(|d| d == "Z") =>
         {
             expression(code, facades, other)?;

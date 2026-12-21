@@ -1408,11 +1408,12 @@ pub(super) fn anonymous_class<'a>(
             continue;
         }
         let property = &initialized.symbol;
-        // An anonymous object's `@JvmField` property is a field the anonymous path does not write yet (kotlinc,
-        // probe `p5`: a public field and no getter), so it is refused (row 15r44a5g1b1c).
-        if code::is_jvm_field(property) {
+        // A `@JvmField` property of an anonymous object is lowered when it is public (derived from kotlinc output,
+        // probe `q1`: a public field and no getter); other visibilities are refused (child row 15r44a5g1b1c1).
+        let jvm_field = code::is_jvm_field(property);
+        if jvm_field && property.visibility != Visibility::Public {
             return Err(format!(
-                "{}: a `@JvmField` property of an anonymous object is not lowered yet (row 15r44a5g1b1c)",
+                "{}: a `@JvmField` property of an anonymous object that is not public is not lowered yet (row 15r44a5g1b1c1)",
                 property.name
             ));
         }
@@ -1425,17 +1426,22 @@ pub(super) fn anonymous_class<'a>(
         }
         if !computed {
             property_fields.push(FieldNode {
-                access: if property.is_var {
-                    op::ACC_PRIVATE
-                } else {
-                    op::ACC_PRIVATE | op::ACC_FINAL
+                access: match (jvm_field, property.is_var) {
+                    (true, true) => op::ACC_PUBLIC,
+                    (true, false) => op::ACC_PUBLIC | op::ACC_FINAL,
+                    (false, true) => op::ACC_PRIVATE,
+                    (false, false) => op::ACC_PRIVATE | op::ACC_FINAL,
                 },
                 name: property.name.clone(),
                 descriptor: descriptor.clone(),
                 signature: generic_property_signature(&property.ty, &enclosing_scope, facades)?,
                 constant: None::<Constant>,
                 visible_annotations: Vec::new(),
-                invisible_annotations: Vec::new(),
+                invisible_annotations: if jvm_field {
+                    vec![crate::facade::annotation("Lkotlin/jvm/JvmField;")]
+                } else {
+                    Vec::new()
+                },
             });
         }
         let private = property.visibility == Visibility::Private;
@@ -1560,6 +1566,27 @@ pub(super) fn anonymous_class<'a>(
         {
             signature.flags |= MUST_USE_PROPERTY;
         }
+        // A `@JvmField` property has no accessors: its metadata names none, writes its accessor flags (public `6`)
+        // and `hasAnnotations` in its flags, and the `JvmField` backing annotation (derived from kotlinc output, probe
+        // `q1`, as `class/lower.rs` writes a named class's).
+        if jvm_field && let Some(signature) = property_signatures.last_mut() {
+            signature.explicit_accessor_flags = true;
+            signature.getter_flags = visibility_bits(property.visibility) << 1;
+            if property.is_var {
+                signature.setter_flags = visibility_bits(property.visibility) << 1;
+            }
+            signature.flags = (if signature.flags == 0 {
+                518
+            } else {
+                signature.flags
+            }) | 1;
+            signature.backing_field_annotations =
+                vec![kt_metadata::MetaAnnotation::new("kotlin/jvm/JvmField")];
+            signature.getter_name = String::new();
+            signature.getter_descriptor = String::new();
+            signature.setter_name = String::new();
+            signature.setter_descriptor = String::new();
+        }
     }
     // The delegates of `I by expr` are private fields, set by the constructor (`$$delegate_N`).
     let mut delegate_inits: Vec<(String, String, &kt_front::check::CheckedDelegate<'a>)> =
@@ -1624,8 +1651,10 @@ pub(super) fn anonymous_class<'a>(
     )?;
     let mut methods = vec![constructor];
     for initialized in &checked.property_initializers {
+        // A `@JvmField` property has no getter or setter method (derived from kotlinc output, probe `q1`).
         if initialized.symbol.visibility == Visibility::Private
             || (initialized.initializer.is_none() && initialized.getter.is_none())
+            || code::is_jvm_field(&initialized.symbol)
         {
             continue;
         }
@@ -1919,7 +1948,10 @@ pub(super) fn anonymous_class<'a>(
         field_nodes
             .into_iter()
             .map(|mut field| {
-                field.invisible_annotations.clear();
+                // A `@JvmField` field keeps its `JvmField` annotation (derived from kotlinc output, probe `q1`).
+                field
+                    .invisible_annotations
+                    .retain(|annotation| annotation.descriptor == "Lkotlin/jvm/JvmField;");
                 field
             })
             .collect()

@@ -1665,9 +1665,14 @@ pub(super) fn statement_after<'a>(
         ) if value_statement_if(ty, then, otherwise) => {
             code.line(*line);
             code.value_statement_block = matches!(expr, Expr::If { then, .. } if matches!(then.as_ref(), Expr::Block { .. }));
+            let start = code.insns().len();
             let pushed = expression(code, facades, expr);
             code.value_statement_block = false;
-            discard(code, &pushed?);
+            let pushed = pushed?;
+            // The join's pop goes when kotlinc's pop-backward propagation removes it (`pop_backward.rs`).
+            if !join_pop_backward(code, start, &pushed, then, otherwise) {
+                discard(code, &pushed);
+            }
             Ok(())
         }
         Statement::Expr(Expr::If {

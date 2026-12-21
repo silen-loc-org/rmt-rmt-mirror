@@ -1084,7 +1084,7 @@ impl<'a> Code<'a> {
     /// kotlinc's pop-backward propagation for a discarded safe call of `Unit` value
     /// (`getstatic Unit.INSTANCE; goto end; null: pop; aconst_null; end: pop`): the `Unit` push goes,
     /// the null path's `aconst_null` becomes a `nop`, and the value's `pop` goes.
-    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/PopBackwardPropagationTransformer.kt:transform
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/PopBackwardPropagationTransformer.kt:transform
     pub fn drop_safe_unit_value(&mut self) -> bool {
         let real: Vec<usize> = self
             .insns
@@ -1150,6 +1150,24 @@ impl<'a> Code<'a> {
 
     pub fn restore_end_labels(&mut self, labels: Vec<Insn>) {
         self.insns.extend(labels);
+    }
+
+    /// Replaces the one-word pure push (a constant or a load, `pure_push`) that ends the code with a `nop`: the
+    /// pop-backward propagation of a discarded value, where the push and its pop become `nop`s and one stays.
+    /// Whether there was one.
+    pub fn nop_last_pure_constant(&mut self) -> bool {
+        let Some(at) = self
+            .insns
+            .iter()
+            .rposition(|insn| !matches!(insn, Insn::Label(_)))
+        else {
+            return false;
+        };
+        if pure_push(&self.insns[at]) {
+            self.insns[at] = Insn::Op(op::NOP);
+            return true;
+        }
+        false
     }
 
     pub fn drop_last_unit_push(&mut self) -> bool {

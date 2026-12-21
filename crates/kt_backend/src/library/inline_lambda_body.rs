@@ -1563,7 +1563,7 @@ pub(super) fn inline_lambda_body<'a>(
             "V" => code.last_real_is_pop(),
             // The `Unit` object a body ends with (`{ }`) is not pushed and popped: kotlinc's
             // pop-backward propagation drops the pair.
-            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/PopBackwardPropagationTransformer.kt:transform
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/PopBackwardPropagationTransformer.kt:transform
             "Lkotlin/Unit;" if code.drop_last_unit_push() => {
                 dropped_unit = true;
                 true
@@ -1572,6 +1572,10 @@ pub(super) fn inline_lambda_body<'a>(
                 code.op(op::POP2);
                 true
             }
+            // A discarded constant that ends the body (`"x".also { null }`, `{ 5 }`) is pushed and popped by kotlinc,
+            // and its pop-backward propagation makes the push a `nop` (derived from kotlinc output, probe `a6`).
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/PopBackwardPropagationTransformer.kt:combineWithPop
+            _ if code.nop_last_pure_constant() => true,
             _ => {
                 code.op(op::POP);
                 true

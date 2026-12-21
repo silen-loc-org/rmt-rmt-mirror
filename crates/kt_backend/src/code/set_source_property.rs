@@ -2044,6 +2044,7 @@ pub(super) fn set_source_property<'a>(
     {
         object_field_receiver(code, facades, symbol, receiver)?;
         let pushed = expression(code, facades, value)?;
+        let pushed = box_for_field(code, pushed, &descriptor);
         checkcast_parameter(code, value, &pushed, &symbol.ty)?;
         code.insn(Insn::Field(
             op::PUTSTATIC,
@@ -2080,6 +2081,7 @@ pub(super) fn set_source_property<'a>(
             load_setter_receiver(code, facades, receiver, owner)?;
         }
         let pushed = expression(code, facades, value)?;
+        let pushed = box_for_field(code, pushed, &descriptor);
         checkcast_parameter(code, value, &pushed, &symbol.ty)?;
         mark_store_line(code, value, line);
         code.insn(Insn::Field(
@@ -2126,6 +2128,7 @@ pub(super) fn set_source_property<'a>(
             );
         }
         let pushed = expression(code, facades, value)?;
+        let pushed = box_for_field(code, pushed, &descriptor);
         checkcast_parameter(code, value, &pushed, &symbol.ty)?;
         if direct {
             code.insn(Insn::Field(
@@ -2191,4 +2194,15 @@ pub(super) fn set_source_property<'a>(
         interface,
     ));
     Ok(())
+}
+
+/// A primitive stored into a reference-typed field (`c.x = 5` of a `@JvmField var x: Int?`) is boxed first, as the
+/// setter path does: kotlinc writes `iconst_5; invokestatic Integer.valueOf; putfield x` (derived from kotlinc output,
+/// probe `p7` of row 15r44a5g1b1b2). A primitive left on the stack would fail verification.
+fn box_for_field(code: &mut Code<'_>, pushed: String, descriptor: &str) -> String {
+    if !pushed.starts_with('L') && !pushed.starts_with('[') && descriptor.starts_with('L') {
+        crate::lambda::box_value(code, &pushed)
+    } else {
+        pushed
+    }
 }

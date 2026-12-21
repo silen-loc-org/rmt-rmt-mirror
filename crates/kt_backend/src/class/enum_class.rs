@@ -1372,9 +1372,11 @@ pub(super) fn enum_class<'a>(
             .iter()
             .any(|nested| Some(nested) != companion_simple_name(symbol).as_ref())
         || symbol.is_inner
-        // An enum's `@JvmField` property is a field the enum path does not write yet (kotlinc, probe `p2`: a
-        // public field and no getter), so the enum is refused (row 15r44a5g1b1b).
-        || symbol.properties.iter().any(|property| code::is_jvm_field(property))
+        // A constructor `var` with `@JvmField` is not lowered yet (its field's finality is not derived from kotlinc),
+        // so the enum is refused (child row 15r44a5g1b1b1). A constructor `val` and a body property are lowered.
+        || symbol.properties.iter().any(|property| {
+            property.constructor_parameter.is_some() && property.is_var && code::is_jvm_field(property)
+        })
         || symbol.properties.iter().any(|property| {
             property.name != "entries"
                 && match property.constructor_parameter {
@@ -1451,16 +1453,27 @@ pub(super) fn enum_class<'a>(
         .filter(|property| property.constructor_parameter.is_some())
     {
         let descriptor = code::descriptor(&property.ty)?;
+        // A `@JvmField` constructor `val` is a public (or protected) final field with the `JvmField` annotation before
+        // the nullability one (derived from kotlinc output, probe `p2`: `public final int code`).
+        let jvm_field = code::is_jvm_field(property);
+        let access = if !jvm_field {
+            op::ACC_PRIVATE
+        } else if property.visibility == Visibility::Protected {
+            op::ACC_PROTECTED
+        } else {
+            op::ACC_PUBLIC
+        };
         fields.push(FieldNode {
-            access: op::ACC_PRIVATE | op::ACC_FINAL,
+            access: access | op::ACC_FINAL,
             name: property.name.clone(),
             descriptor,
             signature: generic_property_signature(&property.ty, &[], facades)?,
             constant: None::<Constant>,
             visible_annotations: Vec::new(),
-            invisible_annotations: nullability(&property.ty)
-                .map(annotation)
+            invisible_annotations: jvm_field
+                .then(|| annotation("Lkotlin/jvm/JvmField;"))
                 .into_iter()
+                .chain(nullability(&property.ty).map(annotation))
                 .collect(),
         });
     }
@@ -1474,16 +1487,27 @@ pub(super) fn enum_class<'a>(
         if !has_enum_body_field(checked, property) {
             continue;
         }
+        // A `@JvmField` body property's field is public (or protected) with the `JvmField` annotation before the
+        // nullability one (derived from kotlinc output, probe `p2`: `public int tag`).
+        let jvm_field = code::is_jvm_field(property);
+        let access = if !jvm_field {
+            op::ACC_PRIVATE
+        } else if property.visibility == Visibility::Protected {
+            op::ACC_PROTECTED
+        } else {
+            op::ACC_PUBLIC
+        };
         fields.push(FieldNode {
-            access: op::ACC_PRIVATE | if property.is_var { 0 } else { op::ACC_FINAL },
+            access: access | if property.is_var { 0 } else { op::ACC_FINAL },
             name: property.name.clone(),
             descriptor: code::descriptor(&property.ty)?,
             signature: generic_property_signature(&property.ty, &[], facades)?,
             constant: None::<Constant>,
             visible_annotations: Vec::new(),
-            invisible_annotations: nullability(&property.ty)
-                .map(annotation)
+            invisible_annotations: jvm_field
+                .then(|| annotation("Lkotlin/jvm/JvmField;"))
                 .into_iter()
+                .chain(nullability(&property.ty).map(annotation))
                 .collect(),
         });
     }
@@ -1566,6 +1590,7 @@ pub(super) fn enum_class<'a>(
         .iter()
         .filter(|property| property.constructor_parameter.is_some())
         .filter(|property| property.visibility != Visibility::Private)
+        .filter(|property| !code::is_jvm_field(property))
     {
         let descriptor = code::descriptor(&property.ty)?;
         let mut getter = getter_method(
@@ -1591,6 +1616,8 @@ pub(super) fn enum_class<'a>(
         .properties
         .iter()
         .filter(|p| is_enum_body_property(p))
+        // A `@JvmField` body property has no accessors (derived from kotlinc output, probe `p2`).
+        .filter(|p| !code::is_jvm_field(p))
     {
         let descriptor = code::descriptor(&property.ty)?;
         let line = property_line(property, checked);
@@ -1730,6 +1757,7 @@ pub(super) fn enum_class<'a>(
     {
         let descriptor = code::descriptor(&property.ty)?;
         let private_prop = property.visibility == Visibility::Private;
+        let jvm_field = code::is_jvm_field(property);
         enum_property_signatures.push(PropertySignature {
             enum_constructor: true,
             declared: property
@@ -1740,14 +1768,28 @@ pub(super) fn enum_class<'a>(
                 .map_or(0, |declaration| declaration.order),
             has_field: true,
             field_name: None,
-            explicit_accessor_flags: false,
+            // A `@JvmField` property has no getter: it writes its accessor flags (its visibility) and `hasAnnotations`
+            // in its flags (derived from kotlinc output, probe `p2`).
+            explicit_accessor_flags: jvm_field,
             setter_flags: 0,
             setter_parameter: None,
-            getter_flags: 0,
+            getter_flags: if jvm_field {
+                visibility_bits(property.visibility) << 1
+            } else {
+                0
+            },
             arguments: code::type_argument_refs(&[], &[], &property.ty)?,
             type_parameter: None,
             field_descriptor: None,
-            flags: if private_prop { 514 } else { 0 },
+            // The visibility of a `@JvmField` property is in its flags (`512`, `visibility_bits << 1`, `hasAnnotations`):
+            // public `519`, protected `517` (derived from kotlinc output, probes `p2`, `p3`).
+            flags: if jvm_field {
+                512 | (visibility_bits(property.visibility) << 1) | 1
+            } else if private_prop {
+                514
+            } else {
+                0
+            },
             enhanced: property.ty.is_enhanced(),
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,
@@ -1755,14 +1797,19 @@ pub(super) fn enum_class<'a>(
             alias: code::type_alias_ref(&[], &[], &property.ty)?,
             extension: property.ty.is_extension_function(),
             flexible: None,
-            backing_field_annotations: Vec::new(),
+            // A `@JvmField` property's field carries the annotation in its metadata (probe `p2`, field 34).
+            backing_field_annotations: if jvm_field {
+                vec![kt_metadata::MetaAnnotation::new("kotlin/jvm/JvmField")]
+            } else {
+                Vec::new()
+            },
             jvm_flags: 0,
-            getter_name: if private_prop {
+            getter_name: if private_prop || jvm_field {
                 String::new()
             } else {
                 crate::mangle::getter_name(&property.name, &property.ty)
             },
-            getter_descriptor: if private_prop {
+            getter_descriptor: if private_prop || jvm_field {
                 String::new()
             } else {
                 format!("(){descriptor}")
@@ -1982,6 +2029,25 @@ pub(super) fn enum_body_property_signature(
     let custom_getter = property
         .declaration
         .is_some_and(|declaration| declaration.getter.is_some());
+    // A `@JvmField` property has no accessors: its metadata names none, writes its accessor flags (its visibility)
+    // and `hasAnnotations` in its flags (derived from kotlinc output, probe `p2`, as `lower.rs` does for classes).
+    let jvm_field = code::is_jvm_field(property);
+    let accessor_visibility = visibility_bits(property.visibility) << 1;
+    // A `@JvmField` property's flags carry its visibility (`512 | accessor_visibility`) instead of public's `518`.
+    let visibility_flags = if jvm_field {
+        512 | accessor_visibility
+    } else {
+        518
+    };
+    let flags = if property.is_var {
+        visibility_flags | IS_VAR_BIT | HAS_SETTER_BIT
+    } else if has_constant {
+        HAS_CONSTANT_BIT | visibility_flags
+    } else if jvm_field {
+        visibility_flags
+    } else {
+        0
+    };
     Ok(PropertySignature {
         enum_constructor: false,
         declared: property
@@ -1992,10 +2058,16 @@ pub(super) fn enum_body_property_signature(
             .map_or(0, |declaration| declaration.order),
         has_field,
         field_name: None,
-        explicit_accessor_flags: false,
-        setter_flags: code::setter_flags(property),
+        explicit_accessor_flags: jvm_field,
+        setter_flags: if jvm_field && property.is_var {
+            accessor_visibility
+        } else {
+            code::setter_flags(property)
+        },
         setter_parameter: code::setter_parameter_name(property),
-        getter_flags: if custom_getter {
+        getter_flags: if jvm_field {
+            accessor_visibility
+        } else if custom_getter {
             0x40 | (visibility_bits(property.visibility) << 1)
         } else {
             0
@@ -2003,13 +2075,7 @@ pub(super) fn enum_body_property_signature(
         arguments: code::type_argument_refs(&[], &[], &property.ty)?,
         type_parameter: None,
         field_descriptor: None,
-        flags: if property.is_var {
-            518 | IS_VAR_BIT | HAS_SETTER_BIT
-        } else if has_constant {
-            HAS_CONSTANT_BIT | 518
-        } else {
-            0
-        },
+        flags: if jvm_field { flags | 1 } else { flags },
         enhanced: property.ty.is_enhanced(),
         name: property.name.clone(),
         class_name: code::metadata_class(&property.ty)?,
@@ -2017,16 +2083,28 @@ pub(super) fn enum_body_property_signature(
         alias: code::type_alias_ref(&[], &[], &property.ty)?,
         extension: property.ty.is_extension_function(),
         flexible: code::flexible_type_ref(&[], &[], &property.ty)?,
-        backing_field_annotations: Vec::new(),
+        backing_field_annotations: if jvm_field {
+            vec![kt_metadata::MetaAnnotation::new("kotlin/jvm/JvmField")]
+        } else {
+            Vec::new()
+        },
         jvm_flags: 0,
-        getter_name: crate::mangle::getter_name(&property.name, &property.ty),
-        getter_descriptor: format!("(){descriptor}"),
-        setter_name: if property.is_var {
+        getter_name: if jvm_field {
+            String::new()
+        } else {
+            crate::mangle::getter_name(&property.name, &property.ty)
+        },
+        getter_descriptor: if jvm_field {
+            String::new()
+        } else {
+            format!("(){descriptor}")
+        },
+        setter_name: if property.is_var && !jvm_field {
             crate::code::setter_name(&property.name)
         } else {
             String::new()
         },
-        setter_descriptor: if property.is_var {
+        setter_descriptor: if property.is_var && !jvm_field {
             format!("({descriptor})V")
         } else {
             String::new()

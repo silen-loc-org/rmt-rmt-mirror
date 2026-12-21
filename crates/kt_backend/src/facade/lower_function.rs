@@ -1502,7 +1502,7 @@ pub fn lower_function<'a>(
                 // A void body whose value is an inline call's `Unit` (`= with(s) { call() }`): the `Unit` push
                 // goes, and two `nop`s stay, the first on the closing line of the call, the second on its
                 // own line, then the `return` on the closing line (derived from kotlinc output).
-                // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/PopBackwardPropagationTransformer.kt:transform
+                // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/PopBackwardPropagationTransformer.kt:transform
                 if (pushed == "Lkotlin/Unit;" || pushed == "V")
                     && matches!(expression, Expr::Call { function, .. } if function.flags.inline)
                     && code.drop_last_unit_push()

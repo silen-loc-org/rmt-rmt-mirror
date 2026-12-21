@@ -639,7 +639,15 @@ pub(super) fn safe_access_link<'a>(
         // marks the line again, which kotlinc forgot after inlining: the `!= null` of the folded
         // condition is at the link's offsets (derived from kotlinc output, `ResponseCacheExtKt`).
         // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmSafeCallChainFoldingLowering.kt:irValNotNull
-        if chained && access_line != 0 && code.line_reset_at == Some(code.line_count()) {
+        // A plain access (a non-inline call or a property) after an inline receiver's expansion is marked here too,
+        // before the `dup`: kotlinc's mark is the access's line, not the null path's (derived from kotlinc output,
+        // probe `c` of row 15u35d2ab: `counts.maxByOrNull { it.value }?.key` writes `line 5: 167` at the `dup`).
+        let plain_access_mark =
+            !chained && !matches!(&plain, Expr::Call { function, .. } if function.flags.inline);
+        if (chained || plain_access_mark)
+            && access_line != 0
+            && code.line_reset_at == Some(code.line_count())
+        {
             let mapped = code.map_line(access_line);
             code.line_mark(mapped);
         }
