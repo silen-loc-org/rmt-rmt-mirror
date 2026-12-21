@@ -215,6 +215,8 @@ const LIFTED_FUNCTIONS: &[&str] = &[
     "filter",
     "any",
     "find",
+    "first",
+    "last",
     "firstOrNull",
     "forEach",
     "filterIsInstance",

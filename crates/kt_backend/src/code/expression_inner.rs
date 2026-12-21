@@ -1518,6 +1518,20 @@ pub(super) fn expression_value<'a>(
         _ => None,
     };
     code.erased_result = erased_here;
+    // An inline `first { }` / `last { }` of a nullable value class element returns the erased element: it is cast to the
+    // class and unboxed null-safely, as kotlinc does (`checkcast Email; dup; ifnull; unbox-impl; goto; pop; aconst_null`;
+    // derived from kotlinc output, probe p11 of row 15u39e10i). The expansion takes the class (`nullable_value_result`).
+    if let Expr::Call { function, .. } = expr
+        && function.flags.inline
+        && matches!(function.name.as_str(), "first" | "last")
+        && let Type::Class {
+            id, nullable: true, ..
+        } = expr.ty()
+        && is_module_value_class(&expr.ty())
+        && value_class_underlying(&id).is_some_and(|underlying| underlying.starts_with('L'))
+    {
+        code.nullable_value_result = Some(id.internal_name());
+    }
     code.erased_println_result = code.println_call == std::ptr::from_ref(expr) as usize;
     let erased_result = code.erased_result;
     code.call_discarded =
@@ -5579,12 +5593,15 @@ pub(super) fn expression_inner<'a>(
         // A property of a platform value class over a primitive (the `it` of `counts.keys.sortedBy { it.raw }`) is read
         // after its null check on the box: `load; box-impl; checkNotNull; load` (derived from kotlinc output, fixture
         // `valsel15u43c1`, `Comparator.compare` of the copy).
+        // Only the underlying property (`raw`) is this read: a getter of the class (`domain`) is a call of its `-impl`
+        // (the arm of the value class getter below, which checks the local first too).
         Expr::GetProperty {
-            property: kt_front::fir::PropertyTarget::Property(_),
+            property: kt_front::fir::PropertyTarget::Property(property),
             dispatch: Some(receiver),
             extension: None,
             ..
-        } if matches!(receiver.as_ref(), Expr::GetLocal { id, .. } if code.platform_value_locals.contains(id)) => {
+        } if property.constructor_parameter.is_some()
+            && matches!(receiver.as_ref(), Expr::GetLocal { id, .. } if code.platform_value_locals.contains(id)) => {
             let Expr::GetLocal { id, .. } = receiver.as_ref() else {
                 return Err("a platform value class read is not a local".to_owned());
             };
@@ -5992,6 +6009,7 @@ pub(super) fn expression_inner<'a>(
         {
             let underlying = value_class_underlying(class)
                 .ok_or_else(|| format!("{}: the underlying type is unknown", property.name))?;
+            super::println::platform_value_check(code, receiver)?;
             let pushed = expression_value_receiver(code, facades, receiver)?;
             // A nullable `kotlin.Result` receiver is its box, which the static getter does not take: unboxed first
             // (`n?.isSuccess`, `n.isFailure` after `n != null`; row 15u39c1a).

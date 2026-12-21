@@ -166,6 +166,44 @@ pub(crate) fn unsigned_division(expr: &Expr<'_>) -> bool {
 /// A member of a value class called on its value: the member is a static method of the class, named
 /// after the function, which takes the underlying value of the receiver, then the parameters, as
 /// kotlinc calls it (`Duration.compareTo-LRDsOJo(JJ)I`).
+/// A platform value class local (the `it` of a lambda over `HashMap.values`, `Code::platform_value_locals`) is checked
+/// before a member of its class is read or called: `load; box-impl; Intrinsics.checkNotNull`, then the receiver is
+/// loaded again. Derived from kotlinc output, probe p5 of row 15u39e10i (`byId.values.map { it.domain }`: the check,
+/// then `aload; getDomain-impl(String)`).
+pub(super) fn platform_value_check(code: &mut Code<'_>, receiver: &Expr<'_>) -> Result<(), String> {
+    let Expr::GetLocal { id, .. } = receiver else {
+        return Ok(());
+    };
+    if !code.platform_value_locals.contains(id) {
+        return Ok(());
+    }
+    let id = *id;
+    let class_type = receiver.ty();
+    let Type::Class { id: class, .. } = &class_type else {
+        return Ok(());
+    };
+    let Some(underlying) = value_class_underlying(class) else {
+        return Ok(());
+    };
+    let class_name = class.internal_name();
+    super::array_constructor::load_local(code, id)?;
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        class_name.clone(),
+        "box-impl".to_owned(),
+        format!("({underlying})L{class_name};"),
+        false,
+    ));
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        "kotlin/jvm/internal/Intrinsics".to_owned(),
+        "checkNotNull".to_owned(),
+        "(Ljava/lang/Object;)V".to_owned(),
+        false,
+    ));
+    Ok(())
+}
+
 pub(super) fn call_value_member<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -330,6 +368,7 @@ pub(super) fn call_value_member<'a>(
             function.name
         )
     })?;
+    platform_value_check(code, receiver)?;
     let pushed = expression(code, facades, receiver)?;
     // `kotlin.Result` is a value class over `Object` and is not a wrapper object: its value is the
     // underlying `Object` itself, so there is no `unbox-impl` to call (an `invokevirtual` on the

@@ -170,7 +170,8 @@ pub(super) fn platform_keys_receiver(receiver: Option<&Expr<'_>>) -> bool {
             dispatch: Some(map),
             ..
         }) => {
-            symbol.name == "keys"
+            // `values` of a Java map is a platform collection too (`HashMap.values`, row 15u39e10i: `byId.values.map { it.domain }`).
+            (symbol.name == "keys" || symbol.name == "values")
                 && matches!(map.ty(), Type::Class { id, .. } if id.package.starts_with("java.util"))
         }
         Some(Expr::Call {

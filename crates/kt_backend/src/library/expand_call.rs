@@ -196,6 +196,19 @@ pub fn expand<'a>(
                 if matches!(id.internal_name().as_str(),
                     "kotlin/collections/List" | "kotlin/collections/MutableList" | "kotlin/collections/Iterable" | "kotlin/Array"))
         });
+        // `first { }` / `last { }` over a platform collection (`HashMap.values`) of a nullable value class is not lowered
+        // (row 15u39e10i15): its check and null-safe unbox are not written yet.
+        if mentions_any
+            && matches!(function.name.as_str(), "first" | "last")
+            && platform_keys_receiver(receiver)
+            && matches!(receiver.map(Expr::ty), Some(Type::Class { args, .. })
+                if matches!(args.as_slice(), [kt_front::types::TypeArg::Type(_, Type::Class { nullable: true, .. })]))
+        {
+            return Err(format!(
+                "{}: a nullable value class element of a platform collection is not lowered yet (row 15u39e10i15)",
+                function.name
+            ));
+        }
         if mentions_any && function.name == "filterIsInstance" && !lowered_receiver {
             return Err(
                 "filterIsInstance: over a Set or Collection receiver of a value class of the module is not lowered yet (row 15u39e10i6)"
@@ -319,6 +332,34 @@ pub(super) fn unboxed_result_class(
     }
 }
 
+/// The value class of the module that an inline `first { }` returns over a receiver of one element type (`List<Email>`):
+/// the erased element is cast to the class and unboxed at the return, as kotlinc does (`checkcast Email; unbox-impl;
+/// areturn`; derived from kotlinc output, probe p6 of row 15u39e10i). A reference underlying only.
+fn inline_element_result_class(
+    function: &FunctionSymbol<'_>,
+    receiver: Option<&Expr<'_>>,
+) -> Option<(String, String)> {
+    if !matches!(function.name.as_str(), "first" | "last") || !function.flags.inline {
+        return None;
+    }
+    let Type::Class { args, .. } = receiver?.ty() else {
+        return None;
+    };
+    let [kt_front::types::TypeArg::Type(_, element)] = args.as_slice() else {
+        return None;
+    };
+    match element {
+        Type::Class {
+            id: class,
+            nullable: false,
+            ..
+        } if code::is_module_value_class(element) => code::value_class_underlying(class)
+            .filter(|underlying| underlying.starts_with('L'))
+            .map(|underlying| (class.internal_name(), underlying)),
+        _ => None,
+    }
+}
+
 /// Whether a lambda returns a value class of the module over a primitive (`{ acc, q -> Qty(..) }` of `fold`).
 pub(super) fn lambda_returns_primitive_value_class(lambda: &Lambda<'_>) -> bool {
     lambda::function_types(&lambda.ty).is_ok_and(|(_, ret)| code::is_primitive_value_class(&ret))
@@ -356,6 +397,8 @@ pub(super) fn lifted_position(ty: &Type) -> bool {
                     | "kotlin/collections/MutableList"
                     | "kotlin/collections/Iterable"
                     | "kotlin/collections/Collection"
+                    // `HashMap.values` is a `MutableCollection` (row 15u39e10i): the same inline loops as a `Collection`.
+                    | "kotlin/collections/MutableCollection"
                     | "kotlin/collections/Set"
                     | "kotlin/collections/MutableSet"
                     | "kotlin/Array"
@@ -503,7 +546,8 @@ pub(super) fn expand_call<'a>(
 ) -> Result<String, String> {
     let expected = code.call_result.take();
     let nullable_value_result = code.nullable_value_result.take();
-    let unboxed_result = unboxed_result_class(receiver, function.name.as_str());
+    let unboxed_result = unboxed_result_class(receiver, function.name.as_str())
+        .or_else(|| inline_element_result_class(function, receiver));
     let fold_function_value = fold_of_function_value(function, args);
     let erased_argument = std::mem::take(&mut code.erased_inline_argument);
     let erased_result = std::mem::take(&mut code.erased_result);
@@ -3300,6 +3344,8 @@ pub(super) fn expand_call<'a>(
         .filter(|_| (generic_result && !erased_result) || array_result)
         .map(str::to_owned);
     let erased_line = generic_result && erased_result && !erased_println;
+    // The result of a `first`/`last` over a platform element was checked before its cast, under its line (see below).
+    let mut platform_result_checked = false;
     let mut value_dropped = false;
     // A discarded call's value that is dropped by its expansion (`discarded_result`): nothing is left to cast.
     let mut discarded_generic = false;
@@ -5101,7 +5147,29 @@ pub(super) fn expand_call<'a>(
         (&unboxed_result, &receiver_cast, result_cast_used)
     {
         // The erased value is cast to the class and unboxed (`checkcast Email; unbox-impl`, derived from kotlinc
-        // output, probe `p1` of row 15u39e10i9c).
+        // output, probe `p1` of row 15u39e10i9c). A platform element (`HashMap.values`) is checked under the call's
+        // name first: `dup; ldc "first(...)"; checkNotNullExpressionValue` (derived from kotlinc output, probe p2 of
+        // row 15u39e10i, `firstValues`).
+        if platform_keys_receiver(receiver) && matches!(function.name.as_str(), "first" | "last") {
+            // kotlinc's line of the result is marked before this check, and not again after the cast (`line 26: 97`,
+            // the `dup`, in probe p2 / fixture vclib15u39e10i3 `valuesFirst`).
+            if !code.inside_condition {
+                code.line(call_line);
+            }
+            platform_result_checked = true;
+            code.op(op::DUP);
+            code.insn(Insn::Ldc(Constant::String(format!(
+                "{}(...)",
+                function.name
+            ))));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullExpressionValue".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
         code.insn(Insn::Type(op::CHECKCAST, class.clone()));
         code.insn(Insn::Method(
             op::INVOKEVIRTUAL,
@@ -5142,6 +5210,7 @@ pub(super) fn expand_call<'a>(
     code.line_reset_at = (!initializer_line
         && !line_before_cast
         && !cast_line_only
+        && !platform_result_checked
         && !(value_line_marked && stored_expansion && lambda_invokes.is_empty()))
     .then(|| code.line_count());
     let stored_unit_pushed = std::mem::take(&mut code.stored_unit_pushed);
@@ -5184,6 +5253,8 @@ pub(super) fn expand_call<'a>(
             // statement's line follows it; the call's line is not written again (derived from kotlinc output,
             // probes `p1`, sweep `a12`: `line 31: 31`, `nop`, `line 11: 32`; the nop's upstream origin not traced).
             code.nop_keeping_scopes(closed_before);
+        } else if platform_result_checked {
+            // The line was marked before the result's check and cast (above): no mark after them.
         } else if unboxed_by_caller
             && initializer_expansion
             && !code.inside_condition
