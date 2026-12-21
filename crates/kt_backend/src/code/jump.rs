@@ -985,6 +985,14 @@ pub(super) fn if_statement<'a>(
     // A discarded `if` with `else` whose branches are inline calls of a lambda ending in an increment (`run { x++ }`): lowered
     // as a discarded `when` branch is (`when_inline_increment`), and the then-branch's call is on the compare's line
     // (`when_then_increment`). Derived from kotlinc output, probe `ifrun15r44c5` (row 15r44c5).
+    if let Some(otherwise) = otherwise
+        && (inline_lambda_prefix_element(then) || inline_lambda_prefix_element(otherwise))
+    {
+        return Err(format!(
+            "line {}: a prefix element increment as the result of an inlined lambda in an `if` with `else` is not lowered yet (row 15u36a3a)",
+            then.line()
+        ));
+    }
     code.when_inline_increment = inline_lambda_increment(then);
     code.when_then_increment = inline_lambda_increment(then);
     branch(code, facades, then)?;
@@ -1514,6 +1522,29 @@ pub(super) fn inline_lambda_increment(expr: &Expr<'_>) -> bool {
     matches!(expr, Expr::Call { args, .. } if args.iter().any(|argument| matches!(argument,
         Argument::Value(Expr::Lambda(lambda)) if matches!(lambda.body.as_ref(),
             Expr::Block { statements, .. } if matches!(statements.last(), Some(Statement::Expr(Expr::IncDec { .. })))))))
+}
+
+/// Whether an expression is a call with an inlined lambda whose last statement is a prefix element increment
+/// (`run { ++a[0] }`). Such a branch leaves its `Int` value, which kotlinc pops once at the join of its `if` or `when`
+/// (`if (c) run { ++a[0] } else run { --a[0] }`: `iaload; goto end; ...; end: pop`), where rmt pops each branch. Refused
+/// there (row 15u36a3a); a branch with no `else` pops where it ends, as kotlinc has it.
+pub(super) fn inline_lambda_prefix_element(expr: &Expr<'_>) -> bool {
+    let Expr::Call { args, .. } = expr else {
+        return false;
+    };
+    args.iter().any(|argument| {
+        let Argument::Value(Expr::Lambda(lambda)) = argument else {
+            return false;
+        };
+        let Expr::Block { statements, .. } = lambda.body.as_ref() else {
+            return false;
+        };
+        matches!(
+            statements.last(),
+            Some(Statement::Expr(Expr::IncDec { prefix: true, target, .. }))
+                if matches!(&**target, Expr::Call { function, .. } if function.name == "get")
+        )
+    })
 }
 
 /// Drops a value that nothing uses: `pop`, or `pop2` for a long or double.

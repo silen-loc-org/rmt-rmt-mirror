@@ -219,11 +219,27 @@ pub(super) fn lambda_body_value<'a>(
             // of a local there is lowered as a statement, and no value is loaded (derived from kotlinc output, row 15r44c).
             // The last `x++` of an `also` block is one too, whatever the call's value is (`also_block`): kotlinc
             // writes `Unit` there (derived from kotlinc output, probe `p1`, row 15u48baab).
-            let discarded_tail = code.lambda_discarded && matches!(value, Expr::IncDec { .. });
+            // An element increment (`a[i]++`, `++a[i]`) as such a tail: the prefix of a lambda with a value (`run { ++a[0] }`)
+            // is a value that the call's statement pops at the join (`if (c) run { ++a[0] }` is `iaload; pop` once, no
+            // `nop`), and the postfix of a `Unit` lambda with a `J` or `D` element is a statement, as an `Int` element is
+            // (`also { it[0]++ }`: no load after the store). Derived from kotlinc output (`-Xno-optimize` and the default),
+            // fixtures `elemtail15u36a3a` and `elemtail15u36a3b` (rows 15u36a3a, 15u36a3b).
+            let element_tail = matches!(value, Expr::IncDec { target, .. }
+                if matches!(&**target, Expr::Call { function, .. } if function.name == "get"));
+            let prefix_value_tail = element_tail
+                && matches!(value, Expr::IncDec { prefix: true, .. })
+                && !is_unit_result(lambda);
+            let discarded_tail =
+                code.lambda_discarded && matches!(value, Expr::IncDec { .. }) && !prefix_value_tail;
             let also_tail = also_block && matches!(value, Expr::IncDec { .. });
             // A wide last `x++` (`Long`, `Double`) is a value the call discards: it is returned, and the call pops it
             // (`pop2`), with no `nop` after it, as kotlinc has it (derived from kotlinc output, probes `c4l`, `c4dt`, `c4lp`).
+            // A postfix element of a `Unit` lambda is the exception: it is a statement (see above).
+            let unit_postfix_element = element_tail
+                && is_unit_result(lambda)
+                && matches!(value, Expr::IncDec { prefix: false, .. });
             let wide_tail = discarded_tail
+                && !unit_postfix_element
                 && matches!(value, Expr::IncDec { ty, .. } if matches!(crate::code::descriptor(ty).as_deref(), Ok("J" | "D")));
             code::lambda_statements(code, facades, rest)?;
             // The last statement of the body follows an inline call (`it[0] = 0L; it[1] = seed` in `also`): the

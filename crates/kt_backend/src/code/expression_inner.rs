@@ -6797,7 +6797,7 @@ pub(super) fn expression_inner<'a>(
                 return result;
             }
             // `a[i]++` on an `IntArray` or an `Array<Int>` element (row 15u36a).
-            if let Some(result) = increment_element(code, facades, target, function, *prefix, discarded, tail, *line) {
+            if let Some(result) = increment_element(code, facades, target, function, *prefix, discarded, *line) {
                 return result;
             }
             // Other smart-cast targets are not lowered yet (row 15u12a).

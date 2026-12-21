@@ -1815,6 +1815,22 @@ impl<'s, 'a> Checker<'s, 'a> {
         Ok(call)
     }
 
+    /// `operator_call` as a trial: an unresolved call pushes its error and returns an error expression, so the
+    /// diagnostics it added are dropped and `None` is returned. The caller resolves the chosen candidate again.
+    fn trial_operator_call(
+        &mut self,
+        receiver: Expr<'a>,
+        name: &str,
+        arguments: Vec<&'a ast::Expr>,
+        line: u32,
+    ) -> Option<Expr<'a>> {
+        let mark = self.errors.len();
+        let result = self.operator_call(receiver, name, arguments, None, line);
+        let failed = self.errors.len() > mark || result.is_err();
+        self.errors.truncate(mark);
+        if failed { None } else { result.ok() }
+    }
+
     fn prefix(
         &mut self,
         operator: &str,
@@ -3938,6 +3954,36 @@ impl<'s, 'a> Checker<'s, 'a> {
             };
             if (!members.is_empty() && !local_var) || !reassignable {
                 return self.operator_call(target_value, &assign_name, vec![value], None, line);
+            }
+            // A `var` local takes `plusAssign` when `a = a op b` does not resolve or its result is not a subtype of the
+            // variable's type. Both candidates resolving is an ambiguity. Kotlin: compiler/fir/resolve/src/org/jetbrains/
+            // kotlin/fir/resolve/transformers/body/resolve/FirExpressionsResolveTransformer.kt:transformAugmentedAssignment
+            // (`operatorReturnTypeMatches`, `reportAmbiguity`; row 15h241b).
+            if local_var {
+                let plus = self.trial_operator_call(target_value.clone(), name, vec![value], line);
+                let fits = match &plus {
+                    Some(call) => self.session.is_subtype(&call.ty(), &target_value.ty())?,
+                    None => false,
+                };
+                if fits {
+                    if self
+                        .trial_operator_call(target_value.clone(), &assign_name, vec![value], line)
+                        .is_some()
+                    {
+                        return Err(format!(
+                            "ambiguity between assign operator candidates `{name}` and `{assign_name}` (row 15h241b)"
+                        ));
+                    }
+                } else if let Some(call) =
+                    self.trial_operator_call(target_value.clone(), &assign_name, vec![value], line)
+                {
+                    return Ok(call);
+                }
+                let combined = match plus {
+                    Some(call) => call,
+                    None => self.operator_call(target_value, name, vec![value], None, line)?,
+                };
+                return self.store(target, combined, line);
             }
             if let ast::Expr::Index {
                 receiver, indices, ..

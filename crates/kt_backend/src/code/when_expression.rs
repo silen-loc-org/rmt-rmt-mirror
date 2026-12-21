@@ -30,6 +30,25 @@ pub(super) fn store_value<'a>(
     } else {
         value
     };
+    // A primitive part of a `try` of a reference type (`try { t.toInt() } catch (e: E) { null }` of `Int?`) is boxed
+    // into the value's temporary, as a branch of an `if` of that type is. The `try`'s type is the common supertype of
+    // its parts (`Int` and `Nothing?` give `Int?`). Derived from kotlinc output, row 15h241a (fixture `trynull15h241a`).
+    // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitTryWithInfo
+    let boxed: String;
+    let value = if slot.is_some() && !value.starts_with(['L', '[', 'V']) && result.starts_with('L')
+    {
+        // The line an inline expansion left for the part (`t.toInt()` is `@InlineOnly`) is not marked at the box's
+        // store either: the boxing takes it, and it is dropped at the end as the store's own line is
+        // (derived from kotlinc output, probe `trynull15h241a`: `astore_1` after `valueOf` has no line).
+        let expanded = code.line_after_expansion;
+        boxed = box_for(code, value, &part.ty());
+        if expanded && let Some(last) = code.last_line() {
+            code.drop_line_at_end(last);
+        }
+        boxed.as_str()
+    } else {
+        value
+    };
     match slot {
         Some(slot) if value == result || (value.starts_with('L') && result.starts_with('L')) => {
             if value != result && result != OBJECT_DESCRIPTOR && !ends_with_null(part) {
@@ -637,6 +656,13 @@ pub(crate) fn when_branch<'a>(
             // A discarded `when` branch that is a call returning its wrapper is popped without its `intValue`, as an `if`
             // branch is (fixture `discard15u35d2eb`, `when { k -> it.next(); else -> println() }`; derived from kotlinc output).
             code.discard_wrapper_branch = code.when_unit_branches;
+            // A prefix element increment as a branch's inlined lambda result is popped at the join of the `when` (row 15u36a3a).
+            if super::jump::inline_lambda_prefix_element(body) {
+                return Err(format!(
+                    "line {}: a prefix element increment as the result of an inlined lambda in a `when` branch is not lowered yet (row 15u36a3a)",
+                    body.line()
+                ));
+            }
             code.when_inline_increment = super::jump::inline_lambda_increment(body);
             // The then-branch's call is on the `when` line already marked at the compare (`when_then_branch`), so its
             // expansion writes no `nop` and no line entry of its own (`marked_call_line`). The else one keeps them.
