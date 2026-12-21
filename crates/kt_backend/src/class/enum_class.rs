@@ -1960,6 +1960,17 @@ pub(super) fn enum_class<'a>(
         parameter_name: None,
         outer_arguments: Vec::new(),
     };
+    // A `vararg` constructor parameter of an enum: its `<init>` descriptor and `ValueParameter` are not right yet
+    // (probes `enumplain`, `enumva`: `NoSuchMethodError: E.<init>(String, int)`), so it is refused (row 15u20j1f2).
+    if constructor
+        .params
+        .iter()
+        .any(|parameter| parameter.vararg_element.is_some())
+    {
+        return Err(format!(
+            "enum {name}: a `vararg` constructor parameter is not lowered yet (row 15u20j1f2)"
+        ));
+    }
     let enum_ctor_params: Vec<ValueParameter> = constructor
         .params
         .iter()
@@ -2092,6 +2103,13 @@ pub(super) fn enum_class<'a>(
         Some(&ConstructorSignature {
             jvm_name: None,
             parameters: enum_ctor_params,
+            // A parameter of an inner class of a generic class is written with its outer type's arguments (probe
+            // `enumctor`: `E(x: LOuter<String>.In)` writes `outer_type` `Outer<String>` in the constructor's parameter).
+            parameter_outer_arguments: constructor
+                .params
+                .iter()
+                .map(|parameter| code::outer_type_argument_refs(&[], &[], &parameter.ty))
+                .collect::<Result<_, _>>()?,
             descriptor: enum_constructor_descriptor.clone(),
             flags: PRIVATE_VISIBILITY,
             annotations: Vec::new(),

@@ -3166,6 +3166,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             property.line,
                             crate::check::is_delegates_inline(&checked),
                             false,
+                            false,
                         )?;
                         let value_type = declared.clone().unwrap_or(value_type);
                         // A member function's user delegates index the class's `$$delegatedProperties` (row 15u35a2b),
@@ -3950,6 +3951,11 @@ impl<'s, 'a> Checker<'s, 'a> {
             {
                 return Ok(block);
             }
+            if let ast::Expr::Member { safe: false, .. } = target
+                && let Some(block) = self.extension_compound(&target_value, name, value, line)?
+            {
+                return Ok(block);
+            }
             let combined = self.operator_call(target_value, name, vec![value], None, line)?;
             return self.store(target, combined, line);
         }
@@ -4223,6 +4229,79 @@ impl<'s, 'a> Checker<'s, 'a> {
                 Statement::Local {
                     id,
                     value: Some(dispatch.as_ref().clone()),
+                    line,
+                },
+                Statement::Expr(store),
+            ],
+            ty: Type::unit(),
+            line,
+            end_line: line,
+        }))
+    }
+
+    /// A compound assignment to a top-level extension property on a receiver that is read (`make().count += 2`, a
+    /// `var` local `s.count += 2`): the receiver is stored in a temporary once, and the `get` and the `set` read it. A
+    /// constant, `this`, or a `val` or a parameter is read in place (`s.count += 2` of a `val s`), so `None`. Derived
+    /// from kotlinc output, probes `p5` (`make; istore_1; iload_1; iload_1; getCount; iconst_2; iadd; setCount`) and
+    /// `p8` (a `var` local is copied); without the temporary the receiver's call ran twice.
+    fn extension_compound(
+        &mut self,
+        target_value: &Expr<'a>,
+        name: &str,
+        value: &'a ast::Expr,
+        line: u32,
+    ) -> Result<Option<Expr<'a>>, String> {
+        let Expr::GetProperty {
+            property,
+            dispatch: None,
+            extension: Some(receiver),
+            safe: false,
+            ..
+        } = target_value
+        else {
+            return Ok(None);
+        };
+        let read = matches!(
+            receiver.as_ref(),
+            Expr::GetProperty { safe: false, .. }
+                | Expr::Call { safe: false, .. }
+                | Expr::GetLocal { .. }
+        );
+        if !read || self.is_stable_local(receiver) {
+            return Ok(None);
+        }
+        let ty = receiver.ty();
+        let id = self.push_local("<receiver>", ty.clone(), LocalKind::Temporary, line);
+        let mut member = target_value.clone();
+        if let Expr::GetProperty {
+            extension: Some(extension),
+            ..
+        } = &mut member
+        {
+            **extension = Expr::GetLocal {
+                id,
+                ty: ty.clone(),
+                line,
+            };
+        }
+        let combined = self.operator_call(member, name, vec![value], None, line)?;
+        let store = Expr::SetProperty {
+            property: property.clone(),
+            dispatch: None,
+            extension: Some(Box::new(Expr::GetLocal {
+                id,
+                ty: ty.clone(),
+                line,
+            })),
+            value: Box::new(combined),
+            line,
+            safe: false,
+        };
+        Ok(Some(Expr::Block {
+            statements: vec![
+                Statement::Local {
+                    id,
+                    value: Some(receiver.as_ref().clone()),
                     line,
                 },
                 Statement::Expr(store),

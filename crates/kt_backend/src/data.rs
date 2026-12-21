@@ -1019,6 +1019,7 @@ pub(crate) fn function_named(
         declared: u32::MAX,
         jvm_name: None,
         receiver: None,
+        receiver_outer_arguments: Vec::new(),
         return_alias: None,
         return_extension: false,
         return_flexible: None,

@@ -512,6 +512,9 @@ pub struct TypeSignature {
     pub class_name: String,
     pub nullable: bool,
     pub arguments: Vec<TypeArgRef>,
+    /// The type arguments of the outer class when it is an inner class of a generic class (`Outer<String>`
+    /// of `Outer<String>.In`), written in its `outer_type` (row 15u20j1f: a `vararg`'s element).
+    pub outer_arguments: Vec<TypeArgRef>,
     pub type_parameter: Option<TypeParamRef>,
     pub alias: Option<AliasRef>,
     pub extension: bool,
@@ -549,7 +552,7 @@ pub(crate) fn bound_message(strings: &mut StringTable, bound: &TypeSignature) ->
         ty.message(FIELD_TYPE_ARGUMENT, type_argument);
     }
     ty.int32(FIELD_TYPE_CLASS_NAME, class_index);
-    if let Some(outer) = outer_type_message(strings, &bound.class_name, &[]) {
+    if let Some(outer) = outer_type_message(strings, &bound.class_name, &bound.outer_arguments) {
         ty.message(FIELD_TYPE_OUTER_TYPE, outer);
     }
     if bound.extension {
@@ -579,6 +582,9 @@ pub struct FunctionSignature {
     /// JVM internal name of the return type, such as `kotlin/Unit` or `kotlin/Int`.
     /// The receiver of an extension function: its class, nullability and type arguments.
     pub receiver: Option<ValueParameter>,
+    /// The type arguments of the outer class of the receiver when it is an inner class of a generic class
+    /// (`Outer<String>` of `Outer<String>.In`), written in its `outer_type` (row 15u20j1e).
+    pub receiver_outer_arguments: Vec<TypeArgRef>,
     pub return_type: String,
     pub return_nullable: bool,
     /// The type arguments of the return type, such as `kotlin/String` in `List<String>`, or a type
@@ -1267,10 +1273,9 @@ fn facade_function_message(
         type_parameters.push(message);
     }
     // The receiver's type is numbered before the value parameters, as kotlinc numbers it.
-    let receiver_type = function
-        .receiver
-        .as_ref()
-        .map(|receiver| value_type_message(strings, receiver));
+    let receiver_type = function.receiver.as_ref().map(|receiver| {
+        value_type_message_outer(strings, receiver, &function.receiver_outer_arguments)
+    });
     let mut parameters = Vec::with_capacity(function.parameters.len());
     for (index, parameter) in function.parameters.iter().enumerate() {
         let mut value = Message::new();
@@ -1448,6 +1453,7 @@ mod tests {
             return_nullable: false,
             return_arguments: Vec::new(),
             return_outer_arguments: Vec::new(),
+            receiver_outer_arguments: Vec::new(),
             parameter_outer_arguments: Vec::new(),
             return_type_parameter: None,
             return_alias: None,

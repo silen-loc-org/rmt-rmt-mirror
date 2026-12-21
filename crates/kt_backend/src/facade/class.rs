@@ -311,14 +311,28 @@ pub fn class<'a>(
                 // The `ReadWriteProperty` is not null, as the `Lazy` is (derived from kotlinc output, probe `d1`).
                 invisible_annotations: vec![annotation(NOT_NULL)],
             });
+            // A `val` has a getter only (derived from kotlinc output, probes `q1` and `p3`: `getTop` calls `getValue`,
+            // and no `setTop` is written).
             let index = property.delegate_index;
-            members.push((
-                key,
-                vec![
-                    delegated_accessor(facade, property, &descriptor, index, false, None)?,
-                    delegated_accessor(facade, property, &descriptor, index, true, None)?,
-                ],
-            ));
+            let mut accessors = vec![delegated_accessor(
+                facade,
+                property,
+                &descriptor,
+                index,
+                false,
+                None,
+            )?];
+            if property.symbol.is_var {
+                accessors.push(delegated_accessor(
+                    facade,
+                    property,
+                    &descriptor,
+                    index,
+                    true,
+                    None,
+                )?);
+            }
+            members.push((key, accessors));
             continue;
         }
         if map_delegate(property) {

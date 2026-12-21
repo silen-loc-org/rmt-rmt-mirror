@@ -60,7 +60,7 @@ pub(super) fn set_package_property<'a>(
                 crate::access::Synthetic::StaticCall {
                     name: setter.clone(),
                     descriptor: setter_descriptor.clone(),
-                    names: vec!["$receiver".to_owned(), "<set-?>".to_owned()],
+                    names: vec!["$receiver".to_owned(), extension_setter_value_name(symbol)],
                 },
                 line,
                 code.static_initializer,
@@ -300,7 +300,7 @@ pub(super) fn increment_property<'a>(
     let Expr::GetProperty {
         property: kt_front::fir::PropertyTarget::Property(symbol),
         dispatch,
-        extension: None,
+        extension,
         safe: false,
         ..
     } = target
@@ -319,6 +319,19 @@ pub(super) fn increment_property<'a>(
     // the prefix form without the final read (`iconst_1; iadd; putstatic`, probe `p1`, row 15u48baab). `tail` is set
     // only for that statement; the member's own field path does not take it yet (row 15u48baaba).
     let tail = tail && !prefix;
+    if let Some(receiver) = extension {
+        return increment_extension(
+            code,
+            facades,
+            symbol,
+            dispatch.as_deref(),
+            receiver,
+            function,
+            prefix,
+            discarded,
+            tail,
+        );
+    }
     match dispatch {
         Some(receiver) => increment_member(
             code, facades, symbol, receiver, function, prefix, discarded, tail,
@@ -1806,6 +1819,228 @@ pub(super) fn increment_package<'a>(
     add_increment(code, &descriptor, delta);
     request_setter(code, facades);
     write(code);
+    if discarded {
+        code.free_temporaries(saved);
+        return Ok("V".to_owned());
+    }
+    code.load(&descriptor, slot);
+    code.free_temporaries(saved);
+    Ok(descriptor)
+}
+
+/// The name of the value parameter of an extension property's synthetic `access$setX` accessor: the setter's declared
+/// parameter (`set(v)` gives `v`), or `<set-?>` for a default setter (derived from kotlinc output, probe `p10`: a private
+/// `var Int.hidden` with `set(v)` is `access$setHidden(II)V` with its second local named `v`).
+fn extension_setter_value_name(symbol: &kt_front::symbols::PropertySymbol<'_>) -> String {
+    setter_parameter_name(symbol).unwrap_or_else(|| "<set-?>".to_owned())
+}
+
+/// `x++`, `++x`, `x--`, `--x` on an extension property (row 15r44a1a2d2c): a top-level one, or a member one of its class
+/// (`var Int.c` declared in `class K`, with `this` as the dispatch receiver). The getter takes the receiver, the setter
+/// takes the receiver then the value (`getCount(I)I`, `setCount(II)V`), and a delegated one has the same call sites.
+/// Derived from kotlinc output, probes `p1`, `p2`, `p4`, `p7`, `p8`, `p9` (no upstream rule read). The receiver is read
+/// once into a temporary unless it is a constant, `this`, or a `val` or a parameter: a call, a property, a `var` local
+/// and an arithmetic receiver are copied first (`make().count++` is `invokestatic make; istore_0; iload_0; getCount;
+/// istore_1; iload_0; iload_1; iconst_1; iadd; setCount`, probe `p3`; `(s + 1).count++` and `top.count++`, probe `p6`).
+/// The accesses follow `increment_package`: a postfix statement keeps the old value in a temporary, a prefix writes
+/// then reads back, and each access pushes the receiver again (the dispatch first). A private one of another class of
+/// its file goes through the facade's `access$getX(I)I` and `access$setX(II)V`, which take `$receiver` and `<set-?>`
+/// (probe `p9`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn increment_extension<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    symbol: &kt_front::symbols::PropertySymbol<'a>,
+    dispatch: Option<&Expr<'a>>,
+    receiver: &Expr<'a>,
+    function: &str,
+    prefix: bool,
+    discarded: bool,
+    tail: bool,
+) -> Result<String, String> {
+    let refused = |row: &str| {
+        format!(
+            "{}: increment of this extension property is not lowered yet (row {row})",
+            symbol.name
+        )
+    };
+    let Some(receiver_type) = symbol.receiver.as_ref() else {
+        return Err(refused("15r44a1a2d2c"));
+    };
+    let Origin::Source { file } = symbol.origin else {
+        return Err(refused("15r44a1b"));
+    };
+    let receiver_descriptor = descriptor(receiver_type)?;
+    let descriptor = descriptor(&symbol.ty)?;
+    if !is_numeric_primitive(&descriptor) {
+        return Err(refused("15r44e"));
+    }
+    // A member extension is read through `this` of its class, as `invokevirtual` on the class; any other dispatch
+    // receiver is not lowered yet.
+    let member = match (dispatch, &symbol.owner) {
+        (None, Owner::Package { .. }) => None,
+        (
+            Some(Expr::This {
+                target: kt_front::fir::ThisTarget::Class(class),
+                ..
+            }),
+            Owner::Class(_),
+        ) if code.this_class.as_deref() == Some(class.internal_name().as_str())
+            && !code.foreign_this =>
+        {
+            Some(class.internal_name())
+        }
+        _ => return Err(refused("15r44a1a2d2c")),
+    };
+    let private = symbol.visibility == kt_front::symbols::Visibility::Private;
+    if !matches!(
+        symbol.visibility,
+        kt_front::symbols::Visibility::Public | kt_front::symbols::Visibility::Private
+    ) || (member.is_some() && private)
+    {
+        return Err(refused("15r44a1a2d2c"));
+    }
+    let facade = facades
+        .get(file)
+        .ok_or_else(|| format!("{}: the file of the property is unknown", symbol.name))?
+        .clone();
+    // A private top-level extension read or written from another class of its file goes through the facade's accessors.
+    let via_accessor = member.is_none() && private && code.owner != facade;
+    let name = symbol.name.clone();
+    let getter = getter_name(&name);
+    let setter = setter_name(&name);
+    let getter_descriptor = format!("({receiver_descriptor}){descriptor}");
+    let setter_descriptor = format!("({receiver_descriptor}{descriptor})V");
+    let request_getter = |code: &Code<'a>, facades: &Module<'a>| {
+        if via_accessor {
+            facades.request_member_at(
+                &facade,
+                crate::access::Synthetic::StaticCall {
+                    name: getter.clone(),
+                    descriptor: getter_descriptor.clone(),
+                    names: vec!["$receiver".to_owned()],
+                },
+                code.last_line().unwrap_or(u32::MAX),
+                code.static_initializer,
+            );
+        }
+    };
+    let request_setter = |code: &Code<'a>, facades: &Module<'a>| {
+        if via_accessor {
+            facades.request_member_at(
+                &facade,
+                crate::access::Synthetic::StaticCall {
+                    name: setter.clone(),
+                    descriptor: setter_descriptor.clone(),
+                    names: vec!["$receiver".to_owned(), extension_setter_value_name(symbol)],
+                },
+                code.last_line().unwrap_or(u32::MAX),
+                code.static_initializer,
+            );
+        }
+    };
+    // The getter or the setter call: a member's `invokevirtual`, a top-level one's `invokestatic` on the facade (or its
+    // `access$` accessor from another class of the file).
+    let access = |code: &mut Code<'a>, write: bool| {
+        let (method, desc) = if write {
+            (setter_name(&name), setter_descriptor.clone())
+        } else {
+            (getter_name(&name), getter_descriptor.clone())
+        };
+        match &member {
+            Some(owner) => code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                owner.clone(),
+                method,
+                desc,
+                false,
+            )),
+            None if via_accessor => code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                facade.clone(),
+                crate::access::call_accessor(&method),
+                desc,
+                false,
+            )),
+            None => code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                facade.clone(),
+                method,
+                desc,
+                false,
+            )),
+        }
+    };
+    // The receiver a copied one reads from its temporary; `this`, a constant, a `val` and a parameter are pushed in place.
+    let temp_receiver = match receiver {
+        Expr::Const { .. } | Expr::This { .. } => false,
+        Expr::GetLocal { id, .. } => code.var_locals.contains(id),
+        Expr::Call { safe: false, .. } | Expr::GetProperty { safe: false, .. } => true,
+        _ => return Err(refused("15r44a1a2d2c")),
+    };
+    // A postfix keeps the old value in a temporary everywhere, also as a statement inside an inlined lambda and as the
+    // tail of a `Unit` lambda (`forEach { s.count++ }`, probes `p13`, `p11`); only the package path drops it (row 15u48baab).
+    // A wide tail (`Long`, `Double`) is not measured.
+    if tail && matches!(descriptor.as_str(), "J" | "D") {
+        return Err(refused("15r44a1a2d2c"));
+    }
+    let delta: i32 = if function == "inc" { 1 } else { -1 };
+    let saved = code.save_slots();
+    let receiver_slot = if temp_receiver {
+        let pushed = expression(code, facades, receiver)?;
+        if pushed != receiver_descriptor {
+            checkcast_parameter(code, receiver, &pushed, receiver_type)?;
+        }
+        let slot = code.temporary(&receiver_descriptor);
+        code.store(&receiver_descriptor, slot);
+        Some(slot)
+    } else {
+        None
+    };
+    // Each access pushes the dispatch receiver (a member), then the extension receiver.
+    let push_receiver = |code: &mut Code<'a>, facades: &Module<'a>| -> Result<(), String> {
+        if let Some(dispatch) = dispatch {
+            expression(code, facades, dispatch)?;
+        }
+        match receiver_slot {
+            Some(slot) => code.load(&receiver_descriptor, slot),
+            None => {
+                let pushed = expression(code, facades, receiver)?;
+                if pushed != receiver_descriptor {
+                    checkcast_parameter(code, receiver, &pushed, receiver_type)?;
+                }
+            }
+        }
+        Ok(())
+    };
+    // A prefix writes, then reads the new value back (`push_receiver; push_receiver; getX; +d; setX; push_receiver; getX`,
+    // probe `p1`: the statement pops the read).
+    if prefix {
+        request_setter(code, facades);
+        push_receiver(code, facades)?;
+        push_receiver(code, facades)?;
+        request_getter(code, facades);
+        access(code, false);
+        add_increment(code, &descriptor, delta);
+        access(code, true);
+        push_receiver(code, facades)?;
+        request_getter(code, facades);
+        access(code, false);
+        code.free_temporaries(saved);
+        return Ok(descriptor);
+    }
+    // The old value is kept in a temporary, which the new value is computed from (`push_receiver; getX; tmp = old;
+    // push_receiver; tmp; +d; setX`).
+    push_receiver(code, facades)?;
+    request_getter(code, facades);
+    access(code, false);
+    let slot = code.temporary(&descriptor);
+    code.store(&descriptor, slot);
+    request_setter(code, facades);
+    push_receiver(code, facades)?;
+    code.load(&descriptor, slot);
+    add_increment(code, &descriptor, delta);
+    access(code, true);
     if discarded {
         code.free_temporaries(saved);
         return Ok("V".to_owned());

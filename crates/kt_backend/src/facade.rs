@@ -41,7 +41,7 @@ pub use multifile_stubs::*;
 
 const LAZY: &str = "Lkotlin/Lazy;";
 
-/// The `ReadWriteProperty` of a top-level `var` delegated to `Delegates.observable` or `vetoable`.
+/// The `ReadWriteProperty` of a top-level property delegated to `Delegates.observable`, `vetoable` or `notNull`.
 const READ_WRITE: &str = "Lkotlin/properties/ReadWriteProperty;";
 
 const DELEGATED_PROPERTIES: &str = "$$delegatedProperties";
@@ -49,7 +49,8 @@ const DELEGATED_PROPERTIES: &str = "$$delegatedProperties";
 const DELEGATED_PROPERTIES_DESC: &str = "[Lkotlin/reflect/KProperty;";
 
 /// Whether a top-level property's delegate is a `kotlin.properties` interface (`Delegates.observable`,
-/// `vetoable`), read through `ReadWriteProperty` and listed in `$$delegatedProperties`.
+/// `vetoable`, `notNull`), read through `ReadWriteProperty` and listed in `$$delegatedProperties`. A `val` of it has a
+/// getter only (row 15r44a1a2d2a, 15r44a1a2d2b).
 pub(crate) fn interface_delegate(property: &CheckedProperty<'_>) -> bool {
     property.delegate.is_some()
         && property

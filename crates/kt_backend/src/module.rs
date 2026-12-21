@@ -2573,11 +2573,12 @@ fn inline_body<'a>(function: &CheckedFunction<'a>) -> Option<InlineBody<'a>> {
 }
 
 /// The inner classes of a generic class (`class Outer<U> { inner class In }`) that a signature of the module
-/// names without its outer type's arguments (`Outer<U>.In`): a supertype, a constructor's parameter, a `vararg`
-/// parameter, a receiver. kotlinc writes the outer type's arguments in those signatures, which is not written yet
-/// (row 15u38u3). A property's type, a function's result or non-`vararg` parameter, and the type arguments of
-/// those, are written with their outer arguments (rows 15u20c1, 15u20j1a, 15u20j1b, 15u20j1c). Only a class's own
-/// signatures and the top-level ones are read; a local `val` of the type writes no signature (probe `g2`).
+/// names without its outer type's arguments (`Outer<U>.In`): a supertype, a property's extension receiver. kotlinc
+/// writes the outer type's arguments in those signatures, which is not written yet (row 15u38u3). Every other
+/// position is written with its outer arguments (a constructor's parameter, a function's receiver, parameter,
+/// `vararg` element or result, a property's type, and the type arguments of those): rows 15u20c1, 15u20j1a to
+/// 15u20j1f. Only a class's own signatures and the top-level ones are read; a local `val` of the type writes no
+/// signature (probe `g2`).
 fn generic_inner_signature_classes(
     check: &ModuleCheck<'_>,
     inner: &HashMap<String, String>,
@@ -2618,12 +2619,14 @@ fn generic_inner_signature_classes(
             Type::Param { .. } | Type::Error => {}
         }
     }
-    // A type that the metadata and the signatures write with its outer type's arguments (a property's type, a function's
-    // result or non-`vararg` parameter, and the type arguments of those): such an inner class with its outer arguments
-    // is not named, and its own arguments are visited the same way. The outer arguments are written by the metadata
-    // (`FunctionSignature::return_outer_arguments`, `parameter_outer_arguments`, `PropertySignature::outer_arguments`,
-    // `TypeArgRef::Class::outer_arguments`) and by `generic_text` (rows 15u20c1, 15u20j1a, 15u20j1b, 15u20j1c).
-    // Derived from kotlinc output: probes `p2` (property `LOuter<TU;>.In;`) and `p3` (`List<Outer<U>.In>`).
+    // A type that the metadata and the signatures write with its outer type's arguments (a property's type, a parameter,
+    // a receiver, a result, and the type arguments of those): such an inner class with its outer arguments is not
+    // named, and its own arguments are visited the same way. The outer arguments are written by the metadata
+    // (`FunctionSignature::return_outer_arguments`, `parameter_outer_arguments`, `receiver_outer_arguments`,
+    // `ConstructorSignature::parameter_outer_arguments`, `PropertySignature::outer_arguments`,
+    // `TypeArgRef::Class::outer_arguments`, `TypeSignature::outer_arguments`) and by `generic_text` (rows 15u20c1,
+    // 15u20j1a to 15u20j1f). Derived from kotlinc output: probes `p2` (property `LOuter<TU;>.In;`), `p3`
+    // (`List<Outer<U>.In>`), `pr1` to `pr3`.
     fn visit_written(
         ty: &kt_front::types::Type,
         generic_inner: &HashSet<&String>,
@@ -2648,21 +2651,19 @@ fn generic_inner_signature_classes(
             kt_front::types::Type::Param { .. } | kt_front::types::Type::Error => {}
         }
     }
-    // A constructor's `return_type` is its class, which no signature names (only the parameters are).
+    // A constructor's `return_type` is its class, which no signature names (only the parameters are). A parameter (a
+    // constructor's, a `vararg`'s array with its element) and a receiver are written with the outer arguments too
+    // (probes `pr1` to `pr3`, `Holder(h: LOuter<String>.In;)V`, `twice(LOuter<String>.In;)I`, `sum([LOuter<TU;>.In;)I`).
     let visit_function =
         |function: &FunctionSymbol<'_>, found: &mut HashSet<String>, result: bool| {
             for param in &function.params {
-                if result && param.vararg_element.is_none() {
-                    visit_written(&param.ty, &generic_inner, found);
-                } else {
-                    visit(&param.ty, &generic_inner, found);
-                }
+                visit_written(&param.ty, &generic_inner, found);
             }
             if result {
                 visit_written(&function.return_type, &generic_inner, found);
             }
             if let Some(receiver) = &function.receiver {
-                visit(receiver, &generic_inner, found);
+                visit_written(receiver, &generic_inner, found);
             }
         };
     for class in check.classes.iter().flatten() {
@@ -2686,8 +2687,13 @@ fn generic_inner_signature_classes(
     for function in check.functions.iter().flatten() {
         visit_function(&function.symbol, &mut found, true);
     }
+    // A top-level property's receiver is not written with its outer arguments yet (probe `proprecv`: the metadata's
+    // receiver has no `outer_type`), so it is named without them and refused (row 15u20j1e1).
     for property in check.properties.iter().flatten() {
         visit_written(&property.symbol.ty, &generic_inner, &mut found);
+        if let Some(receiver) = &property.symbol.receiver {
+            visit(receiver, &generic_inner, &mut found);
+        }
     }
     found
 }

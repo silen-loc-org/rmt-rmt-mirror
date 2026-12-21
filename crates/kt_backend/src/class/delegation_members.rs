@@ -678,6 +678,7 @@ pub(super) fn delegated_function_invoke(
         type_parameters: Vec::new(),
         type_parameter_offset: class_scope.len() as u32,
         receiver: None,
+        receiver_outer_arguments: Vec::new(),
         parameters: meta_params,
         return_type: code::metadata_class(ret)?,
         return_nullable: code::is_marked_nullable(ret),

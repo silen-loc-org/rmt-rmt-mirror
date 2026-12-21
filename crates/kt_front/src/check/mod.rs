@@ -3019,37 +3019,42 @@ impl<'s, 'a> Checker<'s, 'a> {
             // `Delegates.observable(null)` of a declared `var` takes its type argument from the property's type
             // (`String?`, not `Nothing?`): kotlinc infers it from the expected `ReadWriteProperty<*, T>` (row
             // 15r44a1a2e; `ReadWriteProperty<in T, V>`, `observable` returns `ReadWriteProperty<Any?, V>`).
-            let expected_delegate = (declared && symbol.is_var && is_observable_call(delegate))
-                .then(|| Type::Class {
-                    id: ClassId::new("kotlin.properties", "ReadWriteProperty"),
-                    args: vec![
-                        TypeArg::Star,
-                        TypeArg::Type(Variance::Invariant, symbol.ty.clone()),
-                    ],
+            // A top-level `val` takes the same expected type (derived from kotlinc output, probe `q3`: `val s: String?
+            // by observable(null)` is an `ObservableProperty<String>`), and so does `Delegates.notNull()` (row 15r44a1a2d2a).
+            let expected_delegate = (declared
+                && (is_observable_call(delegate) || is_not_null_call(delegate)))
+            .then(|| Type::Class {
+                id: ClassId::new("kotlin.properties", "ReadWriteProperty"),
+                args: vec![
+                    TypeArg::Star,
+                    TypeArg::Type(Variance::Invariant, symbol.ty.clone()),
+                ],
+                nullable: false,
+                extension: false,
+                meta: Default::default(),
+            })
+            // `val s: String? by lazy { null }`: the declared type is the `Lazy`'s type argument (row 15u35a5).
+            .or_else(|| {
+                (declared && is_lazy_call(delegate)).then(|| Type::Class {
+                    id: ClassId::new("kotlin", "Lazy"),
+                    args: vec![TypeArg::Type(Variance::Out, symbol.ty.clone())],
                     nullable: false,
                     extension: false,
                     meta: Default::default(),
                 })
-                // `val s: String? by lazy { null }`: the declared type is the `Lazy`'s type argument (row 15u35a5).
-                .or_else(|| {
-                    (declared && is_lazy_call(delegate)).then(|| Type::Class {
-                        id: ClassId::new("kotlin", "Lazy"),
-                        args: vec![TypeArg::Type(Variance::Out, symbol.ty.clone())],
-                        nullable: false,
-                        extension: false,
-                        meta: Default::default(),
-                    })
-                });
+            });
             let mut checked = self.expr(delegate, expected_delegate.as_ref())?;
             self.assign_property_numbers(symbol, &mut checked, true);
             let delegate_type = checked.ty();
             let inline_delegate = is_delegates_inline(&checked);
+            let not_null = is_delegates_not_null(&checked);
             let top_level = matches!(symbol.owner, Owner::Package { .. });
             let (value, accessors) = self.member_delegate(
                 &delegate_type,
                 symbol.is_var,
                 declaration.line,
                 inline_delegate,
+                not_null,
                 top_level,
             )?;
             if !declared {
@@ -3331,6 +3336,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         is_var: bool,
         line: u32,
         inline_delegate: bool,
+        not_null: bool,
         top_level: bool,
     ) -> Result<(Type, Option<DelegateAccessors<'a>>), String> {
         if delegate
@@ -3379,9 +3385,16 @@ impl<'s, 'a> Checker<'s, 'a> {
         }
         // `Delegates.observable` and `vetoable` (inline functions whose object is copied into the class,
         // derived from kotlinc output, fixture `observable15r44a1a2`): a `var` whose value is the second
-        // type argument of the `ReadWriteProperty`.
-        if inline_delegate
-            && is_var
+        // type argument of the `ReadWriteProperty`. A top-level property (`var` or `val`) also takes
+        // `Delegates.notNull()` (not inline, no copy: derived from kotlinc output, probes `p1` to `p4`,
+        // `q1`, `q2`; row 15r44a1a2d2a) and a top-level `val` takes `observable` (probe `q1`, row 15r44a1a2d2b).
+        // A class member's `val` and `notNull` are not lowered (probe `r1`, `q4`).
+        let lowered = if top_level {
+            inline_delegate || not_null
+        } else {
+            inline_delegate && is_var
+        };
+        if lowered
             && id.package == "kotlin.properties"
             && id.relative == "ReadWriteProperty"
             && let Some(TypeArg::Type(_, value)) = delegate.args().get(1)
@@ -3770,6 +3783,24 @@ pub(crate) fn is_observable_call(delegate: &kt_parse::ast::Expr) -> bool {
         && matches!(arguments.as_slice(), [argument] if argument.name.is_none())
 }
 
+/// Whether a delegate is `Delegates.notNull()` with no argument: its type argument is inferred from the property's
+/// declared type, as `observable`'s is (row 15r44a1a2d2a).
+pub(crate) fn is_not_null_call(delegate: &kt_parse::ast::Expr) -> bool {
+    use kt_parse::ast::Expr as Ast;
+    let Ast::Call {
+        callee, arguments, ..
+    } = delegate
+    else {
+        return false;
+    };
+    let Ast::Member { receiver, name, .. } = &**callee else {
+        return false;
+    };
+    matches!(&**receiver, Ast::Name { name: owner, .. } if owner == "Delegates")
+        && name == "notNull"
+        && arguments.is_empty()
+}
+
 /// Whether a delegate expression is a call of `lazy` (row 15u35a5: its declared type is the `Lazy`'s type argument).
 pub(crate) fn is_lazy_call(delegate: &kt_parse::ast::Expr) -> bool {
     matches!(delegate, kt_parse::ast::Expr::Call { callee, .. }
@@ -3783,6 +3814,18 @@ pub(crate) fn is_delegates_inline(delegate: &Expr<'_>) -> bool {
         delegate,
         Expr::Call { function, .. }
             if (function.name == "observable" || function.name == "vetoable")
+                && matches!(&function.owner, Owner::Class(owner)
+                    if owner.package == "kotlin.properties" && owner.relative == "Delegates")
+    )
+}
+
+/// Whether a delegate expression is a call of `Delegates.notNull`, which is not inline: its `ReadWriteProperty` is
+/// a plain object (row 15r44a1a2d2a).
+pub(crate) fn is_delegates_not_null(delegate: &Expr<'_>) -> bool {
+    matches!(
+        delegate,
+        Expr::Call { function, .. }
+            if function.name == "notNull"
                 && matches!(&function.owner, Owner::Class(owner)
                     if owner.package == "kotlin.properties" && owner.relative == "Delegates")
     )

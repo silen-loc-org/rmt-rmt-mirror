@@ -528,6 +528,15 @@ pub(super) fn secondary_signature<'a>(
     Ok(ConstructorSignature {
         jvm_name: None,
         parameters,
+        // A parameter of an inner class of a generic class is written with its outer type's arguments (row 15u20j1d).
+        parameter_outer_arguments: symbol
+            .params
+            .iter()
+            .map(|parameter| match &parameter.vararg_element {
+                Some(_) => Ok(Vec::new()),
+                None => code::outer_type_argument_refs(class_scope, class_scope, &parameter.ty),
+            })
+            .collect::<Result<_, String>>()?,
         descriptor: {
             let descriptor = code::function_descriptor(symbol)?;
             let rest = format!("{}V", &descriptor[..=descriptor.rfind(')').unwrap_or(0)]);

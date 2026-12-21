@@ -1360,15 +1360,23 @@ pub fn class<'a>(
     for (secondary, mut constructor) in checked.secondary.iter().zip(secondary_methods) {
         // A secondary constructor of an inner class of a generic class has a `Signature` without the outer instance
         // (derived from kotlinc output, probe `u6`: `Outer$In(LOuter;Ljava/lang/String;)V` with `(Ljava/lang/String;)V`).
-        if outer_name
+        let outer_generic = outer_name
             .as_deref()
-            .is_some_and(|outer| !facades.class_type_scope(outer).is_empty())
-        {
-            if secondary
-                .symbol
-                .params
-                .iter()
-                .any(|parameter| parameter.vararg_element.is_some())
+            .is_some_and(|outer| !facades.class_type_scope(outer).is_empty());
+        // A parameter whose type is written with type arguments (`Outer<String>.In`, `List<String>`, `T`) gives the
+        // constructor a `Signature` too (derived from kotlinc output, probe `pr1`: `(LOuter<Ljava/lang/String;>.In;)V`).
+        let generic_parameters = secondary
+            .symbol
+            .params
+            .iter()
+            .any(|parameter| generic_needed(&parameter.ty, &class_scope));
+        if outer_generic || generic_parameters {
+            if outer_generic
+                && secondary
+                    .symbol
+                    .params
+                    .iter()
+                    .any(|parameter| parameter.vararg_element.is_some())
             {
                 return Err(format!(
                     "class {name}: a secondary constructor with a vararg of an inner class of a generic class is not lowered yet (row 15u38u6v)"
@@ -2045,6 +2053,16 @@ pub fn class<'a>(
         Some(&ConstructorSignature {
             jvm_name: None,
             parameters: value_parameters,
+            // A parameter of an inner class of a generic class is written with its outer type's arguments (row 15u20j1d).
+            parameter_outer_arguments: parameters
+                .iter()
+                .map(|parameter| match &parameter.vararg_element {
+                    Some(_) => Ok(Vec::new()),
+                    None => {
+                        code::outer_type_argument_refs(&class_scope, &class_scope, &parameter.ty)
+                    }
+                })
+                .collect::<Result<_, String>>()?,
             descriptor: metadata_constructor_descriptor,
             // The metadata records a sealed class's private constructor as protected, and an
             // object's and other classes' as private.

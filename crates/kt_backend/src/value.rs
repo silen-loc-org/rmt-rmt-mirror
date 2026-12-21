@@ -953,6 +953,7 @@ pub fn value_class<'a>(
     };
     let constructor = ConstructorSignature {
         parameters: vec![parameter],
+        parameter_outer_arguments: Vec::new(),
         descriptor: format!("({descriptor}){descriptor}"),
         jvm_name: Some("constructor-impl".to_owned()),
         flags: DEFAULT_FLAGS,

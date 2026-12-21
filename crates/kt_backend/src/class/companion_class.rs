@@ -2652,6 +2652,7 @@ pub(super) fn companion_class<'a>(
         Some(&ConstructorSignature {
             jvm_name: None,
             parameters: Vec::new(),
+            parameter_outer_arguments: Vec::new(),
             descriptor: "()V".to_owned(),
             flags: PRIVATE_VISIBILITY,
             annotations: Vec::new(),

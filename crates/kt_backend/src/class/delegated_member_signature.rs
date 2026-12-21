@@ -53,6 +53,7 @@ pub(super) fn delegated_member_signature(
             .collect::<Result<_, String>>()?,
         type_parameter_offset: class_scope.len() as u32,
         receiver: None,
+        receiver_outer_arguments: Vec::new(),
         parameters,
         return_type: code::metadata_class(ret)?,
         return_nullable: code::is_marked_nullable(ret),

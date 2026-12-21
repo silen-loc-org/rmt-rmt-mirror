@@ -1943,6 +1943,12 @@ pub fn lower_function<'a>(
             .declaration
             .map_or(0, |declaration| declaration.order),
         declared: symbol.declaration.map_or(0, |declaration| declaration.line),
+        receiver_outer_arguments: match &symbol.receiver {
+            Some(receiver) => {
+                code::outer_type_argument_refs(&fields.type_params, &scope, receiver)?
+            }
+            None => Vec::new(),
+        },
         receiver: symbol
             .receiver
             .as_ref()

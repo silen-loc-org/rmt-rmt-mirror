@@ -113,6 +113,9 @@ pub const FUN_INTERFACE: i32 = 1 << 14;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConstructorSignature {
     pub parameters: Vec<ValueParameter>,
+    /// The type arguments of the outer class of each parameter that is an inner class type, by index
+    /// (empty, or one entry per parameter) (row 15u20j1d).
+    pub parameter_outer_arguments: Vec<Vec<TypeArgRef>>,
     pub descriptor: String,
     /// The JVM name of the constructor when it is not `<init>`, such as `constructor-impl` for a
     /// value class.
@@ -439,8 +442,12 @@ fn constructor_message(strings: &mut StringTable, constructor: &ConstructorSigna
     if flags != DEFAULT_FLAGS {
         message.int32(FIELD_CONSTRUCTOR_FLAGS, flags);
     }
-    for parameter in &constructor.parameters {
-        let value = value_parameter(strings, parameter, &[]);
+    for (index, parameter) in constructor.parameters.iter().enumerate() {
+        let outer = constructor
+            .parameter_outer_arguments
+            .get(index)
+            .map_or(&[][..], Vec::as_slice);
+        let value = value_parameter(strings, parameter, outer);
         message.message(FIELD_CONSTRUCTOR_VALUE_PARAMETER, value);
     }
     let name = constructor.jvm_name.as_deref().unwrap_or("<init>");
@@ -486,7 +493,8 @@ fn function_message(
         message.message(FIELD_FUNCTION_TYPE_PARAMETER, type_parameter);
     }
     if let Some(receiver) = &function.receiver {
-        let receiver_type = value_type_message(strings, receiver);
+        let receiver_type =
+            value_type_message_outer(strings, receiver, &function.receiver_outer_arguments);
         message.message(FIELD_FUNCTION_RECEIVER_TYPE, receiver_type);
     }
     for (index, parameter) in function.parameters.iter().enumerate() {
