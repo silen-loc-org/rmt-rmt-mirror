@@ -1298,11 +1298,12 @@ pub fn class<'a>(
                 class_file,
                 &secondary.locals,
                 secondary.line,
-                // A constructor without a body: the stub returns on the delegation's closing line too.
-                if secondary.body.is_none() {
-                    secondary.delegation_end_line
-                } else {
-                    secondary.line
+                // A constructor without a body: the stub returns on the delegation's closing line too. With a body, on
+                // the body's closing brace (derived from kotlinc output, probe `s1`: `line 11: 22` of the `$default`).
+                match &secondary.body {
+                    None => secondary.delegation_end_line,
+                    Some(kt_front::fir::Expr::Block { end_line, .. }) => *end_line,
+                    Some(body) => body.line(),
                 },
                 &sec_params,
                 &secondary.defaults,

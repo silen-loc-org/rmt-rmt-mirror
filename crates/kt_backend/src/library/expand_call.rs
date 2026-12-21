@@ -1468,21 +1468,10 @@ pub(super) fn expand_call<'a>(
             );
         }
     }
-    // A primitive receiver of `with` is lowered for a constant, an arithmetic argument (probes `target/probe-15u22c6/g3`:
-    // identical), or a plain local or parameter (row 15u22c6b: the line of the inlined parameter's store, see
-    // `with_local_argument` in `expand_call`'s argument loop). Other arguments are not measured.
-    let with_plain_argument = function.name == "with"
-        && matches!(passed.first(), Some(Passed::Value(value))
-            if code::descriptor(&value.ty()).is_ok_and(|d| !d.starts_with(['L', '['])))
-        && !matches!(passed.first(), Some(Passed::Value(value))
-            if matches!(value, Expr::Const { .. } | Expr::GetLocal { .. })
-                || matches!(value, Expr::Call { function: op, .. }
-                    if matches!(op.name.as_str(), "plus" | "minus" | "times" | "div" | "rem")));
-    if with_plain_argument {
-        return Err(
-            "a primitive argument of `with` other than a constant or arithmetic is not lowered yet (row 15u22c6b)".to_owned(),
-        );
-    }
+    // A primitive argument of `with` is lowered for every shape (a constant, arithmetic, a local or parameter (row
+    // 15u22c6b: the line of the inlined parameter's store, see `with_local_argument` in `expand_call`'s argument loop),
+    // a call, a property read, a `when`, a `String` member or an `if`: row 15u22c6ba, probes `target/probe-15u22c6ba/g`,
+    // `g2`, identical). A `Char` or `Boolean` result printed is refused in `println.rs` (row 15u22c6bc).
     // A `Long` or `Double` argument of `with` keeps its second slot after the call: the next inline call's marker
     // is one slot further than kotlinc's (probes `target/probe-15u22c6/bis3`, `m1`-`m3`; `let` does not). Not lowered
     // (row 15u22c6d).

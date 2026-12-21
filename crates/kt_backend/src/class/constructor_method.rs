@@ -136,6 +136,12 @@ pub(super) fn secondary_constructor<'a>(
     // (the primary constructor stores it, so the secondary one does not).
     let outer_slot =
         outer.map(|outer| code.anonymous_parameter("this$0", &format!("L{outer};"), start));
+    // The outer instance is read from its parameter in the whole constructor, its delegation's arguments and its body
+    // included: `this$0` is stored by the primary constructor only (derived from kotlinc output, probes `fd`, `s1`:
+    // `aload_1; invokevirtual Outer.getBase` in the body).
+    if let (Some(outer), Some(slot)) = (outer, outer_slot) {
+        code.outer_hoist = Some((outer.to_owned(), slot, format!("L{outer};")));
+    }
     let mut descriptors = Vec::new();
     if let Some(outer) = outer {
         descriptors.push(format!("L{outer};"));

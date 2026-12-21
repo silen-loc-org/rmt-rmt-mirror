@@ -25,6 +25,12 @@ pub(super) fn constructor_default_method<'a>(
     // An inner class's `$default` constructor takes the outer instance first, which it passes on
     // (derived from kotlinc output, probe `f1`: `Outer$In(Outer, String, int, DefaultConstructorMarker)`).
     let outer_slot = outer.map(|outer| code.temporary(&format!("L{outer};")));
+    // A default that reads the outer instance (`base` of `Outer` in `constructor(a: String = base.toString())`) loads
+    // the outer parameter: the instance has no `this$0` yet (derived from kotlinc output, probe `fd`: the `$default`
+    // starts `aload_1; invokevirtual Outer.getBase`).
+    if let (Some(outer), Some(slot)) = (outer, outer_slot) {
+        code.outer_hoist = Some((outer.to_owned(), slot, format!("L{outer};")));
+    }
     let outer_descriptor = outer.map(|outer| format!("L{outer};")).unwrap_or_default();
     let mut slots = Vec::new();
     for (index, parameter) in parameters.iter().enumerate() {

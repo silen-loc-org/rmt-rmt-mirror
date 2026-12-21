@@ -683,6 +683,11 @@ pub(super) fn delegated_function_invoke(
         return_nullable: code::is_marked_nullable(ret),
         return_type_parameter: code::type_parameter_reference(class_scope, class_scope, ret),
         return_arguments: code::type_argument_refs(class_scope, class_scope, ret)?,
+        parameter_outer_arguments: params
+            .iter()
+            .map(|ty| code::outer_type_argument_refs(class_scope, class_scope, ty))
+            .collect::<Result<_, String>>()?,
+        return_outer_arguments: code::outer_type_argument_refs(class_scope, class_scope, ret)?,
         return_alias: code::type_alias_ref(class_scope, class_scope, ret)?,
         return_extension: ret.is_extension_function(),
         return_flexible: None,

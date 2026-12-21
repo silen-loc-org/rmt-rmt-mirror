@@ -458,8 +458,8 @@ pub(super) fn array_init<'a, 'b>(
         {
             Ok(ArrayInit::Bound(Rc::clone(function), receiver.clone(), true))
         }
-        // A bound reference whose receiver is a `var` local (not captured) or computed, not nullable: copied to a
-        // temporary once, before the loop (see `ArrayInit::Bound`).
+        // A bound reference whose receiver is a `var` local, captured (its `Ref` cell is read through `element`, probe
+        // `a2`) or not, or computed, not nullable: copied to a temporary once, before the loop (see `ArrayInit::Bound`).
         Argument::Value(Expr::CallableReference {
             target: kt_front::fir::CallableTarget::Function(function),
             bound: Some(receiver),
@@ -470,8 +470,7 @@ pub(super) fn array_init<'a, 'b>(
                 Expr::GetLocal { id, .. } => {
                     *id != STACKED
                         && code.slots.contains_key(id)
-                        && !code.shared_locals.contains(id)
-                        && code.var_locals.contains(id)
+                        && (code.shared_locals.contains(id) || code.var_locals.contains(id))
                 }
                 Expr::This { .. } => false,
                 _ => true,
@@ -528,8 +527,7 @@ pub(super) fn array_init<'a, 'b>(
         ) if *id != STACKED
             && class.internal_name() == "kotlin/Function1"
             && code.slots.contains_key(id)
-            && !code.shared_locals.contains(id)
-            && code.var_locals.contains(id) =>
+            && (code.shared_locals.contains(id) || code.var_locals.contains(id)) =>
         {
             Ok(ArrayInit::Value(value))
         }
@@ -725,7 +723,9 @@ pub(super) fn array_constructor<'a>(
     code.store(&array, result);
     // A function value that is not a local is computed once, into a temporary, before the loop.
     let function_slot = match &init {
-        ArrayInit::Value(value) if !matches!(value, Expr::GetLocal { id, .. } if !code.var_locals.contains(id)) =>
+        ArrayInit::Value(value)
+            if !matches!(value, Expr::GetLocal { id, .. }
+                if !(code.var_locals.contains(id) || code.shared_locals.contains(id))) =>
         {
             let descriptor = expression(code, facades, value)?;
             let slot = code.temporary(&descriptor);

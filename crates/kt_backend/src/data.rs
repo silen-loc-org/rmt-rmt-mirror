@@ -1026,6 +1026,8 @@ pub(crate) fn function_named(
         return_type: return_type.to_owned(),
         return_nullable: false,
         return_arguments: Vec::new(),
+        return_outer_arguments: Vec::new(),
+        parameter_outer_arguments: Vec::new(),
         return_type_parameter: None,
         jvm_descriptor: None,
         version_requirement: false,

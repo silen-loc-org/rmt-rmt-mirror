@@ -1093,7 +1093,9 @@ pub(super) fn println<'a>(
         let let_of_int_local = function.name == "let"
             && !matches!(first, Expr::Call { .. })
             && descriptor(&first.ty()).is_ok_and(|d| d == "I");
-        (function.name == "run" || let_of_int_local)
+        // A primitive `with` argument takes the result temporary first, as a constant does (`println(with(f()) { this + 1 })`,
+        // probes `target/probe-15u22c6ba/g3/v3`, `v4`, `v7`, row 15u22c6ba; derived from kotlinc output).
+        (function.name == "run" || function.name == "with" || let_of_int_local)
             && descriptor(&first.ty()).is_ok_and(|d| !d.starts_with(['L', '[']))
     };
     let result_first = matches!(value, Expr::Call { function, dispatch, extension, args, .. }
@@ -1142,6 +1144,19 @@ pub(super) fn println<'a>(
         matches!(value, Expr::Call { function, .. } if function.flags.inline);
     // A primitive inline call printed as its own type is `println(I)`, so its value is not boxed (row 15u21a5aa).
     code.inline_result_primitive = crate::inline::is_primitive_inline_call(value);
+    // A `with` whose result is a `Char` or a `Boolean`, printed: kotlinc's result temporary takes the first slot (as an
+    // `Int` result does), and it marks the call's line at the store of that temporary, which is not written yet
+    // (`line 3: 7` at `istore_0` in probes `c1`, `c9`, `c11`). Not lowered (row 15u22c6bc).
+    if matches!(value, Expr::Call { function, args, .. } if function.name == "with"
+        && matches!(args.first(), Some(Argument::Value(first))
+            if descriptor(&first.ty()).is_ok_and(|d| !d.starts_with(['L', '['])))
+    ) && matches!(descriptor(&value.ty()).as_deref(), Ok("C" | "Z"))
+    {
+        return Err(
+            "a `with` result of `Char` or `Boolean` printed is not lowered yet (row 15u22c6bc)"
+                .to_owned(),
+        );
+    }
     let pushed = expression(code, facades, value);
     code.inline_result_primitive = false;
     code.println_inline_call = false;

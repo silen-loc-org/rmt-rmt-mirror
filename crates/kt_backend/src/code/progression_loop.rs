@@ -1046,7 +1046,7 @@ pub(super) fn with_index_progression_shape(
 /// At the start of each iteration `i` is a copy of the index (slot 2), the index steps with `iload; iconst_1; iadd;
 /// istore`, and `v` is a copy of the counter (slot 3). The counter steps with `iinc` at the end. Derived from kotlinc
 /// output (probe `range` at `target/probe-15u11a3/range.kt`, `(3..5)` and `(3 until 6)`: `iconst_3; istore_0;
-/// iconst_0; istore_1; iload_0; bipush 6; if_icmpge`). A `_` component is not lowered yet (row 15u11a3a).
+/// iconst_0; istore_1; iload_0; bipush 6; if_icmpge`). A `_` component declares no copy (row 15u11a3a, probes in `target/probe-15u11a3a/`).
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/WithIndexLoopHeader.kt:initializeIteration
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/loops/ProgressionLoopHeader.kt:ProgressionLoopHeader.buildLoop
 #[allow(clippy::too_many_arguments)]
@@ -1078,12 +1078,15 @@ pub(super) fn with_index_progression_loop<'a>(
             }
         }
     }
-    let (Some(index_id), Some(element_id)) = (index_component, element_component) else {
+    // A `_` component declares no local: `(i, _)` has no element copy, `(_, v)` no index copy (probes `ia`, `v`).
+    // Only `_` components of one destructuring are reached here (`discard` is refused by the shape check).
+    if index_component.is_none() && element_component.is_none() {
         return Err(
-            "a destructured withIndex loop over a progression with a `_` component is not lowered yet (row 15u11a3a)"
+            "a destructured withIndex loop with only `_` components is not lowered yet (row 15u11d2)"
                 .to_owned(),
         );
-    };
+    }
+    let (index_id, element_id) = (index_component, element_component);
     let Bound::Expr(last_expr) = &progression.last else {
         unreachable!("a last is checked by with_index_progression_shape")
     };
@@ -1248,12 +1251,14 @@ pub(super) fn with_index_progression_loop<'a>(
     // A stepped loop goes back to the body after the head test (`progression_loop`), the others to the head.
     let body_start = code.here();
     let inner = code.open_scope();
-    // `val i = index`, then `index++`.
-    code.load("I", index);
-    let slot = code.next_slot();
-    code.store("I", slot);
-    let start = code.here();
-    code.declare(index_id, "I", start, false);
+    // `val i = index`, then `index++`. A `_` index is not copied, but the index still steps (probe `v`).
+    if let Some(index_id) = index_id {
+        code.load("I", index);
+        let slot = code.next_slot();
+        code.store("I", slot);
+        let start = code.here();
+        code.declare(index_id, "I", start, false);
+    }
     if !shares_index {
         code.load("I", index);
         code.push_int(1);
@@ -1261,18 +1266,36 @@ pub(super) fn with_index_progression_loop<'a>(
         code.store("I", index);
     }
     // `val v = counter`. The stepped loop's exit test reads `v` (`iload 4; iload_1; if_icmpeq`), so its slot is kept.
-    code.load("I", counter);
-    let element_slot = code.next_slot();
-    code.store("I", element_slot);
-    let start = code.here();
-    code.declare(element_id, "I", start, false);
+    // A `_` element is not copied, except in a stepped loop: its exit test reads a hidden copy (probe `st1`:
+    // `iload_0; istore 4` with no table entry, then `iload 4; iload_1; if_icmpeq`). Derived from kotlinc output.
+    let element_slot = if element_id.is_some() || stepped_bound.is_some() {
+        code.load("I", counter);
+        let slot = match element_id {
+            Some(element_id) => {
+                let slot = code.next_slot();
+                code.store("I", slot);
+                let start = code.here();
+                code.declare(element_id, "I", start, false);
+                slot
+            }
+            None => {
+                let slot = code.temporary("I");
+                code.store("I", slot);
+                slot
+            }
+        };
+        Some(slot)
+    } else {
+        None
+    };
     branch(code, facades, body)?;
     let end = code.new_label();
     code.mark(end);
     if stepped_bound.is_some() {
         // The stepped loop's exit test reads `v`, so `v` stays in scope to the loop's end; `i` ends with the body.
         // Derived from kotlinc output (LocalVariableTable of `windxstep15u11a3b`: `i` ends at the increment, `v` at the finish).
-        code.close_scope_split(inner, end, finish, &[i32::from(element_slot)]);
+        let read: Vec<i32> = element_slot.map(i32::from).into_iter().collect();
+        code.close_scope_split(inner, end, finish, &read);
     } else {
         code.close_scope(inner, end);
     }
@@ -1280,6 +1303,9 @@ pub(super) fn with_index_progression_loop<'a>(
     code.line_mark_again(line);
     if let Some(bound_slot) = stepped_bound {
         // `v == bound` exits before the step (`progression_loop`), then the back jump skips the head test.
+        let Some(element_slot) = element_slot else {
+            unreachable!("a stepped loop keeps its element for the exit test")
+        };
         code.load("I", element_slot);
         code.load("I", bound_slot);
         compare_and_jump(code, "I", op::IF_ICMPEQ, finish);

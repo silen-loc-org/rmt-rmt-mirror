@@ -268,11 +268,23 @@ fn type_argument_message_in(
 /// class of the module. The outer type is a type too: an inner class of an inner class carries its own
 /// outer type (`Outer.Mid` of `Outer.Mid.Leaf` has `Outer`; derived from kotlinc output, probes `pa`, `pc`
 /// and `pg` of row 15u20j).
-pub(crate) fn outer_type_message(strings: &mut StringTable, class: &str) -> Option<Message> {
+pub(crate) fn outer_type_message(
+    strings: &mut StringTable,
+    class: &str,
+    outer_arguments: &[TypeArgRef],
+) -> Option<Message> {
     let outer = strings.outer_of(class)?.to_owned();
     let mut outer_type = Message::new();
-    outer_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(&outer));
-    if let Some(nested) = outer_type_message(strings, &outer) {
+    // The outer class's name is numbered before its arguments' strings (derived from kotlinc output, probe `a3`).
+    let outer_index = strings.class_name_index(&outer);
+    for argument in outer_arguments {
+        outer_type.message(
+            FIELD_TYPE_ARGUMENT,
+            type_argument_message(strings, argument),
+        );
+    }
+    outer_type.int32(FIELD_TYPE_CLASS_NAME, outer_index);
+    if let Some(nested) = outer_type_message(strings, &outer, &[]) {
         outer_type.message(FIELD_TYPE_OUTER_TYPE, nested);
     }
     Some(outer_type)
@@ -323,7 +335,7 @@ pub(crate) fn argument_type_message(
                     argument_type.int32(FIELD_TYPE_NULLABLE, 1);
                 }
                 argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(name));
-                if let Some(outer) = outer_type_message(strings, name) {
+                if let Some(outer) = outer_type_message(strings, name, &[]) {
                     argument_type.message(FIELD_TYPE_OUTER_TYPE, outer);
                 }
                 if let Some(pname) = parameter_name {
@@ -369,7 +381,7 @@ pub(crate) fn argument_type_message(
                     );
                 }
                 argument_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
-                if let Some(outer) = outer_type_message(strings, class) {
+                if let Some(outer) = outer_type_message(strings, class, &[]) {
                     argument_type.message(FIELD_TYPE_OUTER_TYPE, outer);
                 }
                 if *extension {
@@ -531,7 +543,7 @@ pub(crate) fn bound_message(strings: &mut StringTable, bound: &TypeSignature) ->
         ty.message(FIELD_TYPE_ARGUMENT, type_argument);
     }
     ty.int32(FIELD_TYPE_CLASS_NAME, class_index);
-    if let Some(outer) = outer_type_message(strings, &bound.class_name) {
+    if let Some(outer) = outer_type_message(strings, &bound.class_name, &[]) {
         ty.message(FIELD_TYPE_OUTER_TYPE, outer);
     }
     if bound.extension {
@@ -566,6 +578,12 @@ pub struct FunctionSignature {
     /// The type arguments of the return type, such as `kotlin/String` in `List<String>`, or a type
     /// parameter of the class.
     pub return_arguments: Vec<TypeArgRef>,
+    /// The type arguments of the outer class of the return type when it is an inner class (`Outer<U>` of
+    /// `Outer<U>.In`), written in its `outer_type` (row 15u20c1).
+    pub return_outer_arguments: Vec<TypeArgRef>,
+    /// The type arguments of the outer class of each value parameter that is an inner class type, by index
+    /// (empty, or one entry per parameter) (row 15u20j1a).
+    pub parameter_outer_arguments: Vec<Vec<TypeArgRef>>,
     /// The type parameter that the return type is, if it is one.
     pub return_type_parameter: Option<TypeParamRef>,
     /// The typealias that the return type is written as, if any.
@@ -745,7 +763,11 @@ pub(crate) fn return_type_message(
                 return_type.message(FIELD_TYPE_ARGUMENT, type_argument);
             }
             return_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
-            if let Some(outer) = outer_type_message(strings, &function.return_type) {
+            if let Some(outer) = outer_type_message(
+                strings,
+                &function.return_type,
+                &function.return_outer_arguments,
+            ) {
                 return_type.message(FIELD_TYPE_OUTER_TYPE, outer);
             }
             if function.return_extension {
@@ -767,6 +789,16 @@ pub(crate) fn return_type_message(
 
 /// The `Type` message of a value parameter's type (or of a receiver).
 pub(crate) fn value_type_message(strings: &mut StringTable, parameter: &ValueParameter) -> Message {
+    value_type_message_outer(strings, parameter, &[])
+}
+
+/// The `Type` message of a value parameter's type, with the type arguments of its outer class when it is an
+/// inner class type (`Outer<U>` of `Outer<U>.In`), written in its `outer_type` (row 15u20j1a).
+pub(crate) fn value_type_message_outer(
+    strings: &mut StringTable,
+    parameter: &ValueParameter,
+    outer_arguments: &[TypeArgRef],
+) -> Message {
     let mut parameter_type = Message::new();
     if let Some(flexible) = &parameter.flexible {
         return argument_type_message(strings, flexible, false);
@@ -793,7 +825,8 @@ pub(crate) fn value_type_message(strings: &mut StringTable, parameter: &ValuePar
                 parameter_type.message(FIELD_TYPE_ARGUMENT, type_argument);
             }
             parameter_type.int32(FIELD_TYPE_CLASS_NAME, class_index);
-            if let Some(outer) = outer_type_message(strings, &parameter.class_name) {
+            if let Some(outer) = outer_type_message(strings, &parameter.class_name, outer_arguments)
+            {
                 parameter_type.message(FIELD_TYPE_OUTER_TYPE, outer);
             }
             if parameter.extension {
@@ -890,7 +923,7 @@ fn alias_type_message(
         );
     }
     ty.int32(FIELD_TYPE_CLASS_NAME, class);
-    if let Some(outer) = outer_type_message(strings, class_name) {
+    if let Some(outer) = outer_type_message(strings, class_name, &[]) {
         ty.message(FIELD_TYPE_OUTER_TYPE, outer);
     }
     if extension {
@@ -1211,7 +1244,7 @@ fn facade_function_message(
         .as_ref()
         .map(|receiver| value_type_message(strings, receiver));
     let mut parameters = Vec::with_capacity(function.parameters.len());
-    for parameter in &function.parameters {
+    for (index, parameter) in function.parameters.iter().enumerate() {
         let mut value = Message::new();
         let flags = parameter_flags(parameter);
         if flags != 0 {
@@ -1221,7 +1254,11 @@ fn facade_function_message(
             FIELD_VALUE_PARAMETER_NAME,
             strings.string_index(&parameter.name),
         );
-        let parameter_type = value_type_message(strings, parameter);
+        let outer = function
+            .parameter_outer_arguments
+            .get(index)
+            .map_or(&[][..], Vec::as_slice);
+        let parameter_type = value_type_message_outer(strings, parameter, outer);
         value.message(FIELD_VALUE_PARAMETER_TYPE, parameter_type);
         if let Some(element) = &parameter.vararg_element {
             value.message(
@@ -1382,6 +1419,8 @@ mod tests {
             return_type: "kotlin/Unit".to_owned(),
             return_nullable: false,
             return_arguments: Vec::new(),
+            return_outer_arguments: Vec::new(),
+            parameter_outer_arguments: Vec::new(),
             return_type_parameter: None,
             return_alias: None,
             return_extension: false,

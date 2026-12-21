@@ -2905,6 +2905,16 @@ impl<'s, 'a> Checker<'s, 'a> {
         } else {
             None
         };
+        // An inner class built through its outer instance takes the outer instance's type arguments (`In` built
+        // in `Outer<U>` is `Outer<U>.In`), which its `Signature` and metadata write (row 15u20c1).
+        let return_type = match outer.as_ref().map(|outer| outer.ty()) {
+            Some(Type::Class { args, .. })
+                if !args.is_empty() && return_type.outer_args().is_empty() =>
+            {
+                return_type.with_outer_args(args.clone())
+            }
+            _ => return_type,
+        };
         let mut dispatch_receiver = candidate.dispatch;
         let mut extension_receiver = candidate.extension;
         let mut frozen: Vec<Statement<'a>> = Vec::new();

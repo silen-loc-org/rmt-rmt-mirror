@@ -2573,14 +2573,39 @@ fn generic_inner_signature_classes(
             Type::Param { .. } | Type::Error => {}
         }
     }
+    // A function's result or non-`vararg` parameter that is such an inner class with its outer type's arguments is
+    // written by the metadata (`FunctionSignature::return_outer_arguments` and `parameter_outer_arguments`), so only
+    // its own arguments are visited (rows 15u20c1, 15u20j1a).
+    fn visit_result(
+        ty: &kt_front::types::Type,
+        generic_inner: &HashSet<&String>,
+        found: &mut HashSet<String>,
+    ) {
+        match ty {
+            kt_front::types::Type::Class { id, args, .. }
+                if !ty.outer_args().is_empty() && generic_inner.contains(&id.internal_name()) =>
+            {
+                for arg in args {
+                    if let kt_front::types::TypeArg::Type(_, inner) = arg {
+                        visit(inner, generic_inner, found);
+                    }
+                }
+            }
+            other => visit(other, generic_inner, found),
+        }
+    }
     // A constructor's `return_type` is its class, which no signature names (only the parameters are).
     let visit_function =
         |function: &FunctionSymbol<'_>, found: &mut HashSet<String>, result: bool| {
             for param in &function.params {
-                visit(&param.ty, &generic_inner, found);
+                if result && param.vararg_element.is_none() {
+                    visit_result(&param.ty, &generic_inner, found);
+                } else {
+                    visit(&param.ty, &generic_inner, found);
+                }
             }
             if result {
-                visit(&function.return_type, &generic_inner, found);
+                visit_result(&function.return_type, &generic_inner, found);
             }
             if let Some(receiver) = &function.receiver {
                 visit(receiver, &generic_inner, found);

@@ -8,7 +8,7 @@ use crate::package::{
     LocalDelegatedSignature, MetaAnnotation, TypeArgRef, TypeSignature, ValueParameter,
     abbreviated_type, annotation_message, bound_message, extension_function_annotation,
     local_delegated_message, parameter_flags, return_type_message, type_argument_message,
-    type_parameter_message, value_type_message,
+    type_parameter_message, value_type_message, value_type_message_outer,
 };
 use crate::proto::Message;
 use crate::string_table::StringTable;
@@ -229,7 +229,9 @@ fn property_type_message(strings: &mut StringTable, property: &PropertySignature
                 ty.message(FIELD_TYPE_ARGUMENT, type_argument);
             }
             ty.int32(FIELD_TYPE_CLASS_NAME, class_name);
-            if let Some(outer) = crate::package::outer_type_message(strings, &property.class_name) {
+            if let Some(outer) =
+                crate::package::outer_type_message(strings, &property.class_name, &[])
+            {
                 ty.message(FIELD_TYPE_OUTER_TYPE, outer);
             }
             if property.extension {
@@ -365,7 +367,7 @@ fn constructor_message(strings: &mut StringTable, constructor: &ConstructorSigna
         message.int32(FIELD_CONSTRUCTOR_FLAGS, flags);
     }
     for parameter in &constructor.parameters {
-        let value = value_parameter(strings, parameter);
+        let value = value_parameter(strings, parameter, &[]);
         message.message(FIELD_CONSTRUCTOR_VALUE_PARAMETER, value);
     }
     let name = constructor.jvm_name.as_deref().unwrap_or("<init>");
@@ -414,8 +416,12 @@ fn function_message(
         let receiver_type = value_type_message(strings, receiver);
         message.message(FIELD_FUNCTION_RECEIVER_TYPE, receiver_type);
     }
-    for parameter in &function.parameters {
-        let value = value_parameter(strings, parameter);
+    for (index, parameter) in function.parameters.iter().enumerate() {
+        let outer = function
+            .parameter_outer_arguments
+            .get(index)
+            .map_or(&[][..], Vec::as_slice);
+        let value = value_parameter(strings, parameter, outer);
         message.message(FIELD_FUNCTION_VALUE_PARAMETER, value);
     }
     // The flag `hasAnnotations` (bit 0) is set when the function has annotations.
@@ -740,7 +746,11 @@ pub fn encode_class(
     (encode_bytes(&data), strings.into_strings())
 }
 
-fn value_parameter(strings: &mut StringTable, parameter: &ValueParameter) -> Message {
+fn value_parameter(
+    strings: &mut StringTable,
+    parameter: &ValueParameter,
+    outer_arguments: &[TypeArgRef],
+) -> Message {
     let mut value = Message::new();
     let flags = parameter_flags(parameter);
     if flags != 0 {
@@ -752,7 +762,7 @@ fn value_parameter(strings: &mut StringTable, parameter: &ValueParameter) -> Mes
     );
     value.message(
         FIELD_VALUE_PARAMETER_TYPE,
-        value_type_message(strings, parameter),
+        value_type_message_outer(strings, parameter, outer_arguments),
     );
     if let Some(element) = &parameter.vararg_element {
         value.message(

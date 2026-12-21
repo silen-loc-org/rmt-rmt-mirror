@@ -420,7 +420,10 @@ impl<'a> Session<'a> {
                         Some(id) => Type::param(id),
                         None => Type::Error,
                     },
-                    Some(Classifier::Class(id)) => Type::class(id, args),
+                    Some(Classifier::Class(id)) => {
+                        let outer = self.inner_outer_args(&id, parts, context)?;
+                        Type::class(id, args).with_outer_args(outer)
+                    }
                     Some(Classifier::TypeAlias(package, name)) => {
                         match self.alias(&package, &name)? {
                             Some(alias) => {
@@ -459,6 +462,72 @@ impl<'a> Session<'a> {
                 })
             }
         }
+    }
+
+    /// The type arguments of the outer class of an inner class type: `Outer<String>.In` gives `String`, and `In`
+    /// named inside `Outer<U>` gives the outer's own type parameters (`Outer<U>.In`). Empty when the outer class
+    /// is not generic or its arguments are not known. Derived from kotlinc output (probe `g1` of row 15u20c1: the
+    /// result `In` of `Outer<U>` has the `Signature` `()LOuter<TU;>.In;`). The source declarations decide, not the
+    /// class symbols: a symbol is built from the types of its members, which name inner classes again.
+    fn inner_outer_args(
+        &self,
+        id: &ClassId,
+        parts: &[kt_parse::ast::TypePart],
+        context: &TypeContext,
+    ) -> Result<Vec<TypeArg>, String> {
+        let Some(source) = self.module.classes.get(id) else {
+            return Ok(Vec::new());
+        };
+        if !source.declaration.modifiers.has("inner") {
+            return Ok(Vec::new());
+        }
+        let Some(outer_id) = source.outer.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let Some(outer) = self.module.classes.get(outer_id) else {
+            return Ok(Vec::new());
+        };
+        // Only a class that is not inner itself: the parameters of an inner chain are not written yet (row 15u38u4).
+        if outer.declaration.type_parameters.is_empty() || outer.declaration.modifiers.has("inner")
+        {
+            return Ok(Vec::new());
+        }
+        let written = match parts
+            .len()
+            .checked_sub(2)
+            .and_then(|index| parts.get(index))
+        {
+            Some(part) if !part.arguments.is_empty() => {
+                let mut args = Vec::new();
+                for argument in &part.arguments {
+                    args.push(match argument {
+                        kt_parse::ast::TypeArgument::Star => TypeArg::Star,
+                        kt_parse::ast::TypeArgument::Type { variance, ty } => {
+                            let variance = match variance.as_deref() {
+                                Some("in") => Variance::In,
+                                Some("out") => Variance::Out,
+                                _ => Variance::Invariant,
+                            };
+                            TypeArg::Type(variance, self.type_of(ty, context)?)
+                        }
+                    });
+                }
+                Some(args)
+            }
+            _ => None,
+        };
+        if let Some(args) = written {
+            return Ok(args);
+        }
+        // Named without arguments inside the outer class: its own type parameters, when the scope has them all.
+        let mut args = Vec::new();
+        for parameter in &outer.declaration.type_parameters {
+            match context.param(&parameter.name) {
+                Some(id) => args.push(TypeArg::Type(Variance::Invariant, Type::param(id))),
+                None => return Ok(Vec::new()),
+            }
+        }
+        Ok(args)
     }
 
     /// The type that a typealias of a package expands to, when the name is an alias.

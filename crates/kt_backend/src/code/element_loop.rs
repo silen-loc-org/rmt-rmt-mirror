@@ -913,6 +913,10 @@ pub fn is_reflect_function(id: &kt_front::names::ClassId) -> bool {
 /// Whether a type has type arguments that a `Signature` writes: a class with type arguments, or an
 /// array whose element does (an array of a plain class has none).
 pub fn has_type_arguments(ty: &Type) -> bool {
+    // An inner class of a generic class is written with its outer type's arguments (row 15u20c1).
+    if !ty.outer_args().is_empty() {
+        return true;
+    }
     match ty {
         Type::Param { .. } => true,
         Type::Class { id, args, .. } if id.internal_name() == "kotlin/Array" => {
@@ -1152,6 +1156,36 @@ pub(super) fn generic_text(
                 _ => Ok(format!("[{OBJECT_DESCRIPTOR}")),
             }
         }
+        // An inner class of a generic class, named with its outer type's arguments: `LOuter<TU;>.In;`, the outer
+        // arguments first (derived from kotlinc output, probe `g1` of row 15u20c1: `()LOuter<TU;>.In;`). One level
+        // of inner classes only; the own arguments of such a class are not written yet.
+        Type::Class { id, args, .. }
+            if !ty.outer_args().is_empty() && id.relative.matches('.').count() == 1 =>
+        {
+            if !args.is_empty() {
+                return Err(format!(
+                    "type {}: an inner class with type arguments of its own named with its outer type's arguments is not lowered yet (row 15u20j1)",
+                    id.internal_name()
+                ));
+            }
+            let full = jvm_name(&id.internal_name());
+            let (outer, simple) = full
+                .rsplit_once('$')
+                .ok_or_else(|| format!("inner class name {full} has no outer class"))?;
+            let mut text = format!("L{outer}<");
+            for argument in ty.outer_args() {
+                match argument {
+                    TypeArg::Type(_, argument) => {
+                        text.push_str(&generic_argument(argument, module, scope, mode)?)
+                    }
+                    TypeArg::Star => text.push('*'),
+                }
+            }
+            text.push_str(">.");
+            text.push_str(simple);
+            text.push(';');
+            Ok(text)
+        }
         Type::Class { id, args, .. } if !args.is_empty() => {
             // A function type of reflection is `KFunction` of its result, as kotlinc writes it.
             let reflect = is_reflect_function(id);
@@ -1342,6 +1376,16 @@ pub fn type_signature_ref(
             flexible: flexible_type_ref(class_scope, scope, ty)?,
         }),
     }
+}
+
+/// The type arguments of the outer class of an inner class type, as the metadata writes them in its
+/// `outer_type` (`Outer<U>` of `Outer<U>.In`); empty for any other type (row 15u20c1).
+pub fn outer_type_argument_refs(
+    class_scope: &[(TypeParamId, String)],
+    scope: &[(TypeParamId, String)],
+    ty: &Type,
+) -> Result<Vec<kt_metadata::TypeArgRef>, String> {
+    type_args_refs(class_scope, scope, ty.outer_args())
 }
 
 /// The type arguments of a class type as the metadata records them: a class by its name, or a type

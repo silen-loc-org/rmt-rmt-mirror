@@ -2008,6 +2008,20 @@ pub fn lower_function<'a>(
             &scope,
             &symbol.return_type,
         )?,
+        // A `vararg` is not written with its outer arguments yet: its scan refuses it (row 15u20j1a).
+        parameter_outer_arguments: symbol
+            .params
+            .iter()
+            .map(|value| match &value.vararg_element {
+                Some(_) => Ok(Vec::new()),
+                None => code::outer_type_argument_refs(&fields.type_params, &scope, &value.ty),
+            })
+            .collect::<Result<_, String>>()?,
+        return_outer_arguments: code::outer_type_argument_refs(
+            &fields.type_params,
+            &scope,
+            &symbol.return_type,
+        )?,
         return_nullable: code::is_marked_nullable(&symbol.return_type),
         return_type_parameter: type_parameter_name(
             &fields.type_params,

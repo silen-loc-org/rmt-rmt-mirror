@@ -58,6 +58,12 @@ pub(super) fn delegated_member_signature(
         return_nullable: code::is_marked_nullable(ret),
         return_type_parameter: code::type_parameter_reference(class_scope, scope, ret),
         return_arguments: code::type_argument_refs(class_scope, scope, ret)?,
+        parameter_outer_arguments: member
+            .params
+            .iter()
+            .map(|parameter| code::outer_type_argument_refs(class_scope, scope, &parameter.ty))
+            .collect::<Result<_, String>>()?,
+        return_outer_arguments: code::outer_type_argument_refs(class_scope, scope, ret)?,
         return_alias: code::type_alias_ref(class_scope, scope, ret)?,
         return_extension: ret.is_extension_function(),
         return_flexible: code::flexible_type_ref(class_scope, scope, ret)?,
