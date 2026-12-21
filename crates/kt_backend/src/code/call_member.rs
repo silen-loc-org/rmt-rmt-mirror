@@ -2276,6 +2276,25 @@ pub(super) fn call_member<'a>(
         ));
         return Ok(return_part);
     }
+    // A suspend member called from a suspend lambda's state machine takes its continuation, the state machine
+    // itself (`aload_0; checkcast Continuation`), last, and returns `Object` (the suspension point's result).
+    // Derived from kotlinc 2.4.21 output (fixture `seqyield15u35f2`: `aload_0; checkcast Continuation;
+    // invokevirtual SequenceScope.yield:(Object, Continuation)Object`).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/coroutines/CoroutineTransformerMethodVisitor.kt
+    if code.suspend_state && function.flags.suspend {
+        let close = descriptor
+            .rfind(')')
+            .expect("a descriptor has a closing parenthesis");
+        descriptor = format!(
+            "{}Lkotlin/coroutines/Continuation;)Ljava/lang/Object;",
+            &descriptor[..close]
+        );
+        code.insn(Insn::Var(op::ALOAD, 0));
+        code.insn(Insn::Type(
+            op::CHECKCAST,
+            "kotlin/coroutines/Continuation".to_owned(),
+        ));
+    }
     code.insn(Insn::Method(
         opcode,
         owner,

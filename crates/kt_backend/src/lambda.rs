@@ -366,13 +366,28 @@ pub fn box_value<'a>(code: &mut Code<'a>, descriptor: &str) -> String {
         && !code.inside_condition
         && code.expansion_inline_only;
     let expansion_before = code.line_expansion_before.take();
-    code.insn(Insn::Method(
-        op::INVOKESTATIC,
-        owner.to_owned(),
-        "valueOf".to_owned(),
-        format!("({parameter})L{owner};"),
-        false,
-    ));
+    // A suspend lambda's state machine boxes through `Boxing.boxInt` and its siblings, as kotlinc's coroutine bodies do
+    // (derived from kotlinc 2.4.21 output, fixture `seqyield15u35f2`).
+    if code.suspend_state {
+        let name = format!("box{}", &owner["java/lang/".len()..])
+            .replace("Integer", "Int")
+            .replace("Character", "Char");
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/coroutines/jvm/internal/Boxing".to_owned(),
+            name,
+            format!("({parameter})L{owner};"),
+            false,
+        ));
+    } else {
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            owner.to_owned(),
+            "valueOf".to_owned(),
+            format!("({parameter})L{owner};"),
+            false,
+        ));
+    }
     // The line an expansion wrote before its value's boxing is kotlinc's next mark, which comes after the
     // `valueOf` (derived from kotlinc output: `s?.isEmpty()` has no line at its `valueOf`, `s.isEmpty()`
     // has its line at the `areturn`).
@@ -1615,8 +1630,11 @@ fn lambda_with<'a>(
         facades.next_reference(&code.owner, &code.function_name)
     };
     // The state machine of a suspend lambda (`sequence { yield(..) }`, row 15u35f2a).
-    if let Some(yields) = &yields {
-        return crate::suspend::sequence_lambda(code, facades, number, yields);
+    if let Some(shape) = &yields {
+        if let crate::suspend::Shape::General(general) = shape {
+            return crate::suspend::general_lambda(code, facades, number, general, lambda);
+        }
+        return crate::suspend::sequence_lambda(code, facades, number, shape);
     }
     // A lambda of a public inline body is a class of its owner, as kotlinc makes it, when it captures
     // locals only (a SAM conversion is not lowered as a class yet).

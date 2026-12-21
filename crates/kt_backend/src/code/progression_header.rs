@@ -1427,10 +1427,20 @@ pub(super) fn bound_operand<'a>(
             }
             match expr {
                 Expr::GetLocal { id, ty, .. }
-                    if !code.shared_locals.contains(id)
+                    if code.slots.contains_key(id)
+                        && !code.shared_locals.contains(id)
                         && descriptor(ty).is_ok_and(|d| d == elem) =>
                 {
                     Ok(Operand::Slot(code.slot_of(*id)?.0))
+                }
+                // A captured `val` is a field of the class, read at each test (row 15u35f2h1).
+                Expr::GetLocal { id, ty, .. }
+                    if !code.slots.contains_key(id)
+                        && code.captured_fields.contains_key(id)
+                        && !code.shared_locals.contains(id)
+                        && descriptor(ty).is_ok_and(|d| d == elem) =>
+                {
+                    Ok(Operand::Captured(*id))
                 }
                 other => {
                     let pushed = expression(code, facades, other)?;

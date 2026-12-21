@@ -958,6 +958,10 @@ pub struct Code<'a> {
     pub last_expansion_jumps: bool,
     /// Whether the code is the body of a lambda, whose lambdas are named after it (`main$lambda$0$0`).
     pub is_lambda: bool,
+    /// Whether the code is the `invokeSuspend` body of a suspend lambda's state machine (`suspend.rs:general_body`):
+    /// a call of a suspend member takes the state machine as its continuation, and returns `Object`, which
+    /// `suspend/transform.rs` turns into the suspension point.
+    pub suspend_state: bool,
     /// The first slot that is free: locals and temporaries are allocated from it, and a scope frees
     /// the slots of its locals when it ends.
     next_slot: u16,
@@ -1473,10 +1477,12 @@ const WIDENED_PROGRESSIONS: [(&str, &str); 3] = [
     ),
 ];
 
-/// How a loop's bound is read: a constant folded into the test, or a slot that holds it.
+/// How a loop's bound is read: a constant folded into the test, a slot that holds it, or a captured `val` that is a
+/// field of the class (read in the test at each iteration, as kotlinc reads it; row 15u35f2h1).
 enum Operand {
     Const(i32),
     Slot(u16),
+    Captured(LocalId),
 }
 
 /// The character sequence a `for` loop indexes: a `String` caches its length, a `CharSequence` reads

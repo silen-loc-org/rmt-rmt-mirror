@@ -690,6 +690,11 @@ pub(super) fn progression_loop<'a>(
                 code.load(elem, bound);
                 compare_and_jump(code, elem, op::IF_ICMPGE, finish);
             }
+            (_, Operand::Captured(id)) => {
+                code.load(elem, counter);
+                crate::code::load_capture(code, id)?;
+                compare_and_jump(code, elem, op::IF_ICMPGE, finish);
+            }
         }
         branch(code, facades, body)?;
         code.mark(increment);
@@ -742,30 +747,23 @@ pub(super) fn progression_loop<'a>(
                 }
                 let slot = code.temporary(bound_type);
                 code.store(bound_type, slot);
-                (slot, step)
+                (Operand::Slot(slot), step)
             }
             _ => {
-                let slot = match early {
-                    Some(slot) => slot,
-                    None => {
-                        let Operand::Slot(slot) =
-                            bound_operand(code, facades, &progression.last, None, elem)?
-                        else {
-                            return Err("a for loop over a progression of another type is not lowered yet (row 15r45c1)".to_owned());
-                        };
-                        slot
-                    }
+                let bound = match early {
+                    Some(slot) => Operand::Slot(slot),
+                    None => bound_operand(code, facades, &progression.last, None, elem)?,
                 };
-                (slot, if kind == Kind::Down { -1 } else { 1 })
+                (bound, if kind == Kind::Down { -1 } else { 1 })
             }
         };
         // `downTo` tests `bound > k` at the head; the others `k > bound`.
         if kind == Kind::Down || matches!(kind, Kind::Step(by) if by < 0) {
-            code.load(elem, bound);
+            load_bound(code, elem, &bound)?;
             code.load(elem, counter);
         } else {
             code.load(elem, counter);
-            code.load(elem, bound);
+            load_bound(code, elem, &bound)?;
         }
         compare_and_jump(code, elem, op::IF_ICMPGT, finish);
         let body_start = code.here();
@@ -774,13 +772,29 @@ pub(super) fn progression_loop<'a>(
         code.mark(increment);
         code.line_mark_again(line);
         code.load(elem, counter);
-        code.load(elem, bound);
+        load_bound(code, elem, &bound)?;
         compare_and_jump(code, elem, op::IF_ICMPEQ, finish);
         step_counter(code, elem, counter, by);
         code.insn(Insn::Jump(op::GOTO, body_start));
     }
     code.mark(finish);
     code.close_scope(scope, finish);
+    Ok(())
+}
+
+/// Pushes a progression bound for the non-head-test loop: a slot is read from its local, a captured
+/// bound is read from the capture (a field of the state machine or lambda), as kotlinc reads
+/// `getfield` at each comparison (fixture seqgen15u35f2h3).
+fn load_bound(code: &mut Code<'_>, elem: &str, bound: &Operand) -> Result<(), String> {
+    match *bound {
+        Operand::Slot(slot) => code.load(elem, slot),
+        Operand::Captured(id) => {
+            crate::code::load_capture(code, id)?;
+        }
+        Operand::Const(_) => {
+            return Err("a constant bound of a non-head-test loop is not lowered yet".to_owned());
+        }
+    }
     Ok(())
 }
 

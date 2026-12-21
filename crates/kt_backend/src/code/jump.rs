@@ -551,7 +551,7 @@ pub(super) fn if_value<'a>(
     code.branch_block = false;
     // A `Nothing` branch leaves no value: an inlined `error(..)` ends with its `athrow`, and its
     // expansion's descriptor (`java.lang.Void`) is not a value of the `if`'s type.
-    let pushed = nothing_branch_pushes_nothing(then, pushed?);
+    let pushed = nothing_branch_end(code, then, pushed?);
     // An erased read of a type parameter as the primitive `if` (`if (w.v > 1) w.v else 0` of `W<Int>`) is unboxed
     // in its branch, as kotlinc reads it (derived from kotlinc output, row 15u37l2ma).
     let pushed = unbox_erased_checked(code, then, pushed, result, false)?;
@@ -623,7 +623,7 @@ pub(super) fn if_value<'a>(
     };
     lateinit_join(code, split, is_nothing(&otherwise.ty()));
     code.branch_block = false;
-    let pushed = nothing_branch_pushes_nothing(otherwise, pushed?);
+    let pushed = nothing_branch_end(code, otherwise, pushed?);
     let pushed = unbox_erased_checked(code, otherwise, pushed, result, false)?;
     let pushed = box_branch(code, pushed, result, &otherwise.ty(), if_ty);
     check_branch(&pushed, result)?;
@@ -773,6 +773,27 @@ pub(super) fn box_branch(
     } else {
         pushed
     }
+}
+
+/// The end of a `Nothing` call that is a branch of an `if` value (`if (c) stop() else 3`, `if (true) stop() else 3`):
+/// the call's value is dropped and kotlinc's `KotlinNothingValueException` ends the branch, with no `goto` to the join
+/// (`nothing_call_end`). Derived from kotlinc output, probes `x1` (`q5`, `r1`, `r4`, `r5`) and `x2` (`r6`) of row
+/// 15h246b3a1: `invokestatic stop; pop; new KotlinNothingValueException; dup; invokespecial; athrow` in the branch.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitWhen
+pub(super) fn nothing_branch_end(code: &mut Code<'_>, branch: &Expr<'_>, pushed: String) -> String {
+    if is_nothing(&branch.ty()) {
+        // A block branch ends with its last statement's call (`if (c) { stop() } else 3`): the block's code is the
+        // call's, kotlinc writes the same bytes as for the bare call (probe `b3`).
+        let tail = match branch {
+            Expr::Block { statements, .. } => match statements.last() {
+                Some(Statement::Expr(last)) => last,
+                _ => branch,
+            },
+            other => other,
+        };
+        nothing_call_end(code, tail, &pushed);
+    }
+    nothing_branch_pushes_nothing(branch, pushed)
 }
 
 /// The value a branch of an `if` leaves: none for a `Nothing` branch, whatever its expansion's descriptor

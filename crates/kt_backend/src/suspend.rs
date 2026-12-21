@@ -1,7 +1,7 @@
 //! A suspend lambda: the class of `sequence { .. }` or `iterator { .. }`, a `RestrictedSuspendLambda` state
 //! machine (rows 15u35f2a, 15u35f2a2, 15u35f2b, 15u35f2b1, 15u35f2d, 15u35f2e, 15u35f2f). Three bodies are built
-//! (`Shape`): a straight list of `yield(<constant of Int, Long or String>)` and `yieldAll(<Int source>)` calls
-//! (`Shape::Yields`, with an optional `String` local `val s = ".."` read by `yield(s.length)`, row 15u35f2b2), a counter
+//! (`Shape`): a straight list of `yield(..)` and `yieldAll(..)` calls and `val`s, whose body `Code` lowers and
+//! `suspend/transform.rs` turns into the state machine (`Shape::General`, rows 15u35f2h1 and 15u35f2h2), a counter
 //! loop `var i = c; while (true) { yield(i or i * c); i++ or i += c }` over `Int` with `i` spilled to `I$0`
 //! (`Shape::Counter`), a `for (x in list) yield(x * c)` over a captured `List<Int>`, with the list in the field
 //! `$list` (`Shape::Iterate`), and a loop whose `if` is an inlined `run` or `none` that reads a `var` boxed in a
@@ -34,6 +34,8 @@ use std::collections::HashMap;
 use crate::code::Code;
 use crate::facade::JAVA_8_MAJOR_VERSION;
 use crate::module::Module;
+
+mod transform;
 
 const SCOPE: &str = "kotlin/sequences/SequenceScope";
 const CONTINUATION: &str = "kotlin/coroutines/Continuation";
@@ -93,64 +95,41 @@ impl Element {
     }
 }
 
-/// The value of one `yield` call: a constant of the element type.
-pub(crate) enum YieldValue {
-    Int(i32),
-    Long(i64),
-    String(String),
-    /// A `Double` constant (`ldc2_w`, `Boxing.boxDouble`), row 15u35f2a2a.
-    Double(f64),
-    /// A `Char` constant (pushed as an `int`, `Boxing.boxChar`), row 15u35f2a2a.
-    Char(u16),
-    /// A `Boolean` constant (`iconst_0` or `iconst_1`, `Boxing.boxBoolean`), row 15u35f2a2a.
-    Boolean(bool),
-    /// `yieldAll(..)` of a constant `Int` source (row 15u35f2e): the `Iterable` or `Sequence` overload.
-    All(Source),
-    /// `s.length` of the `String` local `s` (row 15u35f2b2): `aload 3; invokevirtual String.length; boxInt`.
-    Length,
-}
-
-/// `val s = "<text>"` before the yields (row 15u35f2b2): a `String` local in slot 3, which the yields that read
-/// it (`yield(s.length)`) keep live across their suspension points, so it is spilled to `L$1`. Derived from kotlinc
-/// 2.4.21 output (fixture `seqobj15u35f2b2`).
-pub(crate) struct StringLocal {
-    /// The line of `val s = ..`, which the string constant's store is on.
-    pub line: u32,
-    /// The name of `s`.
-    pub name: String,
-    /// The text of `s`.
-    pub value: String,
-}
-
-/// The source of a `yieldAll(..)`: `listOf(c, ..)` (an `Iterable`, from a vararg array), `c1..c2` (an
-/// `IntRange`) or `sequenceOf(c, ..)` (a `Sequence`, from a vararg array). Derived from kotlinc 2.4.21 output
-/// (probes `yall1` to `yall4`, fixture `seqyieldall15u35f2e`).
-pub(crate) enum Source {
-    List(Vec<i32>),
-    Range(i32, i32),
-    Sequence(Vec<i32>),
-}
-
-/// The yields of a suspend lambda: the line and the value of each, and the line of its end.
-pub(crate) struct Yields {
-    /// The line of the lambda (`sequence {`), which the state machine's own code is on.
-    pub line: u32,
+/// A suspend lambda that is the body of `sequence { .. }` or `iterator { .. }` whose statements are calls of the scope's
+/// `yield` and `yieldAll` and `val` declarations, which `Code` lowers as the state machine's body (`general_lambda`,
+/// row 15u35f2h1).
+/// `captured` are the lambda's captured locals (not shared cells): the state machine keeps each in a field `$name`,
+/// read as `aload_0; getfield` in place (row 15u35f2h2).
+pub(crate) struct General {
     /// The element type of the `sequence { }`.
     pub element: Element,
-    pub lines: Vec<u32>,
-    pub values: Vec<YieldValue>,
-    pub end_line: u32,
-    /// The name of the builder function (`sequence`, or `iterator` for row 15u35f2f): the scope's name is
-    /// `$this$<builder>`.
-    pub builder: String,
-    /// The `String` local declared before the yields (row 15u35f2b2), if any.
-    pub local: Option<StringLocal>,
+    pub captured: Vec<(LocalId, String, Type)>,
+}
+
+/// The body of a `General` lambda (row 15u35f2h1): any body whose captures are locals of their value (not shared
+/// cells). `Code` lowers its statements, and `suspend/transform.rs` makes each suspension point (a call of a suspend
+/// member) a state; a body without one is refused there.
+fn general_shape(lambda: &Lambda<'_>, element: Element) -> Option<General> {
+    let captured = lambda
+        .captures
+        .iter()
+        .map(|capture| match capture {
+            Capture::Local {
+                id,
+                name,
+                ty,
+                shared: false,
+            } => Some((*id, name.clone(), ty.clone())),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(General { element, captured })
 }
 
 /// The shape of a suspend lambda that is the body of `sequence { .. }`, which the state machine of its
 /// row builds: a straight list of yields of constants (row 15u35f2a), or a counter loop (row 15u35f2b).
 pub(crate) enum Shape {
-    Yields(Yields),
+    General(General),
     Counter(Counter),
     Iterate(Iterate),
     Filter(Filter),
@@ -160,7 +139,7 @@ impl Shape {
     /// The element type of the `sequence { }`.
     fn element(&self) -> Element {
         match self {
-            Shape::Yields(yields) => yields.element,
+            Shape::General(general) => general.element,
             Shape::Counter(_) | Shape::Iterate(_) | Shape::Filter(_) => Element::Int,
         }
     }
@@ -332,7 +311,7 @@ pub(crate) fn sequence_shape(
     if sequence && let Some(iterate) = iterate_loop(lambda, element, statements, *end_line, names) {
         return Some(Shape::Iterate(iterate));
     }
-    straight_yields(lambda, element, statements, *end_line, names).map(Shape::Yields)
+    general_shape(lambda, element).map(Shape::General)
 }
 
 /// `for (x in list) yield(x * c)` over a captured `List<Int>` (row 15u35f2d): the one captured value is
@@ -886,218 +865,6 @@ fn counter_step(statement: &Expr<'_>, id: &LocalId) -> Option<(i32, u32)> {
     }
 }
 
-/// The element of a `yieldAll` argument's source, which is an `Int` constant or a list of them.
-fn int_constant_of(expr: &Expr<'_>) -> Option<i32> {
-    match crate::code::const_property_value_in(expr, &|_| None)? {
-        kt_asm::symbols::Constant::Int(value) => Some(value),
-        _ => None,
-    }
-}
-
-/// The vararg elements of a call to a stdlib `vararg` function of `facade` (`CollectionsKt.listOf`), two or
-/// more `Int` constants (the one-element overloads are not measured yet).
-fn vararg_ints(args: &[Argument<'_>]) -> Option<Vec<i32>> {
-    let [Argument::Vararg(elements, _)] = args else {
-        return None;
-    };
-    if elements.len() < 2 {
-        return None;
-    }
-    let mut values = Vec::with_capacity(elements.len());
-    for (spread, element) in elements {
-        if *spread {
-            return None;
-        }
-        values.push(int_constant_of(element)?);
-    }
-    Some(values)
-}
-
-/// The source of `yieldAll(..)` (row 15u35f2e): `listOf(c, c, ..)`, `c1..c2`, or `sequenceOf(c, c, ..)`.
-fn yield_all_source(value: &Expr<'_>) -> Option<Source> {
-    match value {
-        Expr::Call { function, args, .. }
-            if function.name == "listOf"
-                && matches!(&function.owner, Owner::Package { facade: Some(facade), .. } if facade == "kotlin/collections/CollectionsKt") =>
-        {
-            vararg_ints(args).map(Source::List)
-        }
-        Expr::Call { function, args, .. }
-            if function.name == "sequenceOf"
-                && matches!(&function.owner, Owner::Package { facade: Some(facade), .. } if facade == "kotlin/sequences/SequencesKt") =>
-        {
-            vararg_ints(args).map(Source::Sequence)
-        }
-        Expr::Call {
-            function,
-            dispatch: Some(start),
-            args,
-            ..
-        } if function.name == "rangeTo"
-            && matches!(&function.owner, Owner::Class(class) if class.internal_name() == INT) =>
-        {
-            let [Argument::Value(end)] = args.as_slice() else {
-                return None;
-            };
-            Some(Source::Range(
-                int_constant_of(start)?,
-                int_constant_of(end)?,
-            ))
-        }
-        _ => None,
-    }
-}
-
-/// The yields of a suspend lambda whose body is a straight list of `yield(<constant of the element type>)`
-/// calls (row 15u35f2a, 15u35f2a2), and of `yieldAll(<source>)` calls over `Int` (row 15u35f2e).
-fn straight_yields(
-    lambda: &Lambda<'_>,
-    element: Element,
-    statements: &[Statement<'_>],
-    end_line: u32,
-    names: &HashMap<LocalId, String>,
-) -> Option<Yields> {
-    if !lambda.captures.is_empty() {
-        return None;
-    }
-    // `val s = "<text>"` before the yields (row 15u35f2b2): only an `Int` sequence whose yields read it.
-    let (local, statements) = match statements.split_first() {
-        Some((
-            Statement::Local {
-                id,
-                value: Some(value),
-                line,
-            },
-            rest,
-        )) if element == Element::Int => {
-            let value = crate::code::constant_string_text(value, &|_| None)?;
-            let local = StringLocal {
-                line: *line,
-                name: names.get(id)?.clone(),
-                value,
-            };
-            (Some((*id, local)), rest)
-        }
-        _ => (None, statements),
-    };
-    let local_id = local.as_ref().map(|(id, _)| *id);
-    let mut yields = Yields {
-        line: lambda.line,
-        element,
-        lines: Vec::new(),
-        values: Vec::new(),
-        end_line,
-        builder: lambda.receiver_name.clone()?,
-        local: local.map(|(_, local)| local),
-    };
-    for statement in statements {
-        let Statement::Expr(Expr::Call {
-            function,
-            args,
-            line,
-            ..
-        }) = statement
-        else {
-            return None;
-        };
-        let is_scope = matches!(&function.owner, Owner::Class(id) if id.internal_name() == SCOPE);
-        let [Argument::Value(value)] = args.as_slice() else {
-            return None;
-        };
-        if !is_scope {
-            return None;
-        }
-        let value = match function.name.as_str() {
-            // `s.length` of the `String` local (row 15u35f2b2): `aload 3; invokevirtual String.length`.
-            "yield" if reads_length(value, local_id) => YieldValue::Length,
-            "yield" => {
-                // A constant of the element type, folded as kotlinc folds it (`yield(1 + 2)` is `3`,
-                // `yield("y" + "z")` is `"yz"`).
-                match element {
-                    Element::String => {
-                        YieldValue::String(crate::code::constant_string_text(value, &|_| None)?)
-                    }
-                    // `Double`, `Char` and `Boolean` literals (row 15u35f2a2a). `0.0` and `1.0` are `dconst`
-                    // (not built), so they are refused.
-                    Element::Double => {
-                        match crate::code::const_property_value_in(value, &|_| None)? {
-                            kt_asm::symbols::Constant::Double(value)
-                                if value.to_bits() != 0.0f64.to_bits() && value != 1.0 =>
-                            {
-                                YieldValue::Double(value)
-                            }
-                            _ => return None,
-                        }
-                    }
-                    Element::Char => match value {
-                        Expr::Const {
-                            value: FirConstant::Char(value),
-                            ..
-                        } => YieldValue::Char(*value),
-                        _ => return None,
-                    },
-                    Element::Boolean => match value {
-                        Expr::Const {
-                            value: FirConstant::Boolean(value),
-                            ..
-                        } => YieldValue::Boolean(*value),
-                        _ => return None,
-                    },
-                    _ => match (
-                        element,
-                        crate::code::const_property_value_in(value, &|_| None)?,
-                    ) {
-                        (Element::Int, kt_asm::symbols::Constant::Int(value)) => {
-                            YieldValue::Int(value)
-                        }
-                        (Element::Long, kt_asm::symbols::Constant::Long(value)) => {
-                            YieldValue::Long(value)
-                        }
-                        _ => return None,
-                    },
-                }
-            }
-            // A `yieldAll` is not built next to the `String` local (not measured).
-            "yieldAll" if element == Element::Int && local_id.is_none() => {
-                YieldValue::All(yield_all_source(value)?)
-            }
-            _ => return None,
-        };
-        yields.lines.push(*line);
-        yields.values.push(value);
-    }
-    // The local is built only when a yield reads it: a local that no yield reads is not measured.
-    if local_id.is_some()
-        && !yields
-            .values
-            .iter()
-            .any(|value| matches!(value, YieldValue::Length))
-    {
-        return None;
-    }
-    (!yields.values.is_empty()).then_some(yields)
-}
-
-/// Whether `value` is `s.length` of the `String` local `id` (row 15u35f2b2): a `length` property of `String`
-/// on the local.
-fn reads_length(value: &Expr<'_>, id: Option<LocalId>) -> bool {
-    let Some(id) = id else {
-        return false;
-    };
-    let Expr::GetProperty {
-        property: kt_front::fir::PropertyTarget::Property(symbol),
-        dispatch: Some(receiver),
-        extension: None,
-        ..
-    } = value
-    else {
-        return false;
-    };
-    symbol.name == "length"
-        && matches!(&symbol.owner, Owner::Class(class) if class.internal_name() == STRING)
-        && matches!(receiver.as_ref(), Expr::GetLocal { id: read, .. } if *read == id)
-}
-
 /// The labels, instructions and line numbers of one method's code.
 #[derive(Default)]
 struct Body {
@@ -1168,15 +935,6 @@ impl Body {
         }
     }
 
-    /// A `long` constant: `lconst_0`, `lconst_1`, else `ldc2_w`.
-    fn long(&mut self, value: i64) {
-        match value {
-            0 => self.op(op::LCONST_0),
-            1 => self.op(op::LCONST_1),
-            _ => self.insns.push(Insn::Ldc(Constant::Long(value))),
-        }
-    }
-
     fn local(&mut self, name: &str, descriptor: &str, slot: i32, start: usize, end: usize) {
         self.locals.push(LocalVariableNode {
             name: name.to_owned(),
@@ -1220,401 +978,6 @@ fn method_node(
         invisible_parameter_annotations: Vec::new(),
         annotable_parameters: None,
         code: Some(code),
-    }
-}
-
-/// The constructor `<init>(Continuation)`: `super(2, completion)`. A state machine with a captured `List`
-/// (`Shape::Iterate`) takes it first, and stores it in `$list` before the super call.
-fn constructor(class: &str, captured: Option<&Iterate>) -> MethodNode {
-    let mut b = Body::default();
-    let start = b.label();
-    b.mark(start);
-    if let Some(iterate) = captured {
-        b.var(op::ALOAD, 0);
-        b.var(op::ALOAD, 1);
-        b.field(
-            op::PUTFIELD,
-            class,
-            &format!("${}", iterate.captured),
-            LIST_DESC,
-        );
-    }
-    b.var(op::ALOAD, 0);
-    b.int(2);
-    let completion = if captured.is_some() { 2 } else { 1 };
-    b.var(op::ALOAD, completion);
-    b.method(
-        op::INVOKESPECIAL,
-        RESTRICTED,
-        "<init>",
-        "(ILkotlin/coroutines/Continuation;)V",
-    );
-    b.op(op::RETURN);
-    let end = b.label();
-    b.mark(end);
-    b.local("this", &format!("L{class};"), 0, start, end);
-    match captured {
-        Some(iterate) => {
-            b.local(&format!("${}", iterate.captured), LIST_DESC, 1, start, end);
-            b.local("$completion", CONT_DESC, 2, start, end);
-            method_node(
-                0,
-                "<init>",
-                "(Ljava/util/List;Lkotlin/coroutines/Continuation;)V",
-                Some(format!(
-                    "(Ljava/util/List<Ljava/lang/Integer;>;Lkotlin/coroutines/Continuation<-L{class};>;)V"
-                )),
-                b.finish(),
-            )
-        }
-        None => {
-            b.local("$completion", CONT_DESC, 1, start, end);
-            method_node(
-                0,
-                "<init>",
-                "(Lkotlin/coroutines/Continuation;)V",
-                Some(format!("(Lkotlin/coroutines/Continuation<-L{class};>;)V")),
-                b.finish(),
-            )
-        }
-    }
-}
-
-/// `invokeSuspend(Object)`: the state machine. Its state `k` (`label == k`) resumes after the `k`-th
-/// suspension point; the state after the last one returns `Unit`.
-///
-/// Layout, as kotlinc emits it: the scope is read from `L$0` into local 2, `COROUTINE_SUSPENDED` into
-/// local 3, then the `tableswitch` on `label`. Each state starts with `throwOnFailure(result)`; a state
-/// after a suspension point loads `result` again and pops it at the point's resume label. A suspension
-/// point stores the scope in `L$0` (nulled when the scope is not used after it), sets `label`, calls
-/// `yield`, and returns `COROUTINE_SUSPENDED` when the call suspends.
-fn invoke_suspend_yields(class: &str, yields: &Yields) -> MethodNode {
-    let count = yields.values.len();
-    // The vararg array of a `listOf`/`sequenceOf` source is local 3, so the marker is local 4 (probes `yall1`, `yall4`).
-    let arrays = yields.values.iter().any(|value| {
-        matches!(
-            value,
-            YieldValue::All(Source::List(_) | Source::Sequence(_))
-        )
-    });
-    // The `String` local is in slot 3, so the marker is local 4 (row 15u35f2b2).
-    let marker = if arrays || yields.local.is_some() {
-        4
-    } else {
-        3
-    };
-    let scope_name = format!("$this${}", yields.builder);
-    let stmt_line = |index: usize| {
-        if index < count {
-            yields.lines[index]
-        } else {
-            yields.end_line
-        }
-    };
-    let mut b = Body::default();
-    let start = b.label();
-    b.mark(start);
-    b.var(op::ALOAD, 0);
-    b.field(op::GETFIELD, class, "L$0", OBJECT_DESC);
-    b.type_insn(op::CHECKCAST, SCOPE);
-    b.var(op::ASTORE, 2);
-    b.method(
-        op::INVOKESTATIC,
-        "kotlin/coroutines/intrinsics/IntrinsicsKt",
-        "getCOROUTINE_SUSPENDED",
-        "()Ljava/lang/Object;",
-    );
-    let body = b.label();
-    b.mark(body);
-    // The state machine's own lines are the lambda's line (`line 1`).
-    b.line(body, yields.line);
-    b.var(op::ASTORE, marker);
-    b.var(op::ALOAD, 0);
-    b.field(op::GETFIELD, class, "label", "I");
-    let states: Vec<usize> = (0..=count).map(|_| b.label()).collect();
-    let default = b.label();
-    b.insns.push(Insn::TableSwitch {
-        min: 0,
-        max: count as i32,
-        default,
-        labels: states.clone(),
-    });
-    let pops: Vec<usize> = (0..count).map(|_| b.label()).collect();
-    // The `String` local's labels: the end of its first range (after its store), and the end of each reload.
-    let mut init_end = None;
-    let mut reload_ends: Vec<usize> = Vec::new();
-    for index in 0..=count {
-        b.mark(states[index]);
-        // The resume reloads the `String` local from `L$1` before `throwOnFailure` (row 15u35f2b2).
-        if index >= 1 && yields.local.is_some() {
-            b.var(op::ALOAD, 0);
-            b.field(op::GETFIELD, class, "L$1", OBJECT_DESC);
-            b.type_insn(op::CHECKCAST, "java/lang/String");
-            b.var(op::ASTORE, 3);
-            let reload = b.label();
-            b.mark(reload);
-            reload_ends.push(reload);
-        }
-        b.var(op::ALOAD, 1);
-        b.method(
-            op::INVOKESTATIC,
-            "kotlin/ResultKt",
-            "throwOnFailure",
-            "(Ljava/lang/Object;)V",
-        );
-        if index == 0 {
-            // `val s = "<text>"` is stored before the first yield, on its own line (row 15u35f2b2).
-            if let Some(local) = &yields.local {
-                let var_label = b.label();
-                b.mark(var_label);
-                b.line(var_label, local.line);
-                b.insns
-                    .push(Insn::Ldc(Constant::String(local.value.clone())));
-                b.var(op::ASTORE, 3);
-                let end = b.label();
-                b.mark(end);
-                init_end = Some(end);
-            }
-            let first = b.label();
-            b.mark(first);
-            b.line(first, stmt_line(0));
-        } else {
-            b.var(op::ALOAD, 1);
-            b.mark(pops[index - 1]);
-            b.line(pops[index - 1], stmt_line(index));
-            b.op(op::POP);
-        }
-        if index == count {
-            b.field(op::GETSTATIC, "kotlin/Unit", "INSTANCE", UNIT_DESC);
-            b.op(op::ARETURN);
-            continue;
-        }
-        // The suspension point `index`: the scope is the receiver, then the value, then the continuation.
-        b.var(op::ALOAD, 2);
-        // The value is pushed as its element type, and boxed as `Boxing` boxes it (`boxInt`, `boxLong`);
-        // a `String` is already a reference.
-        match &yields.values[index] {
-            YieldValue::All(source) => yield_all_value(&mut b, source),
-            YieldValue::Int(value) => {
-                b.int(*value);
-                b.method(
-                    op::INVOKESTATIC,
-                    "kotlin/coroutines/jvm/internal/Boxing",
-                    "boxInt",
-                    "(I)Ljava/lang/Integer;",
-                );
-            }
-            YieldValue::Long(value) => {
-                b.long(*value);
-                b.method(
-                    op::INVOKESTATIC,
-                    "kotlin/coroutines/jvm/internal/Boxing",
-                    "boxLong",
-                    "(J)Ljava/lang/Long;",
-                );
-            }
-            YieldValue::String(value) => b.insns.push(Insn::Ldc(Constant::String(value.clone()))),
-            YieldValue::Double(value) => {
-                b.insns.push(Insn::Ldc(Constant::Double(*value)));
-                b.method(
-                    op::INVOKESTATIC,
-                    "kotlin/coroutines/jvm/internal/Boxing",
-                    "boxDouble",
-                    "(D)Ljava/lang/Double;",
-                );
-            }
-            YieldValue::Char(value) => {
-                b.int(i32::from(*value));
-                b.method(
-                    op::INVOKESTATIC,
-                    "kotlin/coroutines/jvm/internal/Boxing",
-                    "boxChar",
-                    "(C)Ljava/lang/Character;",
-                );
-            }
-            YieldValue::Boolean(value) => {
-                b.int(i32::from(*value));
-                b.method(
-                    op::INVOKESTATIC,
-                    "kotlin/coroutines/jvm/internal/Boxing",
-                    "boxBoolean",
-                    "(Z)Ljava/lang/Boolean;",
-                );
-            }
-            YieldValue::Length => {
-                b.var(op::ALOAD, 3);
-                b.method(op::INVOKEVIRTUAL, "java/lang/String", "length", "()I");
-                b.method(
-                    op::INVOKESTATIC,
-                    "kotlin/coroutines/jvm/internal/Boxing",
-                    "boxInt",
-                    "(I)Ljava/lang/Integer;",
-                );
-            }
-        }
-        b.var(op::ALOAD, 0);
-        b.type_insn(op::CHECKCAST, CONTINUATION);
-        // A point on the same line as the point before it gets a line entry of its own, where the spill starts
-        // (derived from kotlinc output, probes `ll`, `ld`, `iter`, `yall2`: `yield(1); yield(2)` on one line).
-        if index >= 1 && yields.lines[index] == yields.lines[index - 1] {
-            let spill = b.label();
-            b.mark(spill);
-            b.line(spill, yields.lines[index]);
-        }
-        b.var(op::ALOAD, 0);
-        b.var(op::ALOAD, 2);
-        // The scope is not used after the last suspension point, so its spilled copy is nulled.
-        if index + 1 == count {
-            b.method(
-                op::INVOKESTATIC,
-                "kotlin/coroutines/jvm/internal/SpillingKt",
-                "nullOutSpilledVariable",
-                "(Ljava/lang/Object;)Ljava/lang/Object;",
-            );
-        }
-        b.field(op::PUTFIELD, class, "L$0", OBJECT_DESC);
-        // The `String` local is spilled to `L$1`, nulled when no later yield reads it (row 15u35f2b2).
-        if yields.local.is_some() {
-            b.var(op::ALOAD, 0);
-            b.var(op::ALOAD, 3);
-            let read_later = yields.values[index + 1..]
-                .iter()
-                .any(|value| matches!(value, YieldValue::Length));
-            if !read_later {
-                b.method(
-                    op::INVOKESTATIC,
-                    "kotlin/coroutines/jvm/internal/SpillingKt",
-                    "nullOutSpilledVariable",
-                    "(Ljava/lang/Object;)Ljava/lang/Object;",
-                );
-            }
-            b.field(op::PUTFIELD, class, "L$1", OBJECT_DESC);
-        }
-        b.var(op::ALOAD, 0);
-        b.int(index as i32 + 1);
-        b.field(op::PUTFIELD, class, "label", "I");
-        match &yields.values[index] {
-            YieldValue::All(Source::Sequence(_)) => b.method(
-                op::INVOKEVIRTUAL,
-                SCOPE,
-                "yieldAll",
-                "(Lkotlin/sequences/Sequence;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;",
-            ),
-            YieldValue::All(_) => b.method(
-                op::INVOKEVIRTUAL,
-                SCOPE,
-                "yieldAll",
-                "(Ljava/lang/Iterable;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;",
-            ),
-            _ => b.method(op::INVOKEVIRTUAL, SCOPE, "yield", YIELD_DESC),
-        }
-        b.op(op::DUP);
-        b.var(op::ALOAD, marker);
-        b.jump(op::IF_ACMPNE, pops[index]);
-        let ret = b.label();
-        b.mark(ret);
-        b.line(ret, yields.line);
-        b.var(op::ALOAD, marker);
-        b.op(op::ARETURN);
-    }
-    b.mark(default);
-    b.line(default, yields.line);
-    b.type_insn(op::NEW, "java/lang/IllegalStateException");
-    b.op(op::DUP);
-    b.insns
-        .push(Insn::Ldc(Constant::String(RESUME_BEFORE_INVOKE.to_owned())));
-    b.method(
-        op::INVOKESPECIAL,
-        "java/lang/IllegalStateException",
-        "<init>",
-        "(Ljava/lang/String;)V",
-    );
-    b.op(op::ATHROW);
-    let end = b.label();
-    b.mark(end);
-    // The `String` local's ranges: the first one ends at the first resume, and each reload's ends at the next
-    // resume (or the default branch); the first one is listed before `this` (kotlinc's order, row 15u35f2b2).
-    let local_name = yields.local.as_ref().map(|local| local.name.clone());
-    if let (Some(name), Some(first)) = (&local_name, init_end) {
-        b.local(name, "Ljava/lang/String;", 3, first, states[1]);
-    }
-    b.local("this", &format!("L{class};"), 0, start, end);
-    b.local("$result", OBJECT_DESC, 1, start, end);
-    if let Some(name) = &local_name {
-        for (position, reload) in reload_ends.iter().enumerate() {
-            // The reload `position + 1` ends at the next resume, `states[position + 2]`, or at the default branch.
-            let stop = states.get(position + 2).copied().unwrap_or(default);
-            b.local(name, "Ljava/lang/String;", 3, *reload, stop);
-        }
-    }
-    b.local(
-        &scope_name,
-        "Lkotlin/sequences/SequenceScope;",
-        2,
-        body,
-        end,
-    );
-    method_node(
-        op::ACC_PUBLIC | op::ACC_FINAL,
-        "invokeSuspend",
-        "(Ljava/lang/Object;)Ljava/lang/Object;",
-        None,
-        b.finish(),
-    )
-}
-
-/// The value of a `yieldAll` point, pushed after the scope (`Source`): a vararg array in local 3 (`listOf`,
-/// `sequenceOf`), or an `IntRange`; an `Iterable` is cast to `Iterable` (kotlinc's cast of the argument).
-/// Derived from kotlinc 2.4.21 output (probes `yall1` to `yall3`).
-fn yield_all_value(b: &mut Body, source: &Source) {
-    match source {
-        Source::List(values) | Source::Sequence(values) => {
-            b.int(values.len() as i32);
-            b.type_insn(op::ANEWARRAY, "java/lang/Integer");
-            b.var(op::ASTORE, 3);
-            for (index, value) in values.iter().enumerate() {
-                b.var(op::ALOAD, 3);
-                b.int(index as i32);
-                b.int(*value);
-                b.method(
-                    op::INVOKESTATIC,
-                    "kotlin/coroutines/jvm/internal/Boxing",
-                    "boxInt",
-                    "(I)Ljava/lang/Integer;",
-                );
-                b.op(op::AASTORE);
-            }
-            b.var(op::ALOAD, 3);
-            if let Source::Sequence(_) = source {
-                b.method(
-                    op::INVOKESTATIC,
-                    "kotlin/sequences/SequencesKt",
-                    "sequenceOf",
-                    "([Ljava/lang/Object;)Lkotlin/sequences/Sequence;",
-                );
-            } else {
-                b.method(
-                    op::INVOKESTATIC,
-                    "kotlin/collections/CollectionsKt",
-                    "listOf",
-                    "([Ljava/lang/Object;)Ljava/util/List;",
-                );
-                b.type_insn(op::CHECKCAST, "java/lang/Iterable");
-            }
-        }
-        Source::Range(start, end) => {
-            b.type_insn(op::NEW, "kotlin/ranges/IntRange");
-            b.op(op::DUP);
-            b.int(*start);
-            b.int(*end);
-            b.method(
-                op::INVOKESPECIAL,
-                "kotlin/ranges/IntRange",
-                "<init>",
-                "(II)V",
-            );
-            b.type_insn(op::CHECKCAST, "java/lang/Iterable");
-        }
     }
 }
 
@@ -1780,7 +1143,9 @@ fn invoke_suspend_counter(class: &str, counter: &Counter) -> MethodNode {
 /// `invokeSuspend(Object)` of the shape `shape`.
 fn invoke_suspend(class: &str, shape: &Shape, inline: &[u32]) -> MethodNode {
     match shape {
-        Shape::Yields(yields) => invoke_suspend_yields(class, yields),
+        Shape::General(_) => {
+            unreachable!("a general lambda's state machine is built by `general_lambda`")
+        }
         Shape::Counter(counter) => invoke_suspend_counter(class, counter),
         Shape::Iterate(iterate) => invoke_suspend_iterate(class, iterate),
         Shape::Filter(filter) => invoke_suspend_filter(class, filter, inline),
@@ -2331,55 +1696,6 @@ fn invoke_suspend_iterate(class: &str, loop_: &Iterate) -> MethodNode {
     )
 }
 
-/// `create(Object, Continuation)`: a new instance whose `L$0` is the receiver `value`; a captured list is
-/// read from the field of this instance (`$list`).
-fn create(class: &str, captured: Option<&Iterate>) -> MethodNode {
-    let mut b = Body::default();
-    let start = b.label();
-    b.mark(start);
-    b.type_insn(op::NEW, class);
-    b.op(op::DUP);
-    if let Some(iterate) = captured {
-        b.var(op::ALOAD, 0);
-        b.field(
-            op::GETFIELD,
-            class,
-            &format!("${}", iterate.captured),
-            LIST_DESC,
-        );
-    }
-    b.var(op::ALOAD, 2);
-    b.method(
-        op::INVOKESPECIAL,
-        class,
-        "<init>",
-        if captured.is_some() {
-            "(Ljava/util/List;Lkotlin/coroutines/Continuation;)V"
-        } else {
-            "(Lkotlin/coroutines/Continuation;)V"
-        },
-    );
-    b.var(op::ASTORE, 3);
-    b.var(op::ALOAD, 3);
-    b.var(op::ALOAD, 1);
-    b.field(op::PUTFIELD, class, "L$0", OBJECT_DESC);
-    b.var(op::ALOAD, 3);
-    b.type_insn(op::CHECKCAST, CONTINUATION);
-    b.op(op::ARETURN);
-    let end = b.label();
-    b.mark(end);
-    b.local("this", &format!("L{class};"), 0, start, end);
-    b.local("value", OBJECT_DESC, 1, start, end);
-    b.local("$completion", CONT_DESC, 2, start, end);
-    method_node(
-        op::ACC_PUBLIC | op::ACC_FINAL,
-        "create",
-        "(Ljava/lang/Object;Lkotlin/coroutines/Continuation;)Lkotlin/coroutines/Continuation;",
-        Some("(Ljava/lang/Object;Lkotlin/coroutines/Continuation<*>;)Lkotlin/coroutines/Continuation<Lkotlin/Unit;>;".to_owned()),
-        b.finish(),
-    )
-}
-
 /// `invoke(SequenceScope, Continuation)`: `create(p1, p2).invokeSuspend(Unit)`.
 fn invoke(class: &str, element: Element) -> MethodNode {
     let mut b = Body::default();
@@ -2471,39 +1787,7 @@ fn int_array(values: &[i64]) -> AnnotationValue {
 /// `i` (`I$0`) at its one point (fixture `seqspill15u35f2b`: `s=["L$0","I$0"]`, `n=["$this$sequence","i"]`).
 fn debug_metadata(class: &str, source_file: &str, shape: &Shape) -> AnnotationNode {
     let (lines, next_lines, points, fields, names) = match shape {
-        Shape::Yields(yields) => {
-            let count = yields.values.len();
-            // The point's next line is the next statement's; the last one's is the lambda's end, or `-1` when the end
-            // is on the last statement's line (derived from kotlinc output, probes `la`, `le`, `ll`, `ld`, `lb`).
-            let next_lines: Vec<i64> = (0..count)
-                .map(|index| match yields.lines.get(index + 1) {
-                    Some(line) => i64::from(*line),
-                    None if yields.end_line == yields.lines[count - 1] => -1,
-                    None => i64::from(yields.end_line),
-                })
-                .collect();
-            // The `String` local is spilled at each point after its declaration, so it is named at each (row 15u35f2b2).
-            let mut points = Vec::new();
-            let mut fields = Vec::new();
-            let mut names = Vec::new();
-            for index in 0..count {
-                points.push(index as i64);
-                fields.push("L$0".to_owned());
-                names.push(format!("$this${}", yields.builder));
-                if let Some(local) = &yields.local {
-                    points.push(index as i64);
-                    fields.push("L$1".to_owned());
-                    names.push(local.name.clone());
-                }
-            }
-            (
-                yields.lines.iter().map(|line| i64::from(*line)).collect(),
-                next_lines,
-                points,
-                fields,
-                names,
-            )
-        }
+        Shape::General(_) => unreachable!("a general lambda's tables are `general_debug`'s"),
         Shape::Counter(counter) => (
             vec![i64::from(counter.yield_line)],
             vec![i64::from(counter.inc_line)],
@@ -2633,11 +1917,7 @@ fn state_machine_class(
             let mut fields = Vec::new();
             // The iterator (`L$1`) and `x` (`I$0`) of a `for` loop; `I$0` alone for a counter loop. The `String`
             // local (row 15u35f2b2) and the `Ref$IntRef` cell (row 15u35f2b3b) are `L$1`.
-            let object_local = match shape {
-                Shape::Yields(yields) => yields.local.is_some(),
-                Shape::Filter(_) => true,
-                _ => false,
-            };
+            let object_local = matches!(shape, Shape::Filter(_));
             if matches!(shape, Shape::Iterate(_)) || object_local {
                 fields.push(FieldNode {
                     access: 0,
@@ -2693,66 +1973,13 @@ fn state_machine_class(
             fields
         },
         methods: vec![
-            constructor(name, shape.captured()),
+            constructor(name, &captured_fields(shape)),
             invoke_suspend(name, shape, inline),
-            create(name, shape.captured()),
+            create(name, &captured_fields(shape)),
             invoke(name, shape.element()),
             bridge(name),
         ],
     }
-}
-
-/// Lowers the suspend lambda of `sequence { yield(..) }` (`yields`, from `sequence_yields`) to its state
-/// machine class, registered with the module, and emits its value: `new C(null)`, cast to `Function2`
-/// (`MainKt$gen$1`, `gen`, derived from kotlinc output).
-pub(crate) fn sequence_lambda<'a>(
-    code: &mut Code<'a>,
-    facades: &Module<'a>,
-    number: u32,
-    shape: &Shape,
-) -> Result<String, String> {
-    let name = format!("{}${}${number}", code.owner, code.function_name);
-    let source_file = facades.file_name(code.file);
-    // A `Filter`'s inlined lines are numbered in the class's own source map, as a lambda class's are: the file's
-    // virtual lines start afresh for it (`begin_body`), and its source map is attached to it (row 15u35f2b3c).
-    let stash = matches!(shape, Shape::Filter(_)).then(|| facades.begin_body(code.file));
-    let inline = match shape {
-        Shape::Filter(filter) => inline_lines(facades, code.file, filter),
-        _ => Vec::new(),
-    };
-    let mut class = state_machine_class(&name, code, &source_file, shape, &inline);
-    if let Some(stash) = stash {
-        let smap = crate::source_map(
-            facades,
-            code.file,
-            &name,
-            &source_file,
-            facades.line_count(code.file),
-        );
-        crate::attach_source_map(&mut class, smap);
-        facades.end_body(code.file, stash);
-    }
-    facades.add_synthetic(class);
-    code.insn(Insn::Type(op::NEW, name.clone()));
-    code.op(op::DUP);
-    // The captured `List` is the first constructor argument (`$list`), loaded as any captured value.
-    let descriptor = match shape.captured() {
-        Some(iterate) => {
-            crate::code::load_capture(code, iterate.captured_id)?;
-            "(Ljava/util/List;Lkotlin/coroutines/Continuation;)V"
-        }
-        None => "(Lkotlin/coroutines/Continuation;)V",
-    };
-    code.op(op::ACONST_NULL);
-    code.insn(Insn::Method(
-        op::INVOKESPECIAL,
-        name.clone(),
-        "<init>".to_owned(),
-        descriptor.to_owned(),
-        false,
-    ));
-    code.insn(Insn::Type(op::CHECKCAST, FUNCTION2.to_owned()));
-    Ok(format!("L{FUNCTION2};"))
 }
 
 /// Whether `expr` is a call with a lambda literal as an argument (`(2 until n).none { .. }`, row 15u35f2b3c).
@@ -2889,4 +2116,403 @@ pub(crate) fn open_row(lambda: &Lambda<'_>, in_property: bool, nested: bool) -> 
         return "15u35f2a2b";
     }
     "15u35f2"
+}
+
+/// The `invokeSuspend` body of a suspend lambda, lowered by `Code` as a lambda body (row 15u35f2h1): slot 0 is
+/// `this`, slot 1 the `$result`, slot 2 the scope (`this@sequence`), which the transform loads from `L$0`.
+pub(crate) fn general_body<'a>(
+    code: &Code<'a>,
+    facades: &Module<'a>,
+    lambda: &Lambda<'a>,
+    general: &General,
+    name: &str,
+) -> Result<kt_asm::tree::CodeNode, String> {
+    let mut body = code.lambda_child(name);
+    body.suspend_state = true;
+    // A captured local is a field of the state machine (`this` is slot 0), read in place (`aload_0; getfield`).
+    body.this_class = Some(name.to_owned());
+    body.this_slot = Some(0);
+    for (id, captured, ty) in &general.captured {
+        let descriptor = crate::code::descriptor(ty)?;
+        body.captured_fields
+            .insert(*id, (format!("${captured}"), descriptor));
+    }
+    let start = body.new_label();
+    body.mark(start);
+    body.anonymous_parameter("this", OBJECT_DESC, start);
+    body.anonymous_parameter("$result", OBJECT_DESC, start);
+    // The scope is named after its builder (`$this$sequence`, `$this$iterator`, row 15u35f2f).
+    let builder = lambda.receiver_name.as_deref().unwrap_or("sequence");
+    let scope = body.anonymous_parameter(
+        &format!("$this${builder}"),
+        "Lkotlin/sequences/SequenceScope;",
+        start,
+    );
+    body.receiver = Some(scope);
+    crate::lambda::lower_body(&mut body, facades, &lambda.body, "V", lambda.line)?;
+    let end = body.new_label();
+    body.mark(end);
+    Ok(body.finish(end))
+}
+
+/// The `DebugMetadata` of a general state machine (`transform::StateMachine`): the same tables as `debug_metadata`.
+fn general_debug(
+    class: &str,
+    source_file: &str,
+    machine: &transform::StateMachine,
+) -> AnnotationNode {
+    let fields: Vec<String> = machine
+        .spills
+        .iter()
+        .map(|spill| spill.field.clone())
+        .collect();
+    let names: Vec<String> = machine
+        .spills
+        .iter()
+        .map(|spill| spill.name.clone())
+        .collect();
+    let points: Vec<i64> = machine.spills.iter().map(|spill| spill.point).collect();
+    AnnotationNode {
+        descriptor: "Lkotlin/coroutines/jvm/internal/DebugMetadata;".to_owned(),
+        values: vec![
+            (
+                "f".to_owned(),
+                AnnotationValue::String(source_file.to_owned()),
+            ),
+            ("l".to_owned(), int_array(&machine.lines)),
+            ("nl".to_owned(), int_array(&machine.next_lines)),
+            ("i".to_owned(), int_array(&points)),
+            ("s".to_owned(), string_array(fields)),
+            ("n".to_owned(), string_array(names)),
+            (
+                "m".to_owned(),
+                AnnotationValue::String("invokeSuspend".to_owned()),
+            ),
+            ("c".to_owned(), AnnotationValue::String(class.to_owned())),
+            ("v".to_owned(), AnnotationValue::Int(2)),
+        ],
+    }
+}
+
+/// The captured fields of a state machine, `(field, descriptor)` in the order of its constructor's parameters: the
+/// captured `List` of a `for` loop (`$list`, `Shape::Iterate`).
+fn captured_fields(shape: &Shape) -> Vec<(String, String)> {
+    match shape.captured() {
+        Some(iterate) => vec![(format!("${}", iterate.captured), LIST_DESC.to_owned())],
+        None => Vec::new(),
+    }
+}
+
+/// The class of a general state machine: the spilled fields (`L$n` objects other than the scope, then `I$n` ints,
+/// then `label`, then the scope's `L$0`), the captured fields last, and the methods around `invokeSuspend`.
+fn general_class(
+    name: &str,
+    code: &Code<'_>,
+    source_file: &str,
+    element: Element,
+    machine: transform::StateMachine,
+    captured: &[(String, String)],
+) -> ClassNode {
+    let boxed = element.boxed();
+    let class_signature = format!(
+        "L{RESTRICTED};L{FUNCTION2}<Lkotlin/sequences/SequenceScope<-L{boxed};>;Lkotlin/coroutines/Continuation<-Lkotlin/Unit;>;Ljava/lang/Object;>;"
+    );
+    let field = |access: i32, name: &str, descriptor: &str| FieldNode {
+        access,
+        name: name.to_owned(),
+        descriptor: descriptor.to_owned(),
+        signature: None,
+        constant: None,
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+    };
+    // The objects (`L$n`, n >= 1) first, then the primitives, each in its letter's order.
+    let mut fields: Vec<FieldNode> = machine
+        .fields
+        .iter()
+        .filter(|(_, descriptor)| descriptor == OBJECT_DESC)
+        .map(|(name, descriptor)| field(0, name, descriptor))
+        .collect();
+    fields.extend(
+        machine
+            .fields
+            .iter()
+            .filter(|(_, descriptor)| descriptor != OBJECT_DESC)
+            .map(|(name, descriptor)| field(0, name, descriptor)),
+    );
+    fields.push(field(0, "label", "I"));
+    fields.push(field(
+        op::ACC_PRIVATE | op::ACC_SYNTHETIC,
+        "L$0",
+        OBJECT_DESC,
+    ));
+    for (captured_name, descriptor) in captured {
+        fields.push(FieldNode {
+            access: op::ACC_FINAL | op::ACC_SYNTHETIC,
+            name: captured_name.clone(),
+            descriptor: descriptor.clone(),
+            signature: None,
+            constant: None,
+            visible_annotations: Vec::new(),
+            invisible_annotations: Vec::new(),
+        });
+    }
+    let debug = general_debug(name, source_file, &machine);
+    ClassNode {
+        version: JAVA_8_MAJOR_VERSION,
+        access: op::ACC_FINAL | op::ACC_SUPER,
+        name: name.to_owned(),
+        signature: Some(class_signature),
+        super_name: Some(RESTRICTED.to_owned()),
+        interfaces: vec![FUNCTION2.to_owned()],
+        source_file: Some(source_file.to_owned()),
+        source_debug: None,
+        outer: Some((
+            code.owner.clone(),
+            match code.scope_enclosing {
+                Some(None) => None,
+                _ => Some((code.function_name.clone(), code.function_descriptor.clone())),
+            },
+        )),
+        header_outer: None,
+        copy_order: false,
+        inner_classes: vec![InnerClassNode {
+            name: name.to_owned(),
+            outer: None,
+            inner: None,
+            access: op::ACC_STATIC | op::ACC_FINAL,
+        }],
+        visible_annotations: vec![debug, metadata(element)],
+        invisible_annotations: Vec::new(),
+        fields,
+        methods: vec![
+            constructor(name, captured),
+            method_node(
+                op::ACC_PUBLIC | op::ACC_FINAL,
+                "invokeSuspend",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+                None,
+                machine.code,
+            ),
+            create(name, captured),
+            invoke(name, element),
+            bridge(name),
+        ],
+    }
+}
+
+/// Lowers the suspend lambda `sequence { .. }` of `element` as a general state machine (row 15u35f2h1): its body is
+/// lowered by `Code` and transformed (`transform::transform`); the class is registered with the module and its value
+/// is emitted as `sequence_lambda` does.
+pub(crate) fn general_lambda<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    number: u32,
+    general: &General,
+    lambda: &Lambda<'a>,
+) -> Result<String, String> {
+    let name = format!("{}${}${number}", code.owner, code.function_name);
+    let source_file = facades.file_name(code.file);
+    let body = general_body(code, facades, lambda, general, &name)?;
+    let machine = transform::transform(&name, lambda.line, body)?;
+    let element = general.element;
+    // The captured fields, as the constructor takes them: `$name` with the descriptor of the local's type.
+    let captured: Vec<(String, String)> = general
+        .captured
+        .iter()
+        .map(|(_, captured, ty)| Ok((format!("${captured}"), crate::code::descriptor(ty)?)))
+        .collect::<Result<_, String>>()?;
+    let class = general_class(&name, code, &source_file, element, machine, &captured);
+    facades.add_synthetic(class);
+    code.insn(Insn::Type(op::NEW, name.clone()));
+    code.op(op::DUP);
+    for (id, _, _) in &general.captured {
+        crate::code::load_capture(code, *id)?;
+    }
+    code.op(op::ACONST_NULL);
+    let parameters: String = captured
+        .iter()
+        .map(|(_, descriptor)| descriptor.as_str())
+        .collect();
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        name.clone(),
+        "<init>".to_owned(),
+        format!("({parameters}Lkotlin/coroutines/Continuation;)V"),
+        false,
+    ));
+    code.insn(Insn::Type(op::CHECKCAST, FUNCTION2.to_owned()));
+    Ok(format!("L{FUNCTION2};"))
+}
+
+/// Lowers the suspend lambda of `sequence { yield(..) }` (`yields`, from `sequence_yields`) to its state
+/// machine class, registered with the module, and emits its value: `new C(null)`, cast to `Function2`
+/// (`MainKt$gen$1`, `gen`, derived from kotlinc output).
+pub(crate) fn sequence_lambda<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    number: u32,
+    shape: &Shape,
+) -> Result<String, String> {
+    let name = format!("{}${}${number}", code.owner, code.function_name);
+    let source_file = facades.file_name(code.file);
+    // A `Filter`'s inlined lines are numbered in the class's own source map, as a lambda class's are: the file's
+    // virtual lines start afresh for it (`begin_body`), and its source map is attached to it (row 15u35f2b3c).
+    let stash = matches!(shape, Shape::Filter(_)).then(|| facades.begin_body(code.file));
+    let inline = match shape {
+        Shape::Filter(filter) => inline_lines(facades, code.file, filter),
+        _ => Vec::new(),
+    };
+    let mut class = state_machine_class(&name, code, &source_file, shape, &inline);
+    if let Some(stash) = stash {
+        let smap = crate::source_map(
+            facades,
+            code.file,
+            &name,
+            &source_file,
+            facades.line_count(code.file),
+        );
+        crate::attach_source_map(&mut class, smap);
+        facades.end_body(code.file, stash);
+    }
+    facades.add_synthetic(class);
+    code.insn(Insn::Type(op::NEW, name.clone()));
+    code.op(op::DUP);
+    // The captured `List` is the first constructor argument (`$list`), loaded as any captured value.
+    let descriptor = match shape.captured() {
+        Some(iterate) => {
+            crate::code::load_capture(code, iterate.captured_id)?;
+            "(Ljava/util/List;Lkotlin/coroutines/Continuation;)V"
+        }
+        None => "(Lkotlin/coroutines/Continuation;)V",
+    };
+    code.op(op::ACONST_NULL);
+    code.insn(Insn::Method(
+        op::INVOKESPECIAL,
+        name.clone(),
+        "<init>".to_owned(),
+        descriptor.to_owned(),
+        false,
+    ));
+    code.insn(Insn::Type(op::CHECKCAST, FUNCTION2.to_owned()));
+    Ok(format!("L{FUNCTION2};"))
+}
+
+/// The constructor `<init>(captured.., Continuation)`: `super(2, completion)`. Each captured value is stored in its field
+/// before the super call (a state machine with a captured `List`, `Shape::Iterate`, or a captured local, row 15u35f2h1).
+fn constructor(class: &str, captured: &[(String, String)]) -> MethodNode {
+    let mut b = Body::default();
+    let start = b.label();
+    b.mark(start);
+    let mut slot = 1;
+    let mut params = String::new();
+    let mut signature = String::new();
+    for (name, descriptor) in captured {
+        b.var(op::ALOAD, 0);
+        b.var(load_opcode(descriptor), slot);
+        b.field(op::PUTFIELD, class, name, descriptor);
+        slot += width(descriptor);
+        params.push_str(descriptor);
+        signature.push_str(&generic_descriptor(descriptor));
+    }
+    let completion = slot;
+    b.var(op::ALOAD, 0);
+    b.int(2);
+    b.var(op::ALOAD, completion);
+    b.method(
+        op::INVOKESPECIAL,
+        RESTRICTED,
+        "<init>",
+        "(ILkotlin/coroutines/Continuation;)V",
+    );
+    b.op(op::RETURN);
+    let end = b.label();
+    b.mark(end);
+    b.local("this", &format!("L{class};"), 0, start, end);
+    let mut slot = 1;
+    for (name, descriptor) in captured {
+        b.local(name, descriptor, slot, start, end);
+        slot += width(descriptor);
+    }
+    b.local("$completion", CONT_DESC, completion, start, end);
+    method_node(
+        0,
+        "<init>",
+        &format!("({params}{CONT_DESC})V"),
+        Some(format!(
+            "({signature}Lkotlin/coroutines/Continuation<-L{class};>;)V"
+        )),
+        b.finish(),
+    )
+}
+
+/// `create(Object, Continuation)`: a new instance whose `L$0` is the receiver `value`; each captured value is read
+/// from the field of this instance (`$list`, a captured local).
+fn create(class: &str, captured: &[(String, String)]) -> MethodNode {
+    let mut b = Body::default();
+    let start = b.label();
+    b.mark(start);
+    b.type_insn(op::NEW, class);
+    b.op(op::DUP);
+    let mut params = String::new();
+    for (name, descriptor) in captured {
+        b.var(op::ALOAD, 0);
+        b.field(op::GETFIELD, class, name, descriptor);
+        params.push_str(descriptor);
+    }
+    b.var(op::ALOAD, 2);
+    b.method(
+        op::INVOKESPECIAL,
+        class,
+        "<init>",
+        &format!("({params}{CONT_DESC})V"),
+    );
+    b.var(op::ASTORE, 3);
+    b.var(op::ALOAD, 3);
+    b.var(op::ALOAD, 1);
+    b.field(op::PUTFIELD, class, "L$0", OBJECT_DESC);
+    b.var(op::ALOAD, 3);
+    b.type_insn(op::CHECKCAST, CONTINUATION);
+    b.op(op::ARETURN);
+    let end = b.label();
+    b.mark(end);
+    b.local("this", &format!("L{class};"), 0, start, end);
+    b.local("value", OBJECT_DESC, 1, start, end);
+    b.local("$completion", CONT_DESC, 2, start, end);
+    method_node(
+        op::ACC_PUBLIC | op::ACC_FINAL,
+        "create",
+        "(Ljava/lang/Object;Lkotlin/coroutines/Continuation;)Lkotlin/coroutines/Continuation;",
+        Some("(Ljava/lang/Object;Lkotlin/coroutines/Continuation<*>;)Lkotlin/coroutines/Continuation<Lkotlin/Unit;>;".to_owned()),
+        b.finish(),
+    )
+}
+
+/// The load opcode of a value of `descriptor`.
+fn load_opcode(descriptor: &str) -> i32 {
+    match descriptor {
+        "I" | "Z" | "C" | "B" | "S" => op::ILOAD,
+        "J" => op::LLOAD,
+        "F" => op::FLOAD,
+        "D" => op::DLOAD,
+        _ => op::ALOAD,
+    }
+}
+
+/// The slots a value of `descriptor` takes (`J` and `D` are wide).
+fn width(descriptor: &str) -> i32 {
+    if matches!(descriptor, "J" | "D") {
+        2
+    } else {
+        1
+    }
+}
+
+/// A descriptor as a generic signature writes it: `List<Integer>` for `java/util/List`, the descriptor otherwise.
+fn generic_descriptor(descriptor: &str) -> String {
+    if descriptor == LIST_DESC {
+        "Ljava/util/List<Ljava/lang/Integer;>;".to_owned()
+    } else {
+        descriptor.to_owned()
+    }
 }
