@@ -1,0 +1,25 @@
+import java.util.ArrayDeque
+
+fun main() {
+    val q = ArrayDeque<Int>()
+    println("peek: ${q.peekFirst()}")
+    println("${q.peekFirst()}")
+    q.add(7)
+    println("some: ${q.peekFirst()} ${q.peekLast()}")
+    val l = ArrayDeque<Long>()
+    println("long: ${l.peekFirst()}")
+    val c = ArrayDeque<Char>()
+    println("char: ${c.peekFirst()}")
+    val b = ArrayDeque<Boolean>()
+    println("bool: ${b.peekFirst()}")
+    val d = ArrayDeque<Double>()
+    println("double: ${d.peekFirst()}")
+    val f = ArrayDeque<Float>()
+    println("float: ${f.peekFirst()}")
+    val s = ArrayDeque<String>()
+    println("string: ${s.peekFirst()}")
+    val m = java.util.HashMap<String, Int>()
+    println("get: ${m.get("k")}")
+    m.put("k", 3)
+    println("get: ${m.get("k")}")
+}

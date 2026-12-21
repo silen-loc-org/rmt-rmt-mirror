@@ -743,6 +743,18 @@ pub(super) fn erased_array_receiver<'a>(
     pushed.to_owned()
 }
 
+/// The lower bound of a platform type (`FLEX[CharArray .. CharArray?]`, the type of a Java method's `char[]` result).
+/// kotlinc reads an array's element (`caload`, `caload` after `iconst_0`) and size (`arraylength`) through that bound,
+/// with no null check. Derived from kotlinc output, probe `a` of row 15h242b (`bipush 66; invokestatic
+/// Character.toChars; iconst_0; caload`) and probe `size` (`invokestatic Character.toChars; arraylength`). Other types
+/// are returned as they are.
+pub(super) fn lower_bound(ty: Type) -> Type {
+    match ty {
+        Type::Flexible(lower, _) => *lower,
+        other => other,
+    }
+}
+
 /// `array.get(i)` / `array.set(i, v)` on a JVM array: the array, the index (and the value), then the
 /// typed `xaload` / `xastore`. `None` when the receiver is not an array, or when the element is a
 /// type parameter (its erased load would need a cast, not lowered yet).
@@ -753,11 +765,12 @@ pub(super) fn array_access<'a>(
     name: &str,
     args: &[Argument<'a>],
 ) -> Result<Option<String>, String> {
+    let array_ty = lower_bound(receiver.ty());
     let Type::Class {
         id,
         args: type_args,
         ..
-    } = receiver.ty()
+    } = array_ty.clone()
     else {
         return Ok(None);
     };
@@ -775,7 +788,7 @@ pub(super) fn array_access<'a>(
     if !primitive && id.internal_name() != "kotlin/Array" {
         return Ok(None);
     }
-    let Ok(array) = descriptor(&receiver.ty()) else {
+    let Ok(array) = descriptor(&array_ty) else {
         return Ok(None);
     };
     let Some(element) = array.strip_prefix('[').map(str::to_owned) else {

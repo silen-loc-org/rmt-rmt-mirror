@@ -334,6 +334,34 @@ pub(super) fn refuse_module_value_class(part: &Expr<'_>) -> Result<(), String> {
     }
 }
 
+/// A platform value of a primitive wrapper returned by a Java call (`ArrayDeque<Int>.peekFirst()`, type `Int!`) is a
+/// template part read as its `Object`: kotlinc neither checks it nor unboxes it, so a null prints `null`. Derived
+/// from kotlinc output, probes `p1`, `p4`, `p5`, `p6`, `p10`, `p11` of row 15h242a (`append(Object)` and
+/// `String.valueOf(Object)`; `Int!` through a `Long` or `Char` shape prints `null` the same way).
+pub(super) fn platform_wrapper_part(part: &Expr<'_>) -> bool {
+    matches!(part, Expr::Call { function, .. } if matches!(function.origin, Origin::Java))
+        && matches!(part.ty(), Type::Flexible(..))
+        && !is_kotlin_mapped_list_get(part)
+        && self::descriptor(&part.ty())
+            .is_ok_and(|wanted| matches!(wanted.as_str(), "I" | "J" | "C" | "Z" | "D" | "F"))
+}
+
+/// A `get(index)` of a Java list (`ArrayList<Int>.get(0)`) is the Kotlin `List.get` member, typed `E`, not a platform
+/// value: kotlinc reads it as the erased value it is, unboxed (`checkcast Number; intValue; String.valueOf(I)`).
+/// Derived from kotlinc output, fixture `platprint15s4i12` (`listGetTemplate`). `Vector.get` (and `Stack.get`) is a
+/// platform value, appended as `Object` (lead probe `pv/main.kt` of row 15h242a).
+fn is_kotlin_mapped_list_get(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::Call { function, dispatch: Some(receiver), .. }
+    if function.name == "get" && receiver_class(receiver).is_some_and(|class| {
+        let name = class.internal_name();
+        let name: &str = &name;
+        matches!(
+            name,
+            "java/util/ArrayList" | "java/util/LinkedList" | "java/util/List"
+        )
+    }))
+}
+
 /// A string template. A single value is `String.valueOf`; otherwise a `StringBuilder` gets each
 /// part: a one-character text as a `char`, other text as a `String`, and values by their type.
 pub(super) fn template<'a>(
@@ -353,8 +381,10 @@ pub(super) fn template<'a>(
         code.template_part = 0;
         let descriptor = descriptor?;
         let descriptor = match self::descriptor(&single.ty()) {
-            Ok(wanted) => unbox_erased_part(code, single, descriptor, &wanted)?,
-            Err(_) => descriptor,
+            Ok(wanted) if !platform_wrapper_part(single) => {
+                unbox_erased_part(code, single, descriptor, &wanted)?
+            }
+            _ => descriptor,
         };
         // A library value class (`UInt`, `ULong`) or a value class of the module alone is its `toString-impl`,
         // with no `valueOf`.
@@ -454,12 +484,19 @@ pub(super) fn template<'a>(
                 }
                 // A nullable value class over a primitive is appended as its box, with no cast (row 15u39e12d2).
                 let lambda_box = lambda_box_local(code, other).is_some();
-                let boxed_part = is_boxed_nullable_primitive(&other.ty()) || lambda_box;
-                if boxed_part {
+                let platform_wrapper = platform_wrapper_part(other);
+                let boxed_part =
+                    is_boxed_nullable_primitive(&other.ty()) || lambda_box || platform_wrapper;
+                // A mapped list `get` is read with no check of its own, as in a single-part template (kotlinc:
+                // `ArrayList.get; checkcast Number; intValue; append(I)`; lead probe `pv/main.kt` of row 15h242a).
+                let marked = boxed_part
+                    || (is_kotlin_mapped_list_get(other)
+                        && matches!(other.ty(), Type::Flexible(..)));
+                if marked {
                     code.template_part = std::ptr::from_ref(other) as usize;
                 }
                 let descriptor = expression_keeping_wrapper(code, facades, other);
-                if boxed_part {
+                if marked {
                     code.template_part = 0;
                 }
                 let mut descriptor = descriptor?;
@@ -503,7 +540,7 @@ pub(super) fn template<'a>(
                 // unboxed and appended as that primitive (kotlinc: `checkcast Number; intValue; append(I)`).
                 let wanted = self::descriptor(&other.ty())?;
                 // The `toString-impl` result is a `String`, not an erased value to unbox (`"${u * 2u}"`, probe `t1`).
-                if !value_class_string {
+                if !value_class_string && !platform_wrapper {
                     descriptor = unbox_erased_part(code, other, descriptor, &wanted)?;
                 }
                 // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmStringConcatenationLowering.kt:normalizeArgument

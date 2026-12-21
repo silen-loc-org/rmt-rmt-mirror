@@ -1556,6 +1556,10 @@ pub(super) fn expression_value<'a>(
             && (function.name != "valueOf" || code.boxed_elvis_right))
         && code.keep_generic_wrapper != Some(std::ptr::from_ref(expr) as usize)
         && code.raw_generic_argument != Some(std::ptr::from_ref(expr) as usize)
+        // A template part that is a platform wrapper is appended as the `Integer` it is, with no check
+        // (kotlinc: `invokestatic Integer.getInteger; append(Object)`; derived from kotlinc output, lead probe
+        // `pt/g.kt` of row 15h242a).
+        && !(code.template_part == std::ptr::from_ref(expr) as usize && template::platform_wrapper_part(expr))
     {
         if function.name == "valueOf" {
             pushed = unbox_wrapper(code, &wanted);
@@ -1785,6 +1789,13 @@ pub(super) fn expression_value<'a>(
             // A platform primitive of a Java generic call given to an erased type parameter is passed as the `Object`
             // it is, with no check and no unboxing (`raw_generic_argument`; kotlinc: `m.firstKey() to m.lastKey()`).
             if code.raw_generic_argument == Some(std::ptr::from_ref(expr) as usize) {
+                return Ok(OBJECT_DESCRIPTOR.to_owned());
+            }
+            // A platform primitive of a Java call that is a string template part is appended as its `Object`, with no
+            // check and no unboxing (`template::platform_wrapper_part`; row 15h242a).
+            if code.template_part == std::ptr::from_ref(expr) as usize
+                && template::platform_wrapper_part(expr)
+            {
                 return Ok(OBJECT_DESCRIPTOR.to_owned());
             }
             // The line written after an inline call's expansion stays at the unboxing's cast

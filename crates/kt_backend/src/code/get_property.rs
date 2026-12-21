@@ -468,12 +468,14 @@ pub(super) fn increment_element<'a>(
     let [Argument::Value(index)] = args.as_slice() else {
         return None;
     };
+    // A Java array is a platform type: its element is read through the lower bound (see `lower_bound`).
+    let array_ty = lower_bound(array.ty());
     let Type::Class {
         id,
         args: type_args,
         nullable: false,
         ..
-    } = array.ty()
+    } = array_ty
     else {
         return None;
     };
@@ -2656,7 +2658,7 @@ pub(super) fn get_property<'a>(
     }
     if let (kt_front::fir::PropertyTarget::Property(symbol), Some(receiver)) = (property, dispatch)
         && symbol.name == "size"
-        && matches!(&receiver.ty(), Type::Class { id, .. } if matches!(id.internal_name().as_str(), "kotlin/Array" | "kotlin/ByteArray" | "kotlin/IntArray" | "kotlin/LongArray" | "kotlin/ShortArray" | "kotlin/CharArray" | "kotlin/BooleanArray" | "kotlin/FloatArray" | "kotlin/DoubleArray"))
+        && matches!(&lower_bound(receiver.ty()), Type::Class { id, .. } if matches!(id.internal_name().as_str(), "kotlin/Array" | "kotlin/ByteArray" | "kotlin/IntArray" | "kotlin/LongArray" | "kotlin/ShortArray" | "kotlin/CharArray" | "kotlin/BooleanArray" | "kotlin/FloatArray" | "kotlin/DoubleArray"))
     {
         // The size of an array is its length. An array of arrays (`Array<IntArray>`) is cast to `Object[]`
         // first (derived from kotlinc output: `arrayOf(intArrayOf(1)).size` is `checkcast [Object; arraylength`).

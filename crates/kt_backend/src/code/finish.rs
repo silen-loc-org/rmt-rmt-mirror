@@ -1030,23 +1030,7 @@ impl<'a> Code<'a> {
             })
             .max()
             .unwrap_or(0);
-        let (insns, locals) = widen_wide_boxes(insns, locals, &shift);
-        // The wide captured `var`s take the slots after `maxLocals`, in their declaration order.
-        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/CapturedVarsOptimizationMethodTransformer.kt:assignLocalVars
-        let Some((mut insns, locals)) =
-            place_captured_wide(insns, locals, &self.captured_wide, max_locals)
-        else {
-            // The placed wide `var`s pass 65535 slots: the class writer refuses the method (row 15r44c7e2a).
-            return CodeNode {
-                label_count: self.label_count,
-                insns: Vec::new(),
-                handlers: Vec::new(),
-                lines: Vec::new(),
-                locals: Vec::new(),
-                inline_refs: Vec::new(),
-                slot_overflow: true,
-            };
-        };
+        let (mut insns, locals) = widen_wide_boxes(insns, locals, &shift);
         // The body's locals are numbered by now: the top-level spills start above them too.
         let spill_base = (self.marker_max + 1)
             .max(pre_max_locals)
@@ -1059,6 +1043,30 @@ impl<'a> Code<'a> {
                 spill_end = spill_end.max(spill_base + offset + if wide { 2 } else { 1 });
             }
         }
+        // The wide captured `var`s take the slots after `maxLocals`, in their declaration order. The spills are
+        // numbered first (kotlinc's FixStack runs before the optimization passes), so a captured `var` of a `when`
+        // branch goes after a value spilled under the branch (derived from kotlinc output, probe `p12` of row
+        // 15h242c: `st` is spilled to slot 10 and the branch's `var r` is slot 11, `maxLocals` 13).
+        // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/CapturedVarsOptimizationMethodTransformer.kt:assignLocalVars
+        let placed_base = if spill_sites.is_empty() {
+            max_locals
+        } else {
+            max_locals.max(spill_end)
+        };
+        let Some((mut insns, locals)) =
+            place_captured_wide(insns, locals, &self.captured_wide, placed_base)
+        else {
+            // The placed wide `var`s pass 65535 slots: the class writer refuses the method (row 15r44c7e2a).
+            return CodeNode {
+                label_count: self.label_count,
+                insns: Vec::new(),
+                handlers: Vec::new(),
+                lines: Vec::new(),
+                locals: Vec::new(),
+                inline_refs: Vec::new(),
+                slot_overflow: true,
+            };
+        };
         // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/fixStack/UninitializedStoresProcessor.kt:run
         for (index, offset) in &late_sites {
             if let Insn::Var(_, slot) = &mut insns[*index] {

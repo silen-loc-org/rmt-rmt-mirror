@@ -865,6 +865,13 @@ pub(crate) fn checkcast_result(
         box_value(code, pushed);
         return checkcast_result(code, &boxed(pushed), wanted);
     }
+    // A primitive read from an erased `Object` (`it.first` of a `Pair<Int, Int>` returned by a lambda whose result is
+    // `Int`, as the `map` lambda of `generateSequence(Pair(0, 1))`) is unboxed through its `Number`, as kotlinc reads
+    // it (derived from kotlinc output, probe r7: `main$lambda$1(Pair)I` is `getFirst; checkcast Number; intValue; ireturn`).
+    if pushed == OBJECT && is_primitive_descriptor(wanted) {
+        unbox_result(code, wanted)?;
+        return Ok(());
+    }
     if !(pushed.starts_with('L') && wanted.starts_with('L')) {
         return Err("a lambda body does not have the type of its function type".to_owned());
     }
