@@ -458,6 +458,33 @@ pub(crate) fn nothing_value_exception(code: &mut Code<'_>) {
     code.op(op::ATHROW);
 }
 
+/// The end of a body or a `return` whose value is a call of a function returning `Nothing` (`fun p(): Int = fail()`,
+/// `return fail()`, `= runCatching { throw e }.getOrThrow()`): the value is dropped and kotlinc's
+/// `KotlinNothingValueException` ends the path, as a statement's call does (`statement_after.rs`). An inline body that
+/// throws (`error(..)`) ends with its own `athrow`, so nothing follows it. An inline body that returns its `Nothing`
+/// value without throwing (`getOrThrow()` of a `Result<Nothing>`) has its trailing load dropped: kotlinc has no load
+/// of `value as Nothing` there, only `throwOnFailure` before the exception. Derived from kotlinc output, probes `p2`,
+/// `p3`, `p7`, `p8` of row 15h246b3a (`pop` after a non-inline `Void`; `KotlinNothingValueException` with no return).
+pub(crate) fn nothing_call_end(code: &mut Code<'_>, expr: &Expr<'_>, pushed: &str) {
+    let Expr::Call { function, .. } = expr else {
+        return;
+    };
+    if function.flags.inline && function.flags.body_class.is_some() {
+        if ends_with_athrow(code) {
+            return;
+        }
+        if !code.drop_last_plain_load() {
+            discard(code, pushed);
+        }
+    } else if pushed == "V" {
+        // The non-inline call's `Void` result is still on the stack.
+        code.op(op::POP);
+    } else {
+        discard(code, pushed);
+    }
+    nothing_value_exception(code);
+}
+
 /// The value of one `when` condition over the subject: `temporary == constant`.
 pub(super) fn case_value<'a>(condition: &Expr<'a>, temporary: LocalId) -> Result<i32, String> {
     match condition {

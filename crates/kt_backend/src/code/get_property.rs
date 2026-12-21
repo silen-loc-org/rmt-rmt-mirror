@@ -954,7 +954,10 @@ pub(super) fn increment_member<'a>(
     // read and written through the owner's static accessors `access$getCalls$p` and `access$setCalls$p`,
     // as kotlinc does (derived from kotlinc output, fixture inner15u35l).
     let private_accessors = private && !final_here && !is_object_class(&owner_name);
-    if private && (has_custom_getter(symbol) || (!final_here && !private_accessors)) {
+    // A private `var` of another class with a custom getter or setter is read and written through the owner's
+    // `access$getX` and `access$setX` (derived from kotlinc output, probe `pf7` of row 15h246d2); inside its own class it is
+    // not lowered yet.
+    if private && !private_accessors && (has_custom_getter(symbol) || !final_here) {
         return Err(refused("15r44a1"));
     }
     // A value of the class read through another variable of it is a field read too (not lowered yet).
@@ -1020,6 +1023,26 @@ pub(super) fn increment_member<'a>(
                 name.clone(),
                 descriptor.clone(),
             ));
+        } else if private_accessors && has_custom_getter(symbol) {
+            // The owner's `access$getX` calls the private getter `getX` with `invokespecial` (see the plain read above).
+            let getter = crate::mangle::getter_name(&symbol.name, &symbol.ty);
+            facades.request_member_at(
+                &owner_name,
+                crate::access::Synthetic::Call {
+                    name: getter.clone(),
+                    descriptor: format!("(){descriptor}"),
+                    names: Vec::new(),
+                },
+                code.last_line().unwrap_or(u32::MAX),
+                code.static_initializer,
+            );
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                owner_name.clone(),
+                crate::access::call_accessor(&getter),
+                format!("(L{owner_name};){descriptor}"),
+                false,
+            ));
         } else if private_accessors {
             facades.request_member_at(
                 &owner_name,
@@ -1055,21 +1078,40 @@ pub(super) fn increment_member<'a>(
         }
         Ok(())
     };
+    // The owner's setter accessor of a private `var` of another class: `access$setX(LOwner;D)V` for a custom setter (it
+    // calls the private setter with `invokespecial`), `access$setX$p` for a plain field.
+    let request_setter = |code: &mut Code<'a>, facades: &Module<'a>| {
+        let member = if has_custom_setter(symbol) {
+            crate::access::Synthetic::Call {
+                name: setter_name(&name),
+                descriptor: format!("({descriptor})V"),
+                names: vec![super::set_source_property::setter_value_name(symbol)],
+            }
+        } else {
+            crate::access::Synthetic::FieldSet {
+                field: name.clone(),
+                descriptor: descriptor.clone(),
+            }
+        };
+        facades.request_member_at(
+            &owner_name,
+            member,
+            code.last_line().unwrap_or(u32::MAX),
+            code.static_initializer,
+        );
+    };
     let write = |code: &mut Code<'a>| {
         if private_accessors {
-            facades.request_member_at(
-                &owner_name,
-                crate::access::Synthetic::FieldSet {
-                    field: name.clone(),
-                    descriptor: descriptor.clone(),
-                },
-                code.last_line().unwrap_or(u32::MAX),
-                code.static_initializer,
-            );
+            request_setter(code, facades);
+            let accessor = if has_custom_setter(symbol) {
+                crate::access::call_accessor(&setter_name(&name))
+            } else {
+                crate::access::field_setter_accessor(&name)
+            };
             code.insn(Insn::Method(
                 op::INVOKESTATIC,
                 owner_name.clone(),
-                crate::access::field_setter_accessor(&name),
+                accessor,
                 format!("(L{owner_name};{descriptor})V"),
                 false,
             ));
@@ -1111,15 +1153,7 @@ pub(super) fn increment_member<'a>(
         // `pe3` and `pe2` of row 15h246d: `return ++count` and `--count` list `access$setCount$p` first, `count++` the
         // getter first).
         if private_accessors {
-            facades.request_member_at(
-                &owner_name,
-                crate::access::Synthetic::FieldSet {
-                    field: name.clone(),
-                    descriptor: descriptor.clone(),
-                },
-                code.last_line().unwrap_or(u32::MAX),
-                code.static_initializer,
-            );
+            request_setter(code, facades);
         }
         load_receiver(code, facades)?;
         read(code, facades)?;
@@ -3052,6 +3086,31 @@ pub(super) fn get_property<'a>(
         if private_lateinit {
             lateinit_read_check(code, &symbol.name);
         }
+    } else if private_field && has_custom_getter(symbol) {
+        // A private `var` with a custom getter read from another class (an inner class's `total` on its outer class, or a
+        // lambda of it) calls the owner's static accessor `access$getTotal(LOwner;)I`, which calls the private getter with
+        // `invokespecial`; the field is not read. Derived from kotlinc output, probe `pf2` of row 15h246d2: `return total` is
+        // `aload_0; getfield this$0; invokestatic Bank.access$getTotal`, and `access$getTotal` is `aload_0; invokespecial
+        // getTotal:()I; ireturn`. Upstream source not fetched.
+        expression(code, facades, receiver)?;
+        let getter = crate::mangle::getter_name(&symbol.name, &symbol.ty);
+        facades.request_member_at(
+            &owner,
+            crate::access::Synthetic::Call {
+                name: getter.clone(),
+                descriptor: format!("(){descriptor}"),
+                names: Vec::new(),
+            },
+            code.last_line().unwrap_or(u32::MAX),
+            code.static_initializer,
+        );
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            owner.clone(),
+            crate::access::call_accessor(&getter),
+            format!("(L{owner};){descriptor}"),
+            false,
+        ));
     } else if private_field {
         // A private field read from another class goes through the owner's static accessor.
         expression(code, facades, receiver)?;

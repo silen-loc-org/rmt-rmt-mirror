@@ -479,6 +479,11 @@ pub fn push_argument<'a>(
             Some(ty @ Type::Class { nullable: true, .. }) if is_module_value_class(ty) => {
                 Some((std::ptr::from_ref(value) as usize, JavaValueUse::Stored))
             }
+            // A generic parameter of a function (`listOf(al.get(0))`) takes the erased `Object` as it is: no cast, no
+            // check (derived from kotlinc output, probe `d4`). An inline function's parameter is not measured.
+            Some(Type::Param { .. }) if !function.flags.inline => {
+                Some((std::ptr::from_ref(value) as usize, JavaValueUse::Appended))
+            }
             _ => None,
         };
     }
@@ -1145,8 +1150,11 @@ pub(crate) fn check_platform_local(code: &mut Code<'_>, value: &Expr<'_>, receiv
     if matches!(value, Expr::GetLocal { id, .. } if code.entry_checked_parameters.contains(id)) {
         return;
     }
+    // An inferred local of a platform type (`val p = dq.poll()`) is typed by its declaration, not by the read (row 15u40c3b).
+    let platform_local = matches!(value, Expr::GetLocal { id, .. }
+        if matches!(code.types.get(id), Some(Type::Flexible(..))));
     if is_nullable(receiver_type)
-        || !(platform_parameter || matches!(value.ty(), Type::Flexible(..)))
+        || !(platform_parameter || platform_local || matches!(value.ty(), Type::Flexible(..)))
     {
         return;
     }

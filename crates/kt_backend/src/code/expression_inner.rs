@@ -450,6 +450,39 @@ pub fn java_value_class_call(expr: &Expr<'_>) -> bool {
     is_module_value_class(&ty)
 }
 
+/// The receiver of a member of a value class (`mail.get(0).domain`, `getDomain-impl`). A Java generic call of a value
+/// class of the module is read by the member as a non-null value: checked, cast and unboxed (`java_value_use`, row
+/// 15u40c3d; derived from kotlinc output, probe `d1`: `get; ldc "get(...)"; checkNotNullExpressionValue; checkcast Email;
+/// unbox-impl; getDomain-impl`).
+pub(super) fn expression_value_receiver<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    receiver: &Expr<'a>,
+) -> Result<String, String> {
+    let outer_use = code.java_value_use;
+    if java_value_class_call(receiver) {
+        code.java_value_use = Some((std::ptr::from_ref(receiver) as usize, JavaValueUse::NonNull));
+    }
+    let pushed = expression(code, facades, receiver);
+    code.java_value_use = outer_use;
+    pushed
+}
+
+/// Whether a Java generic call is returned as a non-null value class of the module whose underlying descriptor is
+/// `wanted` (the return of `fun first(al: ArrayList<Id>): Id = al.get(0)`), so its consumer is the return
+/// (`JavaValueUse::NonNull`, row 15u40c3d).
+pub(crate) fn java_value_return_use(value: &Expr<'_>, wanted: &str) -> bool {
+    java_value_class_call(value)
+        && matches!(
+            match value.ty() {
+                Type::Flexible(lower, _) => *lower,
+                ty => ty,
+            },
+            Type::Class { id, nullable: false, .. }
+                if value_class_underlying(&id).as_deref() == Some(wanted)
+        )
+}
+
 /// The underlying descriptor of a non-null value class of the module given directly to a type parameter of an
 /// inlined user function (`twice(Sku("a")) { .. }` with `inline fun <T> twice(t: T, ..)`). kotlinc inlines the
 /// body with the type argument substituted, so the value stays its underlying value in the body's locals and
@@ -1566,7 +1599,9 @@ pub(super) fn expression_value<'a>(
         };
         let class = id.internal_name();
         match kind {
-            JavaValueUse::NullTest => return Ok(OBJECT_DESCRIPTOR.to_owned()),
+            JavaValueUse::NullTest | JavaValueUse::Appended => {
+                return Ok(OBJECT_DESCRIPTOR.to_owned());
+            }
             JavaValueUse::Stored => {
                 // A nullable value class over a reference is stored unboxed, null-safely (`checkcast; dup; ifnull;
                 // unbox-impl`), and boxed again at the store (derived from kotlinc output of `val e: Email? =
@@ -1583,8 +1618,31 @@ pub(super) fn expression_value<'a>(
                 code.insn(Insn::Type(op::CHECKCAST, class.clone()));
                 return Ok(format!("L{class};"));
             }
-            JavaValueUse::NonNull => {
-                if let Some(text) = platform_text(expr) {
+            JavaValueUse::NullableStored => {
+                let underlying = value_class_underlying(id).unwrap_or_default();
+                code.insn(Insn::Type(op::CHECKCAST, class.clone()));
+                let null = code.new_label();
+                let end = code.new_label();
+                code.op(op::DUP);
+                code.insn(Insn::Jump(op::IFNULL, null));
+                code.insn(Insn::Method(
+                    op::INVOKEVIRTUAL,
+                    class,
+                    "unbox-impl".to_owned(),
+                    format!("(){underlying}"),
+                    false,
+                ));
+                code.insn(Insn::Jump(op::GOTO, end));
+                code.mark(null);
+                code.op(op::POP);
+                code.op(op::ACONST_NULL);
+                code.mark(end);
+                return Ok(underlying);
+            }
+            JavaValueUse::NonNull | JavaValueUse::Unchecked => {
+                if kind == JavaValueUse::NonNull
+                    && let Some(text) = platform_text(expr)
+                {
                     code.op(op::DUP);
                     code.insn(Insn::Ldc(Constant::String(text)));
                     code.insn(Insn::Method(
@@ -5925,7 +5983,8 @@ pub(super) fn expression_inner<'a>(
             dispatch: Some(receiver),
             line,
             ..
-        } if is_value_class_type(&receiver.ty())
+        } if (is_value_class_type(&receiver.ty())
+            || matches!(receiver.ty(), Type::Flexible(lower, _) if is_value_class_type(&lower)))
             && property.constructor_parameter.is_none()
             && property.field_jvm.is_none()
             && matches!(property.origin, Origin::Kotlin | Origin::Source { .. })
@@ -5933,7 +5992,7 @@ pub(super) fn expression_inner<'a>(
         {
             let underlying = value_class_underlying(class)
                 .ok_or_else(|| format!("{}: the underlying type is unknown", property.name))?;
-            let pushed = expression(code, facades, receiver)?;
+            let pushed = expression_value_receiver(code, facades, receiver)?;
             // A nullable `kotlin.Result` receiver is its box, which the static getter does not take: unboxed first
             // (`n?.isSuccess`, `n.isFailure` after `n != null`; row 15u39c1a).
             if class.internal_name() == "kotlin/Result"
@@ -5994,6 +6053,10 @@ pub(super) fn expression_inner<'a>(
             {
                 if pushed == OBJECT_DESCRIPTOR {
                     code.insn(Insn::Type(op::CHECKCAST, id.internal_name()));
+                } else {
+                    // A platform local of the class (`val p = dq.poll(); p.v`) is checked before its read, as kotlinc
+                    // checks it (`aload; checkNotNull(Object); aload; unbox-impl`; probe `b1`, row 15u40c3b).
+                    check_platform_local(code, receiver, &ty);
                 }
                 code.insn(Insn::Method(
                     op::INVOKEVIRTUAL,
@@ -6578,6 +6641,23 @@ pub(super) fn expression_inner<'a>(
                         .rfind(')')
                         .map(|close| code.function_descriptor[close + 1..].to_owned())
                         .filter(|_| !code.is_lambda && code.frames.is_empty());
+                    // A Java generic call of a value class returned as that non-null class is read by the return: checked,
+                    // cast and unboxed (`fun first(al: ArrayList<Id>): Id = al.get(0)`; derived from kotlinc output, probe
+                    // `d3`: `get; dup; ldc "get(...)"; checkNotNullExpressionValue; checkcast Id; unbox-impl; ireturn`).
+                    let outer_java_use = code.java_value_use;
+                    if let Some(wanted) = wanted_return.as_deref()
+                        && java_value_class_call(value)
+                        && let Type::Class { id, nullable: false, .. } = match value.ty() {
+                            Type::Flexible(lower, _) => *lower,
+                            ty => ty,
+                        }
+                        && value_class_underlying(&id).as_deref() == Some(wanted)
+                    {
+                        code.java_value_use = Some((
+                            std::ptr::from_ref(value.as_ref()) as usize,
+                            JavaValueUse::NonNull,
+                        ));
+                    }
                     let mut descriptor = match &wanted_return {
                         Some(wanted)
                             if matches!(
@@ -6631,6 +6711,7 @@ pub(super) fn expression_inner<'a>(
                         lowered?
                     }
                     };
+                    code.java_value_use = outer_java_use;
                     // A non-null `kotlin.Result` returned from a function that does not return `Result` is boxed by its
                     // `box-impl` (`return r` of a function that returns `Any` is `aload_0; box-impl; areturn`; derived from
                     // kotlinc output, row 15u39c2).
@@ -6876,7 +6957,13 @@ pub(super) fn expression_inner<'a>(
                         }
                         descriptor = cast_return_value(code, value.as_ref(), descriptor);
                     }
-                    code.return_value(&descriptor);
+                    // A value of type `Nothing` (a call of a function returning it, `return fail()`, `return
+                    // runCatching { .. }.getOrThrow()`) ends with kotlinc's exception, not a return (`nothing_call_end`).
+                    if is_nothing(&value.ty()) {
+                        nothing_call_end(code, value.as_ref(), &descriptor);
+                    } else {
+                        code.return_value(&descriptor);
+                    }
                     if let Some(end) = return_end {
                         code.mark(end);
                     }

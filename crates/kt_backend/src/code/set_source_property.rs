@@ -2096,8 +2096,14 @@ pub(super) fn set_source_property<'a>(
         ));
         return Ok(());
     }
+    // A private property's custom setter, stored from a lambda of an inner class that captured the outer `this`, is not
+    // called with `invokespecial` from the lambda's class: `this_class` is the outer class there, but the lambda is
+    // another class, so it goes through the owner's `access$setX` below (derived from kotlinc output, probe `pf4` of row
+    // 15h246d2: `total = a` in a lambda of `A` is `invokestatic Bank.access$setTotal`).
+    let inside_custom = inside
+        && !(code.foreign_this && symbol.visibility == kt_front::symbols::Visibility::Private);
     if (has_custom_setter(symbol) || lateinit_setter || delegated)
-        && (inside || in_object || companion_private_delegate || companion_private_custom)
+        && (inside_custom || in_object || companion_private_delegate || companion_private_custom)
     {
         load_setter_receiver(code, facades, receiver, owner)?;
         let pushed = expression(code, facades, value)?;
@@ -2242,7 +2248,9 @@ pub(super) fn set_source_property<'a>(
     // A private field stored from a lambda of an inner class that captured the outer `this` is not a `putfield` of the
     // lambda's method: it goes through the owner's `access$setX$p` below (derived from kotlinc output, probe `pd` of row 15h246d).
     let direct_store = inside
-        && !(code.foreign_this && symbol.visibility == kt_front::symbols::Visibility::Private)
+        && !(code.foreign_this
+            && (symbol.visibility == kt_front::symbols::Visibility::Private
+                || private_setter(symbol)))
         && facades.companion_of(&owner_name).is_none()
         && symbol.modality != kt_front::symbols::Modality::Open
         && !symbol
@@ -2336,7 +2344,14 @@ pub(super) fn set_source_property<'a>(
         }
         return Ok(());
     }
-    if symbol.visibility == kt_front::symbols::Visibility::Private {
+    // A public `var` with a `private set` is stored from another class through the owner's accessor as well, since its
+    // setter is private: with a body, `access$setX(LOwner;D)V` calls the private setter (probe `pf8` of row 15h246d2:
+    // `total = a` is `invokestatic Bank.access$setTotal`); without one, `access$setX$p` does the `putfield` (probe `pf11`:
+    // `access$setTotal$p(LBank;I)V` is `aload_0; iload_1; putfield total`).
+    let private_setter_store = symbol.visibility != kt_front::symbols::Visibility::Private
+        && private_setter(symbol)
+        && !delegated;
+    if symbol.visibility == kt_front::symbols::Visibility::Private || private_setter_store {
         // A private `var` of a class, stored from another class (an inner or nested class's `balance = a` on its outer
         // class's private field) is written by the owner's static setter `access$setBalance$p(LBank;J)V`, which does the
         // `putfield` (derived from kotlinc output, probe `pa` of row 15h246d: `set(a)` is `aload_0; getfield this$0;
@@ -2347,11 +2362,47 @@ pub(super) fn set_source_property<'a>(
         let plain_owner = !is_object_class(&owner_name)
             && facades.companion_of(&owner_name).is_none()
             && (code.this_class.as_deref() != Some(owner_name.as_str()) || code.foreign_this);
-        if !plain_owner || has_custom_setter(symbol) || delegated {
+        if !plain_owner || delegated {
             return Err(format!(
                 "assigning the private property {} of another class is not lowered yet",
                 symbol.name
             ));
+        }
+        if has_custom_setter(symbol) {
+            // A private `var` with a custom setter, stored from another class, is written by the owner's static
+            // `access$setTotal(LOwner;I)V`, which calls the private setter `setTotal(I)V` with `invokespecial`; the field
+            // is not stored directly. The setter is requested before the receiver and the value, as the field store is.
+            // Derived from kotlinc output, probe `pf1` of row 15h246d2: `access$setTotal` is `aload_0; iload_1;
+            // invokespecial setTotal:(I)V; return`, with the parameter named `value`. Upstream source not fetched.
+            let setter = setter_name(&symbol.name);
+            facades.request_member_at(
+                &owner_name,
+                crate::access::Synthetic::Call {
+                    name: setter.clone(),
+                    descriptor: format!("({descriptor})V"),
+                    names: vec![setter_value_name(symbol)],
+                },
+                code.last_line().unwrap_or(u32::MAX),
+                code.static_initializer,
+            );
+            let pushed_receiver = expression(code, facades, receiver)?;
+            if pushed_receiver == OBJECT_DESCRIPTOR
+                && (is_erased_property(receiver) || is_erased_call(receiver))
+            {
+                checkcast_parameter(code, receiver, &pushed_receiver, &receiver.ty())?;
+            }
+            let pushed = expression(code, facades, value)?;
+            let pushed = box_for_field(code, pushed, &descriptor);
+            checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+            mark_store_line(code, value, line);
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                owner_name.clone(),
+                crate::access::call_accessor(&setter),
+                format!("(L{owner_name};{descriptor})V"),
+                false,
+            ));
+            return Ok(());
         }
         facades.request_member_at(
             &owner_name,
@@ -2425,7 +2476,7 @@ pub(super) fn set_source_property<'a>(
 
 /// The name of a custom setter's parameter (`v` in `set(v) { ... }`), `value` when it has none: the name of the
 /// parameter of the setter's synthetic accessor (`access$setN`, its local variable table).
-fn setter_value_name(symbol: &kt_front::symbols::PropertySymbol<'_>) -> String {
+pub(super) fn setter_value_name(symbol: &kt_front::symbols::PropertySymbol<'_>) -> String {
     symbol
         .declaration
         .and_then(|declaration| declaration.setter.as_ref())

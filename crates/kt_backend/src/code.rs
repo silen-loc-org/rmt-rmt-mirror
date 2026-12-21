@@ -196,8 +196,18 @@ pub(crate) enum JavaValueUse {
     NullTest,
     /// A local stored with a nullable or an inferred platform type: `checkcast Id; astore` (the box is kept).
     Stored,
+    /// A nullable local over a reference (`val e: Email? = mail.get(0)`): `checkcast Email; dup; ifnull; unbox-impl;
+    /// goto; pop; aconst_null`, the local holds the underlying `String?` (row 15u40c3c; derived from kotlinc output,
+    /// probe `c1`).
+    NullableStored,
     /// A non-null value: `dup; ldc "get(...)"; checkNotNullExpressionValue; checkcast Id; unbox-impl`.
     NonNull,
+    /// A template part of `ArrayList.get` (the Kotlin `List.get` member, not a platform value): `checkcast Id;
+    /// unbox-impl`, with no check (row 15u40c3a; derived from kotlinc output, probe `a4`).
+    Unchecked,
+    /// A template part of another Java call (`Vector.get`, `ArrayDeque.peek`, `HashMap.get`): appended as its
+    /// erased `Object` (the box's `toString()`), with no cast and no check (row 15u40c3a; probe `a5`).
+    Appended,
 }
 
 /// The instructions of a method under construction.

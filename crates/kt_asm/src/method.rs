@@ -694,6 +694,18 @@ impl MethodWriter {
             }
         };
         within("the code length in bytes", self.code.len())?;
+        // A line entry at or past the end of the code is a `ClassFormatError: Invalid pc in LineNumberTable` at load
+        // (JVMS 4.7.12: `start_pc` < `code_length`). kotlinc never writes one, so the method is refused, not written
+        // (row 15h246b3a: an expression body ending in an inline `Nothing` call once wrote its line past the `return`).
+        for entry in self.line_numbers.data.as_chunks::<4>().0 {
+            let pc = usize::from(u16::from_be_bytes([entry[0], entry[1]]));
+            if pc >= self.code.len() {
+                return Err(format!(
+                    "a line number entry at pc {pc} is past the code of {} bytes (row 15h246b3a)",
+                    self.code.len()
+                ));
+            }
+        }
         within("the number of exception handlers", self.handlers.len())?;
         within("the number of exceptions", self.exception_indexes.len())?;
         within(

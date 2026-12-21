@@ -1425,8 +1425,17 @@ pub fn lower_function<'a>(
                 code.returned_expansion =
                     matches!(expression, Expr::Call { function, .. } if function.flags.inline);
                 code.join_sink_non_null = !code::is_nullable(&symbol.return_type);
+                // A Java generic call returned as its non-null value class is read by the return (row 15u40c3d).
+                let outer_java_use = code.java_value_use;
+                if code::java_value_return_use(expression, return_descriptor) {
+                    code.java_value_use = Some((
+                        std::ptr::from_ref::<kt_front::fir::Expr<'_>>(expression) as usize,
+                        code::JavaValueUse::NonNull,
+                    ));
+                }
                 let lowered =
                     code::expression_returning(&mut code, facades, expression, return_descriptor);
+                code.java_value_use = outer_java_use;
                 code.join_sink_non_null = false;
                 code.returned_expansion = false;
                 code.return_value_at = 0;
@@ -1482,7 +1491,11 @@ pub fn lower_function<'a>(
                 code::check_join_value(&mut code);
             }
             // A body that never returns (`= error(..)`) ends with its `athrow`: no return follows.
-            if code::is_nothing(&expression.ty()) || checked_before_cast {
+            if code::is_nothing(&expression.ty()) {
+                // A call of a function returning `Nothing` ends with kotlinc's exception (or its own `athrow`), not a
+                // return (`nothing_call_end`).
+                code::nothing_call_end(&mut code, expression, &pushed);
+            } else if checked_before_cast {
             } else if return_descriptor != "V"
                 && (pushed.starts_with('L') || pushed.starts_with('['))
                 && (return_descriptor.starts_with('L') || return_descriptor.starts_with('['))

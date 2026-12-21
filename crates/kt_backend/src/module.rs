@@ -1910,6 +1910,11 @@ impl<'a> Module<'a> {
                 // `getCount` on the assignment's line, with a nested class's read on a later line).
                 let (_, _, first, only_late, only_lambda) = members.remove(index);
                 let moved = line < first && self.facades.iter().any(|facade| facade == owner);
+                // A lambda-only member first used by a method of the class moves to the end of the method requests: kotlinc
+                // adds the lambdas' accessors after the methods', so the method's request is the member's place (derived
+                // from kotlinc output, probe `pd2` of row 15h246d1: `rename` asks `setName`, `peek` reads `balance` after
+                // the lambda `run` assigned it; `access$getBalance$p` is after `access$setName$p`, `access$setBalance$p` last).
+                let from_method = only_lambda && !in_lambda;
                 let entry = (
                     owner.to_owned(),
                     member,
@@ -1917,7 +1922,7 @@ impl<'a> Module<'a> {
                     only_late && late,
                     only_lambda && in_lambda,
                 );
-                if moved {
+                if moved || from_method {
                     members.push(entry);
                 } else {
                     members.insert(index, entry);

@@ -220,7 +220,12 @@ pub(super) fn value_class_part_to_string(
     part: &Expr<'_>,
     descriptor: &str,
 ) -> bool {
-    let Type::Class { id, nullable, .. } = part.ty() else {
+    // A Java generic call of a value class (`ArrayList.get`, a platform type) is read by its lower bound.
+    let ty = match part.ty() {
+        Type::Flexible(lower, _) if java_value_class_call(part) => *lower,
+        ty => ty,
+    };
+    let Type::Class { id, nullable, .. } = ty else {
         return false;
     };
     let module_class = VALUE_CLASSES.with(|table| table.borrow().contains_key(&id.internal_name()));
@@ -346,6 +351,61 @@ pub(super) fn platform_wrapper_part(part: &Expr<'_>) -> bool {
             .is_ok_and(|wanted| matches!(wanted.as_str(), "I" | "J" | "C" | "Z" | "D" | "F"))
 }
 
+/// A Java generic call of a value class of the module as a template part is read by the template
+/// (`java_value_use`, row 15u40c3a). `ArrayList.get` is the Kotlin `List.get` member: `checkcast Id; unbox-impl`,
+/// then `Id.toString-impl(I)` for `"t ${al.get(1)}"` (`Id(val v: Int)`), with no check (derived from kotlinc output,
+/// probe `a4`). Any other Java call (`Vector.get`, `ArrayDeque.peek`, `HashMap.get`) is appended as its erased
+/// `Object` (`append(Object)`, the box's `toString()`), with no cast and no check (probe `a5`).
+fn expression_template_part<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    part: &Expr<'a>,
+) -> Result<String, String> {
+    let outer_use = code.java_value_use;
+    if java_value_class_call(part) {
+        let kind = if is_kotlin_mapped_list_get(part) {
+            // A nullable element of a list is not measured: refused.
+            let lower = match part.ty() {
+                Type::Flexible(lower, _) => *lower,
+                ty => ty,
+            };
+            if matches!(lower, Type::Class { nullable: true, .. }) {
+                return Err(format!(
+                    "a nullable value class read from a list get in a string template is not lowered yet (row 15u40c3a) (line {})",
+                    part.line()
+                ));
+            }
+            JavaValueUse::Unchecked
+        } else if appended_java_value(part) {
+            JavaValueUse::Appended
+        } else {
+            return Err(format!(
+                "a value class of the module read from a Java generic call over a reference is not lowered in a string template yet (row 15u40c3a) (line {})",
+                part.line()
+            ));
+        };
+        code.java_value_use = Some((std::ptr::from_ref(part) as usize, kind));
+    }
+    let pushed = expression_keeping_wrapper(code, facades, part);
+    code.java_value_use = outer_use;
+    pushed
+}
+
+/// A Java call of a value class of the module over a primitive that is appended as its `Object` (see
+/// `expression_template_part`). Over a reference a platform call is read null-safely (`checkcast; ifnull; unbox-impl`,
+/// probe `a6`), not lowered yet: it stays refused.
+fn appended_java_value(part: &Expr<'_>) -> bool {
+    if !java_value_class_call(part) || is_kotlin_mapped_list_get(part) {
+        return false;
+    }
+    let ty = match part.ty() {
+        Type::Flexible(lower, _) => *lower,
+        ty => ty,
+    };
+    matches!(&ty, Type::Class { id, .. }
+        if value_class_underlying(id).is_some_and(|underlying| !underlying.starts_with(['L', '['])))
+}
+
 /// A `get(index)` of a Java list (`ArrayList<Int>.get(0)`) is the Kotlin `List.get` member, typed `E`, not a platform
 /// value: kotlinc reads it as the erased value it is, unboxed (`checkcast Number; intValue; String.valueOf(I)`).
 /// Derived from kotlinc output, fixture `platprint15s4i12` (`listGetTemplate`). `Vector.get` (and `Stack.get`) is a
@@ -377,7 +437,7 @@ pub(super) fn template<'a>(
     }
     if let [single] = parts {
         code.template_part = std::ptr::from_ref(*single) as usize;
-        let descriptor = expression_keeping_wrapper(code, facades, single);
+        let descriptor = expression_template_part(code, facades, single);
         code.template_part = 0;
         let descriptor = descriptor?;
         let descriptor = match self::descriptor(&single.ty()) {
@@ -391,7 +451,10 @@ pub(super) fn template<'a>(
         if value_class_part_to_string(code, single, &descriptor) {
             return Ok("Ljava/lang/String;".to_owned());
         }
-        if !is_boxed_nullable_primitive(&single.ty()) && lambda_box_local(code, single).is_none() {
+        if !is_boxed_nullable_primitive(&single.ty())
+            && lambda_box_local(code, single).is_none()
+            && !appended_java_value(single)
+        {
             refuse_module_value_class(single)?;
         }
         // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmStringConcatenationLowering.kt:normalizeArgument
@@ -495,7 +558,7 @@ pub(super) fn template<'a>(
                 if marked {
                     code.template_part = std::ptr::from_ref(other) as usize;
                 }
-                let descriptor = expression_keeping_wrapper(code, facades, other);
+                let descriptor = expression_template_part(code, facades, other);
                 if marked {
                     code.template_part = 0;
                 }
@@ -513,7 +576,10 @@ pub(super) fn template<'a>(
                 let value_class_string = value_class_part_to_string(code, other, &descriptor);
                 if value_class_string {
                     descriptor = OBJECT_DESCRIPTOR.to_owned();
-                } else if !is_boxed_nullable_primitive(&other.ty()) && !lambda_box {
+                } else if !is_boxed_nullable_primitive(&other.ty())
+                    && !lambda_box
+                    && !appended_java_value(other)
+                {
                     // A nullable value class over a primitive is already its box: appended as an `Object`, its
                     // `toString()` runs (derived from kotlinc output, probe t62b: `get; append(Object)`).
                     refuse_module_value_class(other)?;
@@ -529,7 +595,9 @@ pub(super) fn template<'a>(
                 // A generic call's erased `Object` whose type is `String` is cast and appended as
                 // a `String` (kotlinc materializes the call at its type).
                 // So is a generic property's (`pair.first`).
-                if descriptor == OBJECT_DESCRIPTOR
+                if !value_class_string
+                    && !appended_java_value(other)
+                    && descriptor == OBJECT_DESCRIPTOR
                     && matches!(other, Expr::Call { .. } | Expr::GetProperty { .. })
                     && self::descriptor(&other.ty()).as_deref() == Ok("Ljava/lang/String;")
                 {

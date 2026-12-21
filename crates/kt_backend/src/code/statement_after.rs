@@ -2241,8 +2241,20 @@ pub(super) fn statement_after<'a>(
             // inferred platform local is not lowered yet.
             if java_value_class_call(value) {
                 code.java_value_use = match code.types.get(id) {
-                    Some(ty @ Type::Class { nullable: true, .. }) if is_module_value_class(ty) => {
-                        Some((std::ptr::from_ref(value) as usize, JavaValueUse::Stored))
+                    // A nullable local over a reference is stored as its underlying value, null-safely (row 15u40c3c).
+                    Some(
+                        ty @ Type::Class {
+                            id, nullable: true, ..
+                        },
+                    ) if is_module_value_class(ty) => {
+                        let reference = value_class_underlying(id)
+                            .is_some_and(|underlying| underlying.starts_with(['L', '[']));
+                        let kind = if reference {
+                            JavaValueUse::NullableStored
+                        } else {
+                            JavaValueUse::Stored
+                        };
+                        Some((std::ptr::from_ref(value) as usize, kind))
                     }
                     Some(
                         ty @ Type::Class {
@@ -2251,8 +2263,32 @@ pub(super) fn statement_after<'a>(
                     ) if is_module_value_class(ty) => {
                         Some((std::ptr::from_ref(value) as usize, JavaValueUse::NonNull))
                     }
+                    // An inferred local of a platform type (`val p = dq.poll()`, `Id!`) keeps the box, as a nullable
+                    // one does (row 15u40c3b; derived from kotlinc output, probe `b1`).
+                    Some(Type::Flexible(lower, _)) if is_module_value_class(lower) => {
+                        Some((std::ptr::from_ref(value) as usize, JavaValueUse::Stored))
+                    }
                     _ => None,
                 };
+            }
+            // A local whose initializer is a call of a function returning `Nothing` (`val x: Int = runCatching { .. }
+            // .getOrThrow()`): the call ends the path with kotlinc's exception (or its own `athrow`), and the store after
+            // it is dead, so no store is written. The local's slot is still taken: kotlinc's `$i$a` of the call's
+            // expansion is one slot above it, and the slot stays in `locals` (derived from kotlinc output, probe `p4` of
+            // row 15h246b3a).
+            if is_nothing(&value.ty()) && matches!(value, Expr::Call { .. }) {
+                let declared = code
+                    .types
+                    .get(id)
+                    .map_or(Ok("Ljava/lang/Object;".to_owned()), descriptor)?;
+                let slot = code.reserve(u32::from(width(&declared)));
+                let pushed = expression(code, facades, value)?;
+                nothing_call_end(code, value, &pushed);
+                // The local is declared after its (absent) store, so that the code after it, which is dead as the path
+                // ends here, lowers its reads; the dead-code pass removes them with their entries.
+                let start = code.here();
+                code.declare_at(*id, &declared, slot as u16, start);
+                return Ok(());
             }
             let array_start = code.save_slots();
             let reserved = match value {
