@@ -2190,6 +2190,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         // Integer literals and deferred arguments first, then lambdas, after fixing the variables
         // their parameter types mention.
         let mut checked: Vec<Option<Expr<'a>>> = vec![None; args.len()];
+        let mut argument_fell_back = false;
         let mut steps: Vec<(usize, usize)> = Vec::new();
         for (param_index, mapped) in mapping.iter().enumerate() {
             match mapped {
@@ -2356,6 +2357,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                             checked_arg?
                         }
                     };
+                    // A generic argument that fell back (`emptyList()` in `"b" to emptyList()`) makes this call's type
+                    // fall back too: its variable took the argument's provisional type, which the outer call checks
+                    // again with its own parameter's type (`mapOf("a" to listOf("x"), "b" to emptyList())`).
+                    // Derived from kotlinc output, probes `f4` and `g10` (`target/probe-15h251a`); upstream path not fetched.
+                    if generic && self.is_unconstrained(&value) {
+                        argument_fell_back = true;
+                    }
                     inference.add_subtype(&value.ty(), &target)?;
                     checked[index] = Some(value);
                 }
@@ -2823,7 +2831,10 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
         }
         // A variable fixed without constraints, or to an approximated intersection, is checked again.
-        let fell_back = inference.fell_back() || inference.approximated() || postponed_lambda;
+        let fell_back = inference.fell_back()
+            || inference.approximated()
+            || postponed_lambda
+            || argument_fell_back;
         let return_type = self
             .session
             .mark_definitely_not_null(&return_type, &|id| inference.fixed_type(id));

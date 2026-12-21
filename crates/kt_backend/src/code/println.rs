@@ -2314,6 +2314,9 @@ pub(super) fn try_expression_lowered<'a>(
         let caught = code.next_slot();
         code.store(&exception, caught);
         let after = code.here();
+        // A catch parameter of an inline body is named with its `$iv`, as its other locals are (`e$iv`; derived from
+        // kotlinc output, probe `b` of row 15h251d).
+        name_inline_local(code, catch.parameter);
         code.declare(catch.parameter, &exception, after, false);
         // The locals of a catch body's block end where its value is computed, before the value is
         // stored or popped (derived from kotlinc output, rows 15u41k4 probes `p1`, `p4`, `p7`: `err` of

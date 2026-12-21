@@ -220,6 +220,8 @@ pub struct Code<'a> {
     pub(crate) declaring_local: bool,
     /// The state of a `tailrec` function's body: its loop head and tail calls (`tailrec.rs`).
     pub(crate) tailrec: Option<crate::tailrec::TailRec<'a>>,
+    /// The end labels of the expansions whose `goto`s to the end stay (`Code::keep_gotos_if_branched`).
+    pub(crate) kept_gotos: HashSet<usize>,
     /// The backing field of a custom setter: its block's `field` local is read and stored as the field,
     /// with no slot (row 15r19j).
     pub(crate) backing_field: Option<BackingField>,

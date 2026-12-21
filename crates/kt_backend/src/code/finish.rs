@@ -442,6 +442,27 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// Keeps the `goto`s to `end` when the code from `from` tests a condition. kotlinc keeps the `goto` of a `return` that
+    /// follows a test in an inline body that ends unreachable (`while (true) { if (i > n) return i }`), with the call's
+    /// line after the end label; the `goto` of an unconditional `return` (`while (true) { return 1 }`) is removed.
+    /// Derived from kotlinc output: probes `c`, `e` and `f` of row 15h251d (`countUp`, `cc`, `lp2`, `lp3` keep it;
+    /// `loopy` does not).
+    pub(crate) fn keep_gotos_if_branched(&mut self, from: usize, end: usize) {
+        let branched = self.insns[from.min(self.insns.len())..]
+            .iter()
+            .any(|insn| matches!(insn, Insn::Jump(opcode, _) if *opcode != op::GOTO));
+        if branched {
+            self.kept_gotos.insert(end);
+        }
+    }
+
+    /// Whether the code so far jumps to `label` (a `break` of a loop jumps to the loop's end label).
+    pub(crate) fn jumps_to(&self, label: usize) -> bool {
+        self.insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::Jump(_, target) if *target == label))
+    }
+
     pub fn loop_labels(&self, key: u32) -> Result<(usize, usize), String> {
         self.loops
             .get(&key)
@@ -1120,6 +1141,7 @@ impl<'a> Code<'a> {
             .as_ref()
             .map(|tail| tail.breaks.iter().copied().collect())
             .unwrap_or_default();
+        let kept: HashSet<usize> = kept.union(&self.kept_gotos).copied().collect();
         let insns = remove_redundant_gotos(insns, &lines, &kept);
         let (insns, lines, handlers) =
             eliminate_dead_code(insns, lines, handlers, &locals, &self.unvisited_lines);

@@ -9,14 +9,15 @@ pub(super) fn instance_test<'a>(
     target: &Type,
 ) -> Result<(), String> {
     let pushed = expression(code, facades, operand)?;
+    // A primitive operand is boxed first, as kotlinc does (`1.isA<String>()` is `Integer.valueOf; instanceof String`,
+    // probe `isa` of row 15u24). A literal whose check kotlinc folds (`1 is Number`) never gets here: it is folded
+    // before (`constant_instance`, `primitive_literal_instance`).
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/ExpressionCodegen.kt:visitTypeOperator (derived from kotlinc output)
+    if !pushed.starts_with('L') && !pushed.starts_with('[') {
+        crate::lambda::box_value(code, &pushed);
+    }
     // An array operand (`[[I` for an `Array<IntArray>`) is a reference too: `items is Array<*>` is `ifnull`
     // and `instanceof [Ljava/lang/Object;` (derived from kotlinc output, probe `15u48cabaab/p1`).
-    if !pushed.starts_with('L') && !pushed.starts_with('[') {
-        // kotlinc folds a constant's type check (`1 is Number`), which is not lowered (row 15u14a7d1).
-        return Err(
-            "a type check of a primitive value is not lowered yet (row 15u14a7d1)".to_owned(),
-        );
-    }
     // A call's erased result is tested as it is: kotlinc does not cast it to the call's type first
     // (`f(it) is Matched` on a `Function1.invoke` result).
     if matches!(operand, Expr::Call { .. }) {

@@ -235,6 +235,17 @@ fn expand_with<'a>(
             {
                 descriptor = "Ljava/lang/Object;".to_owned();
             }
+            // A primitive receiver of an `Any?` extension (`1.isA<String>()`) is boxed before it is stored, as kotlinc
+            // passes the receiver as its declared type: `iconst_1; Integer.valueOf; astore_1` (derived from kotlinc
+            // output, probe `isa`, fixture `reifiedchain15u24`).
+            if extension
+                && let Some(declared) = callee.receiver.as_ref()
+                && code::descriptor(declared).is_ok_and(|wanted| wanted == "Ljava/lang/Object;")
+                && !descriptor.starts_with(['L', '['])
+            {
+                crate::lambda::box_value(code, &descriptor);
+                descriptor = "Ljava/lang/Object;".to_owned();
+            }
             // An `Array<IntArray>` receiver of an inline `Array<out T>` extension is cast to its erasure first
             // (derived from kotlinc output, `sweep y08`: `cells.any { row -> v in row }` is `checkcast [Object;`,
             // as `Array<String>` is not: `Array<String>.any` reads the field with no cast).
@@ -246,8 +257,33 @@ fn expand_with<'a>(
                 code.insn(Insn::Type(op::CHECKCAST, "[Ljava/lang/Object;".to_owned()));
                 descriptor = "[Ljava/lang/Object;".to_owned();
             }
+            // A member's receiver of a subclass (`E.Rt(3).fold(..)` of `sealed class E`) is cast to the declaring class and
+            // stored as it, as an extension's receiver is: the member's `this` reads that local (derived from kotlinc
+            // output, probe `c1` of row 15h251d: `new E$Rt; ..; checkcast E; astore_0`).
+            if !extension && let kt_front::symbols::Owner::Class(declaring) = &callee.owner {
+                let wanted = declaring.internal_name();
+                if descriptor.starts_with('L')
+                    && descriptor != format!("L{wanted};")
+                    && descriptor != "Ljava/lang/Object;"
+                {
+                    code.insn(Insn::Type(op::CHECKCAST, wanted.clone()));
+                    descriptor = format!("L{wanted};");
+                }
+            }
             let slot = code.temporary(&descriptor);
             code.store(&descriptor, slot);
+            // A receiver that is itself an inline call ends with a `nop`, and the expansion it feeds starts with one,
+            // as kotlinc marks the boundary (`library/expand_call.rs`, `receiver_is_inline_call`; derived from kotlinc
+            // output, probe `rc`: `astore_2; nop; iconst_0; istore_3` for `filterIs<R>().filterIs<R>()`).
+            if let Expr::Call { function, .. } = receiver
+                && function.flags.inline
+                && function.name != "enumValues"
+                && !crate::library::is_inline_only(facades, function)
+            {
+                // The receiver's own line entry (its expansion end, on this line) moves to the `nop`.
+                code.line_at_return(call_line);
+                code.optional_nop();
+            }
             Some((slot, descriptor, code.here()))
         }
         None => None,
@@ -756,7 +792,10 @@ fn expand_with<'a>(
     // body's closing line, before the return (`inline fun <T, R> O<T>.map(f: (T) -> R) = when (this) { .. }`
     // called in a `return`, Kotlin's `Parser.run` in sweep `e38`). An `if` body (`if (this is S) .. else ..`) has none.
     // Derived from kotlinc output: probe `p2` (`m1`, `m6`, `n3` have the `nop`, `m2` and `m5` do not).
-    let ends_with_when = with_lambda && matches!(body.body, Expr::When { .. });
+    // A `when` of a type parameter the call substitutes by `Unit` is a `Unit` value with no `nop` at its end (probe `b4`).
+    let ends_with_when = with_lambda
+        && matches!(body.body, Expr::When { .. })
+        && unit_when_value(code, body, &body.body).is_none();
     let ends_with_lambda = unit || tail_is_lambda_call(&body.body) || ends_with_when;
     let ends_with_inline = tail
         .is_some_and(|tail| matches!(tail, Expr::Call { function, .. } if function.flags.inline));
@@ -913,7 +952,10 @@ fn inline_body<'a>(
             code.line(body.body.line());
         }
         code.lambda_tail = tail_is_lambda_call(&body.body);
-        let descriptor = expression(code, facades, &body.body);
+        let descriptor = match unit_when_value(code, body, &body.body) {
+            Some(lowered) => expression(code, facades, &lowered),
+            None => expression(code, facades, &body.body),
+        };
         code.lambda_tail = false;
         if let Ok(pushed) = &descriptor {
             check_platform_value(code, &body.body, pushed, &body.return_type);
@@ -930,6 +972,9 @@ fn inline_body<'a>(
         statements.last(),
         Some(Statement::Expr(Expr::Return { value: Some(_), .. }))
     );
+    if ends_unreachable(statements) {
+        return lower_unreachable_end(code, facades, statements);
+    }
     let value = match statements.split_last() {
         Some((
             Statement::Expr(Expr::Return {
@@ -953,7 +998,10 @@ fn inline_body<'a>(
         code.line(value.line());
     }
     code.lambda_tail = tail_is_lambda_call(&body.body);
-    let descriptor = expression(code, facades, value);
+    let descriptor = match unit_when_value(code, body, value) {
+        Some(lowered) => expression(code, facades, &lowered),
+        None => expression(code, facades, value),
+    };
     code.lambda_tail = false;
     if let Ok(pushed) = &descriptor {
         check_platform_value(code, value, pushed, &body.return_type);
@@ -975,6 +1023,97 @@ fn inline_body<'a>(
         code.line_end_nop(end);
     }
     descriptor
+}
+
+/// Whether the body's last statement never completes: a `while (true)` (checked for a `break` after it is lowered),
+/// or a `throw`. Such a body has no value of its own; its `return`s carry the value.
+fn ends_unreachable(statements: &[Statement<'_>]) -> bool {
+    match statements.last() {
+        Some(Statement::Expr(Expr::Throw { .. })) => true,
+        Some(Statement::While { condition, .. }) => matches!(
+            condition,
+            Expr::Const {
+                value: kt_front::fir::Constant::Boolean(true),
+                ..
+            }
+        ),
+        _ => false,
+    }
+}
+
+/// A body whose end is unreachable (`ends_unreachable`): its statements are lowered, and the value of the expansion
+/// is the value of its `return`s, which jump to the expansion's end with it (`Frame::return_label`, as kotlinc's
+/// `processReturns` has them). A generic body's value is the type of the `return`s' value (`Frame::returned_value`).
+/// Derived from kotlinc output: probes `a` (`loopy`, `println(loopy())`) and `b` (`retry`, generic).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/MethodInliner.kt:processReturns
+fn lower_unreachable_end<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    statements: &[Statement<'a>],
+) -> Result<String, String> {
+    let loop_key = match statements.last() {
+        Some(Statement::While { loop_key, .. }) => Some(*loop_key),
+        _ => None,
+    };
+    let returns = code.returns;
+    // The `goto`s of the returns to the expansion's end are kept when the body tests a condition (see
+    // `Code::keep_gotos_if_branched`).
+    let end = code
+        .frames
+        .last()
+        .expect("an inline body is lowered inside its expansion's frame")
+        .return_label;
+    let start = code.insn_count();
+    block_statements(code, facades, statements)?;
+    code.keep_gotos_if_branched(start, end);
+    if let Some(key) = loop_key {
+        let (_, break_label) = code.loop_labels(key)?;
+        if code.jumps_to(break_label) {
+            return Err(
+                "an inline function that returns a value needs a value as its last statement"
+                    .to_owned(),
+            );
+        }
+    }
+    if code.returns == returns {
+        return Err(
+            "an inline function that returns a value needs a value as its last statement"
+                .to_owned(),
+        );
+    }
+    let frame = code
+        .frames
+        .last()
+        .expect("an inline body is lowered inside its expansion's frame");
+    Ok(frame
+        .returned_value
+        .clone()
+        .unwrap_or_else(|| frame.return_descriptor.clone()))
+}
+
+/// A `when` value of a type parameter that the call substitutes by `Unit` (`fun <T> pick(..): T = when (c) { .. }`
+/// called with `Unit` lambdas): each branch's `void` call pushes the `Unit` object, as the expansion's value is typed
+/// `Unit`. Derived from kotlinc output, probes `b4` (`val u = pick(..)`) and `b1v1` (a statement).
+fn unit_when_value<'a>(
+    code: &Code<'a>,
+    body: &crate::module::InlineBody<'a>,
+    value: &Expr<'a>,
+) -> Option<Expr<'a>> {
+    if !matches!(value, Expr::When { .. })
+        || !matches!(&body.return_type, kt_front::types::Type::Param { .. })
+    {
+        return None;
+    }
+    let unit = code::substitute_reified(&body.return_type, &code.reified);
+    if !matches!(&unit, kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Unit")
+    {
+        return None;
+    }
+    let mut lowered = value.clone();
+    if let Expr::When { ty, .. } = &mut lowered {
+        *ty = unit;
+    }
+    Some(lowered)
 }
 
 /// A `T::class` value: a `KClass` through `Reflection.getOrCreateKotlinClass`, not a `T::class.java`.

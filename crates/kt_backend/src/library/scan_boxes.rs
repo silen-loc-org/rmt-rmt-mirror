@@ -1026,6 +1026,23 @@ pub(super) fn reified_markers(
                     function.name
                 )
             })?;
+            // A type argument that is the enclosing inline function's own reified parameter (`filterIsInstance<R>()`
+            // in `inline fun <reified R> ..`): the marker keeps its string, named after that parameter, and the
+            // body's placeholder instruction stays, as in the body of the enclosing function. The call site of the
+            // enclosing function replaces it. Derived from kotlinc output (fixture `reifiedchain15u24`, probe `rc`:
+            // `iconst_3; ldc "R"; invokestatic reifiedOperationMarker; instanceof java/lang/Object`).
+            // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/inline/ReifiedTypeInliner.kt:processReifyMarker
+            if let Type::Param { id, .. } = argument
+                && facades.is_reified(*id)
+            {
+                let outer = facades.type_param_name(*id).ok_or_else(refused)?;
+                let suffix = if marker.ends_with('?') { "?" } else { "" };
+                out.push(insns[index].clone());
+                out.push(Insn::Ldc(Constant::String(format!("{outer}{suffix}"))));
+                out.push(insns[index + 2].clone());
+                index += 3;
+                continue;
+            }
             // `JAVA_CLASS` (operation 4): the body's `Object` class constant, cast to `Class`, is the class.
             let class_constant = match (insns.get(index + 3), insns.get(index + 4)) {
                 (
