@@ -1102,7 +1102,15 @@ pub(super) fn println<'a>(
             if code.slots.get(id).is_some_and(|(_, d)| d.starts_with('L'))
                 && descriptor(&value.ty()).is_ok_and(|d| d.len() == 1 && d != "V"))
         && !is_primitive_value_class(&value.ty())
-        && !is_module_value_class(&value.ty())
+        // A value class stored unboxed is boxed through a temporary (`box-impl`). A local or a parameter that holds its
+        // box (`val b: Port? = ..`, a `Port?` parameter) is read in place, as kotlinc does: `getstatic; aload_1; println`
+        // (derived from kotlinc output, fixture `vcelvis15u40f3`).
+        && !(is_module_value_class(&value.ty())
+            && !matches!(value, Expr::GetLocal { id, .. }
+                if code.slots.get(id).is_some_and(|(_, d)| {
+                    matches!(&value.ty(), Type::Class { id: class, .. }
+                        if *d == format!("L{};", class.internal_name()))
+                })))
         && !is_non_null_result(&value.ty())
     {
         out(code);

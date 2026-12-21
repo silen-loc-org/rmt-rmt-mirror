@@ -1,7 +1,8 @@
 use super::*;
 
 use super::map_delegate::{
-    MAP, MapHolder, map_field, map_getter, map_holder, map_property_delegate, map_setter,
+    DelegateHolder, MAP, delegate_holder, map_field, map_getter, map_holder, map_property_delegate,
+    map_setter, user_holder,
 };
 
 /// The facade's internal name from its package and simple name: `MainKt` in package `p` is
@@ -321,15 +322,15 @@ pub fn class<'a>(
             let holder = map_holder(property, properties)?;
             let index = property.delegate_index;
             let mut group = Vec::new();
-            if matches!(holder, MapHolder::Field) {
+            if matches!(holder, DelegateHolder::Field) {
                 fields.push(map_field(property));
             }
             group.push(map_getter(facade, property, &descriptor, index, &holder)?);
             if property.symbol.is_var {
                 group.push(map_setter(facade, property, &descriptor, index, &holder)?);
             }
-            if matches!(holder, MapHolder::Property(_)) {
-                group.push(map_property_delegate(facade, property, &holder)?);
+            if matches!(holder, DelegateHolder::Property(_)) {
+                group.push(map_property_delegate(facade, property, &holder, MAP)?);
             }
             members.push((key, group));
             continue;
@@ -354,18 +355,24 @@ pub fn class<'a>(
                     property.symbol.name
                 )
             })?;
-            fields.push(FieldNode {
-                access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
-                name: format!("{}$delegate", property.symbol.name),
-                descriptor: field.clone(),
-                signature: None,
-                constant: None,
-                visible_annotations: Vec::new(),
-                // The delegate is not null, as the `Lazy` is (derived from kotlinc output, probe `pval`).
-                invisible_annotations: vec![annotation(NOT_NULL)],
-            });
+            // A `by` a plain top-level property of this file has no field of its own: the accessors read that
+            // property's field, and a private `getX$delegate()` returns it (derived from kotlinc output, probe `pvar`).
+            let holder = user_holder(property, properties);
+            if matches!(holder, DelegateHolder::Field) {
+                fields.push(FieldNode {
+                    access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+                    name: format!("{}$delegate", property.symbol.name),
+                    descriptor: field.clone(),
+                    signature: None,
+                    constant: None,
+                    visible_annotations: Vec::new(),
+                    // The delegate is not null, as the `Lazy` is (derived from kotlinc output, probe `pval`).
+                    invisible_annotations: vec![annotation(NOT_NULL)],
+                });
+            }
             let index = property.delegate_index;
-            let user = Some((field.as_str(), accessors));
+            let owner_field = holder.field(&property.symbol.name);
+            let user = Some((owner_field.as_str(), field.as_str(), accessors));
             let mut group = vec![delegated_accessor(
                 facade,
                 property,
@@ -383,6 +390,9 @@ pub fn class<'a>(
                     true,
                     user,
                 )?);
+            }
+            if matches!(holder, DelegateHolder::Property(_)) {
+                group.push(map_property_delegate(facade, property, &holder, &field)?);
             }
             members.push((key, group));
             continue;
@@ -716,13 +726,10 @@ pub fn class<'a>(
                 } else {
                     user_delegate_descriptor(property)?
                 },
-                // A `by` a top-level map property has no field: its synthetic `getX$delegate()` is written instead
-                // (`facade/map_delegate.rs`, probe `pm2`).
-                delegate_method: match map_delegate(property)
-                    .then(|| map_holder(property, properties))
-                    .transpose()?
-                {
-                    Some(MapHolder::Property(_)) => Some((
+                // A `by` a top-level property has no field: its synthetic `getX$delegate()` is written instead
+                // (`facade/map_delegate.rs`, probes `pm2`, `pvar`).
+                delegate_method: match delegate_holder(property, properties)? {
+                    Some(DelegateHolder::Property(_)) => Some((
                         format!(
                             "{}$delegate",
                             crate::mangle::getter_name(&property.symbol.name, &property.symbol.ty)
@@ -792,7 +799,7 @@ pub(super) fn delegated_accessor(
     descriptor: &str,
     index: usize,
     setter: bool,
-    user: Option<(&str, &kt_front::check::DelegateAccessors<'_>)>,
+    user: Option<(&str, &str, &kt_front::check::DelegateAccessors<'_>)>,
 ) -> Result<MethodNode, String> {
     if user.is_none() {
         crate::class::interface_value_cast(&property.symbol.name, descriptor)?;
@@ -843,11 +850,17 @@ pub(super) fn delegated_accessor(
         }
     }
     code.line(property.line);
-    let field = user.map_or(READ_WRITE, |(field, _)| field);
+    // The delegate is read from its own `name$delegate` field, or from the top-level property it is `by` (`user`'s
+    // first item, `DelegateHolder::Property`; probe `pvar`).
+    let field = user.map_or(READ_WRITE, |(_, field, _)| field);
+    let owner_field = user.map_or_else(
+        || format!("{}$delegate", property.symbol.name),
+        |(owner, _, _)| owner.to_owned(),
+    );
     code.insn(Insn::Field(
         op::GETSTATIC,
         facade.to_owned(),
-        format!("{}$delegate", property.symbol.name),
+        owner_field,
         field.to_owned(),
     ));
     match receiver_desc.as_deref() {
@@ -867,7 +880,7 @@ pub(super) fn delegated_accessor(
     code.push_int(index as i32);
     code.op(op::AALOAD);
     match (slot, user) {
-        (Some(slot), Some((field, accessors))) => {
+        (Some(slot), Some((_, field, accessors))) => {
             let (_, set) =
                 crate::class::accessor_descriptors(accessors, &property.symbol.name, descriptor)?;
             let set = set.ok_or_else(|| {
@@ -898,7 +911,7 @@ pub(super) fn delegated_accessor(
             ));
             code.op(op::RETURN);
         }
-        (None, Some((field, accessors))) => {
+        (None, Some((_, field, accessors))) => {
             let (get, _) =
                 crate::class::accessor_descriptors(accessors, &property.symbol.name, descriptor)?;
             code.insn(Insn::Method(
@@ -1722,8 +1735,10 @@ pub(super) fn property_initializer<'a>(
                 ));
             }
             // A `by` a property has no field: its value is read and popped (derived from kotlinc output, probe `pm2`).
-            let by_property = map_delegate(property)
-                && matches!(map_holder(property, properties)?, MapHolder::Property(_));
+            let by_property = matches!(
+                delegate_holder(property, properties)?,
+                Some(DelegateHolder::Property(_))
+            );
             if by_property {
                 code.op(op::POP);
             } else {

@@ -1,5 +1,6 @@
 //! Top-level `Map` delegates (row 15r44a1a7a3): `by map` (`val m: Int by mapOf("m" to 4)`, a `var` by a
-//! `MutableMap`) and `by` a top-level property that holds a map (`val port: Int by config`).
+//! `MutableMap`) and `by` a top-level property that holds a map (`val port: Int by config`). The holder of a
+//! `by` a property also serves a user delegate (`by st`, row 15r44a1a7a2, `class.rs`).
 //!
 //! Derived from kotlinc output (probes `pm1` to `pm4`, `target/probe-15r44a1a7a3`; no upstream rule read): a `by map`
 //! delegate is a `private static final Map m$delegate` field, stored in `<clinit>` after `$$delegatedProperties`.
@@ -15,31 +16,31 @@ use kt_front::fir::PropertyTarget;
 /// The descriptor of the map a `Map` delegate holds, and of the field it is read from.
 pub(super) const MAP: &str = "Ljava/util/Map;";
 
-/// Where a top-level `Map` delegate's map is read from.
-pub(super) enum MapHolder {
-    /// `by map`: the property's own `name$delegate` field holds the map.
+/// Where a top-level delegate's value is read from: its own `name$delegate` field, or the field of the top-level
+/// property it is `by`.
+pub(super) enum DelegateHolder {
+    /// `by map`, `by Plain()`: the property's own `name$delegate` field holds the delegate.
     Field,
-    /// `by config`: the map is the referenced top-level property's field, `config`.
+    /// `by config`, `by st`: the delegate is the referenced top-level property's field, `config`, `st`.
     Property(String),
 }
 
-impl MapHolder {
-    /// The static field the accessors and `<clinit>` read the map from.
-    fn field(&self, name: &str) -> String {
+impl DelegateHolder {
+    /// The static field the accessors and `<clinit>` read the delegate from.
+    pub(super) fn field(&self, name: &str) -> String {
         match self {
-            MapHolder::Field => format!("{name}$delegate"),
-            MapHolder::Property(property) => property.clone(),
+            DelegateHolder::Field => format!("{name}$delegate"),
+            DelegateHolder::Property(property) => property.clone(),
         }
     }
 }
 
-/// The map holder of a top-level `Map` delegate. A `by` a top-level property of this file that is a plain property
-/// (no receiver, no custom getter, no delegate, not `const`) reads that property's field. Any other expression is
-/// the `Field` holder: `<clinit>` stores its value in `name$delegate`.
-pub(super) fn map_holder(
+/// The top-level property a `by` expression names (`by config`): its name and whether it is a plain property of this
+/// file (no receiver, no custom getter, no delegate, not `const`). `None` for any other delegate expression.
+fn named_property(
     property: &CheckedProperty<'_>,
     properties: &[CheckedProperty<'_>],
-) -> Result<MapHolder, String> {
+) -> Option<(String, bool)> {
     let Some(kt_front::fir::Expr::GetProperty {
         property: PropertyTarget::Property(target),
         dispatch: None,
@@ -47,21 +48,59 @@ pub(super) fn map_holder(
         ..
     }) = property.delegate.as_ref()
     else {
-        return Ok(MapHolder::Field);
+        return None;
     };
-    let plain = properties.iter().find(|candidate| {
+    let plain = properties.iter().any(|candidate| {
         Rc::ptr_eq(&candidate.symbol, target)
             && candidate.symbol.receiver.is_none()
             && candidate.getter.is_none()
             && candidate.delegate.is_none()
             && !code::is_const_property(&candidate.symbol)
     });
-    match plain {
-        Some(_) => Ok(MapHolder::Property(target.name.clone())),
-        None => Err(format!(
+    Some((target.name.clone(), plain))
+}
+
+/// The holder of a top-level `Map` delegate. A `by` a top-level property of this file that is a plain property
+/// reads that property's field; any other expression is the `Field` holder: `<clinit>` stores its value in
+/// `name$delegate`. A `by` a property that is not plain is refused.
+pub(super) fn map_holder(
+    property: &CheckedProperty<'_>,
+    properties: &[CheckedProperty<'_>],
+) -> Result<DelegateHolder, String> {
+    match named_property(property, properties) {
+        None => Ok(DelegateHolder::Field),
+        Some((name, true)) => Ok(DelegateHolder::Property(name)),
+        Some((_, false)) => Err(format!(
             "{}: a top-level `Map` delegate of a property that is not a plain property of this file is not lowered yet (row 15r44a1a7a3b)",
             property.symbol.name
         )),
+    }
+}
+
+/// The holder of a top-level user delegate (`by st`, probe `pvar`): a plain top-level property of this file is read
+/// through its own field, as a `Map` one is. Any other expression, or a property that is not plain, is stored in
+/// `name$delegate` (as before row 15r44a1a7a2).
+pub(crate) fn user_holder(
+    property: &CheckedProperty<'_>,
+    properties: &[CheckedProperty<'_>],
+) -> DelegateHolder {
+    match named_property(property, properties) {
+        Some((name, true)) => DelegateHolder::Property(name),
+        _ => DelegateHolder::Field,
+    }
+}
+
+/// The holder of a top-level `Map` or user delegate (`map_holder`, `user_holder`); `None` for any other delegate.
+pub(super) fn delegate_holder(
+    property: &CheckedProperty<'_>,
+    properties: &[CheckedProperty<'_>],
+) -> Result<Option<DelegateHolder>, String> {
+    if map_delegate(property) {
+        map_holder(property, properties).map(Some)
+    } else if user_delegate(property) {
+        Ok(Some(user_holder(property, properties)))
+    } else {
+        Ok(None)
     }
 }
 
@@ -95,7 +134,7 @@ pub(super) fn map_getter(
     property: &CheckedProperty<'_>,
     descriptor: &str,
     index: usize,
-    holder: &MapHolder,
+    holder: &DelegateHolder,
 ) -> Result<MethodNode, String> {
     let field = holder.field(&property.symbol.name);
     let mut code = Code::default();
@@ -144,7 +183,7 @@ pub(super) fn map_setter(
     property: &CheckedProperty<'_>,
     descriptor: &str,
     index: usize,
-    holder: &MapHolder,
+    holder: &DelegateHolder,
 ) -> Result<MethodNode, String> {
     let field = holder.field(&property.symbol.name);
     let private = property.symbol.visibility == Visibility::Private;
@@ -201,16 +240,18 @@ pub(super) fn map_setter(
     })
 }
 
-/// The private `getX$delegate()` of a top-level property delegated to a map property: `getstatic config; areturn`,
-/// on the delegate's line (probe `pm2`, `getPort$delegate`: `line 2: 0`). Only a `by` a property has one.
+/// The private `getX$delegate()` of a top-level property delegated to another top-level property: `getstatic config;
+/// areturn`, on the delegate's line (probe `pm2`, `getPort$delegate`: `line 2: 0`; user delegate, probe `pvar`). `descriptor`
+/// is the held property's field type (`Map`, or the user delegate's class). Only a `by` a property has one.
 pub(super) fn map_property_delegate(
     facade: &str,
     property: &CheckedProperty<'_>,
-    holder: &MapHolder,
+    holder: &DelegateHolder,
+    descriptor: &str,
 ) -> Result<MethodNode, String> {
     let Some(delegate) = property.delegate.as_ref() else {
         return Err(format!(
-            "{}: a map delegate without its expression",
+            "{}: a delegate without its expression",
             property.symbol.name
         ));
     };
@@ -220,7 +261,12 @@ pub(super) fn map_property_delegate(
     let start = code.new_label();
     code.mark(start);
     code.line(delegate.line());
-    load_map(&mut code, facade, &field);
+    code.insn(Insn::Field(
+        op::GETSTATIC,
+        facade.to_owned(),
+        field,
+        descriptor.to_owned(),
+    ));
     code.return_value("Ljava/lang/Object;");
     let end = code.new_label();
     code.mark(end);

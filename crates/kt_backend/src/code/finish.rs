@@ -1855,13 +1855,7 @@ pub(super) fn remove_new_object_null_tests(
     insns: Vec<Insn>,
     locals: &[LocalVariableNode],
 ) -> Vec<Insn> {
-    let skippable = |insn: &Insn| {
-        matches!(
-            insn,
-            Insn::Label(_) | Insn::Op(op::NOP | OPTIONAL_NOP) | Insn::Type(op::CHECKCAST, _)
-        )
-    };
-    let is_init = |insn: Option<&Insn>| matches!(insn, Some(Insn::Method(op::INVOKESPECIAL, _, name, _, _)) if name == "<init>");
+    let skippable = skippable_before_new;
     let mut jumps: HashMap<usize, usize> = HashMap::new();
     for insn in &insns {
         match insn {
@@ -1899,21 +1893,7 @@ pub(super) fn remove_new_object_null_tests(
         })
         .collect();
     let mut removed: HashSet<usize> = HashSet::new();
-    let known_new = |value: usize| match &insns[value] {
-        insn @ Insn::Method(..) => is_init(Some(insn)),
-        Insn::Var(op::ALOAD, local) => insns[..value]
-            .iter()
-            .rposition(|insn| matches!(insn, Insn::Var(op::ASTORE, s) if s == local))
-            .is_some_and(|local_store| {
-                is_init(
-                    insns[..local_store]
-                        .iter()
-                        .rev()
-                        .find(|insn| !skippable(insn)),
-                )
-            }),
-        _ => false,
-    };
+    let known_new = |value: usize| pushes_new_object(&insns, value, 0);
     for (store, insn) in insns.iter().enumerate() {
         // A link of a chain folded into `dup`s: `dup; ifnull` of a new object goes.
         if let Insn::Op(op::DUP) = insn
@@ -1923,6 +1903,32 @@ pub(super) fn remove_new_object_null_tests(
             && known_new(value)
         {
             removed.extend([store, test]);
+            continue;
+        }
+        // `dup; ifnonnull L; <throw a NullPointerException>; L:` of a new object: the test never throws, so the
+        // test and its throw go (kotlinc's RedundantNullCheckMethodTransformer over `NotNullBasicValue`; derived
+        // from kotlinc output, probe `p2`: `useC` and `useD` have no check).
+        if let Insn::Op(op::DUP) = insn
+            && let Some(test) = next_real(store)
+            && let Insn::Jump(op::IFNONNULL, label) = &insns[test]
+            && jumps.get(label) == Some(&1)
+            && let Some(&end) = label_at.get(label)
+            && end > test
+            && let Some(value) = insns[..store].iter().rposition(|insn| !skippable(insn))
+            && known_new(value)
+            && matches!(
+                &insns[test + 1..end],
+                [
+                    Insn::Type(op::NEW, class),
+                    Insn::Op(op::DUP),
+                    Insn::Ldc(_),
+                    Insn::Method(op::INVOKESPECIAL, _, name, _, _),
+                    Insn::Op(op::ATHROW),
+                ] if class == "java/lang/NullPointerException" && name == "<init>"
+            )
+        {
+            removed.extend([store, test]);
+            removed.extend(test + 1..end);
             continue;
         }
         let Insn::Var(op::ASTORE, slot) = insn else {
@@ -1980,6 +1986,44 @@ pub(super) fn remove_new_object_null_tests(
         .filter(|(index, _)| !removed.contains(index))
         .map(|(_, insn)| insn)
         .collect()
+}
+
+/// The instructions a new object's producer may have between it and its `dup`, `astore` or `aload`: labels, `nop`s and
+/// casts.
+fn skippable_before_new(insn: &Insn) -> bool {
+    matches!(
+        insn,
+        Insn::Label(_) | Insn::Op(op::NOP | OPTIONAL_NOP) | Insn::Type(op::CHECKCAST, _)
+    )
+}
+
+/// Whether `insn` is an `<init>` call (the end of a `new` expression).
+fn is_init_call(insn: Option<&Insn>) -> bool {
+    matches!(insn, Some(Insn::Method(op::INVOKESPECIAL, _, name, _, _)) if name == "<init>")
+}
+
+/// Whether the value that `insns[value]` pushes is a new object: an `<init>` call, or a load of a local whose last store
+/// before it holds one, directly or through a copy of another such local (`aload_0; astore_1; aload_1`, the inlined
+/// parameter of probe `p2`).
+fn pushes_new_object(insns: &[Insn], value: usize, depth: usize) -> bool {
+    match &insns[value] {
+        insn @ Insn::Method(..) => is_init_call(Some(insn)),
+        Insn::Var(op::ALOAD, local) if depth < 8 => insns[..value]
+            .iter()
+            .rposition(|insn| matches!(insn, Insn::Var(op::ASTORE, s) if s == local))
+            .is_some_and(|local_store| {
+                let Some(producer) = insns[..local_store]
+                    .iter()
+                    .rposition(|insn| !skippable_before_new(insn))
+                else {
+                    return false;
+                };
+                is_init_call(Some(&insns[producer]))
+                    || (matches!(insns[producer], Insn::Var(op::ALOAD, _))
+                        && pushes_new_object(insns, producer, depth + 1))
+            }),
+        _ => false,
+    }
 }
 
 pub(super) fn remove_unused_local_variables(

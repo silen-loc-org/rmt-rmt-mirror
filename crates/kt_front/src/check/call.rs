@@ -188,6 +188,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 let checked = checked?;
                 if self.is_unconstrained(&checked)
                     || self.is_integer_call(&checked)
+                    || self.is_generic_constructor_call(&checked)
                     || (matches!(other, ast::Expr::Binary { .. })
                         && integer_literal_operand_call(other))
                 {
@@ -216,6 +217,11 @@ impl<'s, 'a> Checker<'s, 'a> {
     /// Whether a call's type comes from integer literal arguments only (`listOf(1, 2)`).
     pub fn is_integer_call(&self, expr: &Expr<'a>) -> bool {
         call_key(expr).is_some_and(|key| self.integer_calls.contains(&key))
+    }
+
+    /// Whether a call is a constructor of a generic class (`W(x)` for `class W<T>`).
+    pub fn is_generic_constructor_call(&self, expr: &Expr<'a>) -> bool {
+        call_key(expr).is_some_and(|key| self.generic_constructor_calls.contains(&key))
     }
 
     /// The implicit receivers in the tower, innermost first, with their depth.
@@ -1730,6 +1736,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                             _ if self.is_integer_call(provisional) => {
                                 self.integer_class_fits(&provisional.ty(), &target)?
                             }
+                            _ if self.is_generic_constructor_call(provisional)
+                                && !inference.mentions_unfixed(&target) =>
+                            {
+                                self.constructor_fits(&provisional.ty(), &target)?
+                            }
                             _ => self.class_fits(&provisional.ty(), &target)?,
                         }
                     }
@@ -2080,6 +2091,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let generic_function = !candidate.function.type_params.is_empty();
         let generic_constructor =
             !generic_function && !constructor_class_params(&candidate).is_empty();
+        let bound_constructor = generic_constructor && !args.is_empty();
         let integer_call = (generic_function || generic_constructor)
             && !args.is_empty()
             && args.iter().all(|arg| {
@@ -2187,6 +2199,16 @@ impl<'s, 'a> Checker<'s, 'a> {
             };
             match &args[index].value {
                 PreValue::Checked(value) => checked[index] = Some(value.clone()),
+                // A generic constructor call whose parameter type still has open variables is taken as checked, with
+                // its type arguments as lower bounds of those variables (`to(k, Pair(a, b))` for `B`): it is not
+                // completed against an open type.
+                PreValue::Generic(_, value)
+                    if self.is_generic_constructor_call(value)
+                        && inference.mentions_unfixed(&inference.apply(&target)) =>
+                {
+                    inference.add_subtype(&value.ty(), &target)?;
+                    checked[index] = Some(value.clone());
+                }
                 PreValue::Integer(value) | PreValue::Generic(value, _) => {
                     // An integer literal against a variable that another argument bounds to a type the
                     // literal does not fit adds its `Int` as a lower bound too (`listOf("a", 1)`).
@@ -3111,6 +3133,14 @@ impl<'s, 'a> Checker<'s, 'a> {
             if integer_call && let Some(key) = call_key(&call) {
                 self.integer_calls.insert(key);
             }
+            // Only a constructor whose variables the arguments bound: an unconstrained one (`HashMap()`) keeps
+            // the class check, whose type arguments are not known.
+            if bound_constructor
+                && !fell_back
+                && let Some(key) = call_key(&call)
+            {
+                self.generic_constructor_calls.insert(key);
+            }
             return Ok(wrap(call, frozen));
         }
         if candidate.sam.is_some() {
@@ -3236,6 +3266,46 @@ impl<'s, 'a> Checker<'s, 'a> {
             if fits {
                 return Ok(true);
             }
+        }
+        self.class_fits(have, want)
+    }
+
+    /// Whether a constructor call of a generic class (`W("a")` of `W<String>`) fits a parameter of the same class
+    /// (`W<String?>`): its type arguments are lower bounds of the class's variables, so each one must be a subtype
+    /// of the parameter's argument (`W<String>` fits `W<CharSequence>` and `W<Any?>`, not `W<Int?>`). The call is
+    /// then checked against the parameter, which takes that type. Derived from kotlinc output (probe
+    /// `infer15u37l2ma1b`); upstream path not fetched.
+    fn constructor_fits(&self, have: &Type, want: &Type) -> Result<bool, String> {
+        if let (
+            Type::Class {
+                id: have_id,
+                args: have_args,
+                ..
+            },
+            Type::Class {
+                id: want_id,
+                args: want_args,
+                ..
+            },
+        ) = (have, want)
+            && have_id == want_id
+            && have_args.len() == want_args.len()
+            && !have_args.is_empty()
+        {
+            for (have_arg, want_arg) in have_args.iter().zip(want_args) {
+                let fits = match (have_arg, want_arg) {
+                    (TypeArg::Type(_, h), TypeArg::Type(Variance::In, w)) => {
+                        self.session.is_subtype(w, h)?
+                    }
+                    (TypeArg::Type(_, h), TypeArg::Type(_, w)) => self.session.is_subtype(h, w)?,
+                    (_, TypeArg::Star) => true,
+                    _ => false,
+                };
+                if !fits {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
         }
         self.class_fits(have, want)
     }

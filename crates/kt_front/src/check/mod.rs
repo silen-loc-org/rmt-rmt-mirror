@@ -457,6 +457,9 @@ pub struct Checker<'s, 'a> {
     /// Generic calls whose arguments are all integer literals (`listOf(1, 2)`): their type is an integer literal
     /// type, approximated by the parameter they are passed for (see `Checker::integer_call`).
     pub integer_calls: std::collections::HashSet<(usize, u32)>,
+    /// Constructor calls of generic classes (`W(x)` for `class W<T>`): their type arguments come from the
+    /// arguments, so an argument that is one is checked again against the parameter's type (see `Checker::complete`).
+    pub generic_constructor_calls: std::collections::HashSet<(usize, u32)>,
     /// How deep inference of implicit types has nested, to stop cycles.
     depth: usize,
 }
@@ -785,6 +788,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             unconstrained: std::collections::HashSet::new(),
             argument_call: false,
             integer_calls: std::collections::HashSet::new(),
+            generic_constructor_calls: std::collections::HashSet::new(),
             depth: 0,
         }
     }
