@@ -1829,6 +1829,11 @@ pub(super) fn expression_value<'a>(
                     "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
                     false,
                 ));
+                // A generic Kotlin call stored in an `Object` local is checked and kept as its `Object`
+                // (`object_store_call`): no unboxing, no rebox.
+                if code.object_store_call == Some(std::ptr::from_ref(expr) as usize) {
+                    return Ok(OBJECT_DESCRIPTOR.to_owned());
+                }
             }
             let unboxed = crate::lambda::unbox_result(code, &wanted);
             // That line is kotlinc's mark after the expansion: a constant compared next marks

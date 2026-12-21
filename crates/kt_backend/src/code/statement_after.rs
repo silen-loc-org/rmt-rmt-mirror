@@ -2277,6 +2277,28 @@ pub(super) fn statement_after<'a>(
                                             descriptor(ty).is_ok_and(|d| d == crate::lambda::boxed(prim))
                                         })
                                     }))));
+                    // A platform primitive of a Java generic call stored in an `Object` local (`val a: Any = l.get(0)`) is
+                    // stored unread, as the `Object` it is: no check, no unbox, no rebox (`raw_generic_argument`; derived
+                    // from kotlinc output, probe `store15u39g2`: `invokevirtual get; astore_1`).
+                    // A generic Kotlin call of such a value (`val a: Any = id(l.get(0))`) is checked under its text and stored
+                    // unboxed-free (`object_store_call`; derived from kotlinc output, probe `store15u39g2`: `dup; ldc "id(...)";
+                    // checkNotNullExpressionValue; astore`).
+                    let object_local = code
+                        .types
+                        .get(id)
+                        .is_some_and(|ty| descriptor(ty).is_ok_and(|d| d == OBJECT_DESCRIPTOR));
+                    let platform_primitive = matches!(value, Expr::Call { .. })
+                        && matches!(value.ty(), Type::Flexible(..))
+                        && descriptor(&value.ty()).is_ok_and(|d| !d.starts_with('L'));
+                    code.raw_generic_argument = (object_local
+                        && platform_primitive
+                        && matches!(value, Expr::Call { function, .. } if matches!(function.origin, Origin::Java)))
+                    .then(|| std::ptr::from_ref(value) as usize);
+                    code.object_store_call = (object_local
+                        && platform_primitive
+                        && matches!(value, Expr::Call { function, .. } if !matches!(function.origin, Origin::Java)
+                            && matches!(function.return_type, Type::Param { .. })))
+                    .then(|| std::ptr::from_ref(value) as usize);
                     // A platform local copied into another platform local (`val y = x`) keeps its wrapper, as
                     // kotlinc stores it (row 15r35aq15c; derived from kotlinc output: `aload_0; astore_1`).
                     // An inferred local of a platform parameter (`val y = it`) is stored as the wrapper too (row 15u40e1aa).
@@ -2413,6 +2435,8 @@ pub(super) fn statement_after<'a>(
                     code.stored_unit_call = false;
                     code.store_value = false;
                     code.boxed_store = false;
+                    code.raw_generic_argument = None;
+                    code.object_store_call = None;
                     code.initializer_expansion = false;
                     pushed?
                 }

@@ -269,7 +269,8 @@ fn execute(analysis: &Analysis<'_>, index: usize, frame: &mut Frame) -> Result<(
             // An optional `nop` (`code::OPTIONAL_NOP`) is a `nop` to the data-flow.
             op::NOP | crate::code::OPTIONAL_NOP => {}
             op::ACONST_NULL => stack.push(Value::Null),
-            op::ICONST_M1..=op::ICONST_5 => push(stack, "I"),
+            // A statically true `instanceof` (`code::INSTANCEOF_TRUE`) is an `int`, as kotlinc's `instanceof` is.
+            op::ICONST_M1..=op::ICONST_5 | crate::code::INSTANCEOF_TRUE => push(stack, "I"),
             op::LCONST_0 | op::LCONST_1 => push(stack, "J"),
             op::FCONST_0..=op::FCONST_2 => push(stack, "F"),
             op::DCONST_0 | op::DCONST_1 => push(stack, "D"),

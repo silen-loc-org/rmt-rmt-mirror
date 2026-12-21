@@ -1085,6 +1085,7 @@ impl<'a> Code<'a> {
         // literal is not a constant to it.
         let optimizable = crate::constant_condition::has_optimizable_conditions(&insns);
         let insns = crate::constant_condition::fold_constant_conditions(insns, &self.handlers);
+        let insns = crate::constant_condition::write_instanceof_true(insns);
         let insns = remove_box_unbox(insns);
         let (insns, locals) = remove_boxed_locals(insns, locals, self.parameter_end);
         let insns = remove_null_casts(insns);

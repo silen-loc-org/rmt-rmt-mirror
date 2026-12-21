@@ -1685,6 +1685,19 @@ pub(crate) fn vararg_array<'a>(
             if function.name == "arrayOf" && matches!(function.origin, Origin::Builtin));
         // A lambda's box of a value class passed as an element of its own class or of an `Object` array is stored as
         // it is (derived from kotlinc output, probe `s15u40e4a`: `listOf(it, it)` is `aload_0; aastore` per element).
+        // A platform primitive of a generic call given to an erased `vararg` element (`listOf(l.get(0), 2)`, or an `Any?`
+        // element of `String.format("%d", l.get(0))`) is stored unread, as the `Object` it is: no check, no unbox
+        // (kotlinc: `aastore` straight after `get`; derived from kotlinc output, probe `vararg15u39g1`, `pick`, `two`
+        // and `a5`). Same predicate as `raw_generic_argument` in `push_argument`.
+        let raw_element = (matches!(element, Type::Param { .. })
+            || element_descriptor == OBJECT_DESCRIPTOR)
+            && matches!(value, Expr::Call { function, .. }
+                if matches!(function.origin, Origin::Java)
+                    || matches!(function.return_type, Type::Param { .. }))
+            && matches!(value.ty(), Type::Flexible(..))
+            && descriptor(&value.ty()).is_ok_and(|d| !d.starts_with('L'));
+        let outer_raw = code.raw_generic_argument;
+        code.raw_generic_argument = raw_element.then(|| std::ptr::from_ref(value) as usize);
         let mut pushed = if lambda_box_local(code, value).is_some_and(|(_, descriptor)| {
             element_descriptor == OBJECT_DESCRIPTOR || descriptor == element_descriptor
         }) {
@@ -1692,6 +1705,7 @@ pub(crate) fn vararg_array<'a>(
         } else {
             expression(code, facades, value)?
         };
+        code.raw_generic_argument = outer_raw;
         // A call result of a function value that is stored as a reference (`listOf(a("1"))` with
         // `a: (String) -> Int`) stays the `Integer` that `invoke` returned: the unboxing that the
         // call's value took is removed, not undone by a second boxing.

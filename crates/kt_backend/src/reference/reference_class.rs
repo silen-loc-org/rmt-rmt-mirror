@@ -1974,7 +1974,21 @@ pub(super) fn reference_class<'a>(
                 invoke_param_sigs.push(param_desc.clone());
             }
         }
-        arguments.push(arg);
+        // The class's supertype writes a generic parameter in `GENERIC_ARGUMENT` (every declaration-site wildcard,
+        // final classes too), where the `invoke` method keeps the parameter's mode.
+        // Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/load/kotlin/TypeMappingMode.kt:SUPER_TYPE
+        // (`genericArgumentMode = GENERIC_ARGUMENT`); kotlinc 2.4.21 output (fixture `twice15u35g2ac`):
+        // `Function1<Function1<-Integer;+Integer>, Integer>`, `Function1<List<+String>, Integer>`,
+        // `Function1<Box<Function1<-Integer;+Integer>>, Integer>`.
+        if is_param_generic && code::scoped_type_parameter(ty, class.type_names).is_none() {
+            arguments.push(code::supertype_argument_generic(
+                ty,
+                class.type_names,
+                facades,
+            )?);
+        } else {
+            arguments.push(arg);
+        }
     }
     let is_result_generic =
         matches!(class.result_type, Type::Class { args, .. } if !args.is_empty());

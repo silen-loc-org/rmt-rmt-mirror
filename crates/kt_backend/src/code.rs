@@ -544,6 +544,9 @@ pub struct Code<'a> {
     /// The address of a generic Java call of a platform primitive type given to an erased type parameter
     /// (`m.firstKey() to m.lastKey()`): kotlinc passes its `Object` as it is, with no check, unboxing or cast.
     pub(crate) raw_generic_argument: Option<usize>,
+    /// The address of a generic Kotlin call of a platform primitive stored in an `Object` local (`val a: Any = id(l.get(0))`):
+    /// kotlinc checks its value under the call's text and stores it without unboxing.
+    pub(crate) object_store_call: Option<usize>,
     /// Whether the inline call being lowered is such an argument (`library::expand`).
     pub(crate) erased_result: bool,
     /// The class of a nullable value class over a reference that an inline member's generic result is (`Email?` of
@@ -1241,6 +1244,12 @@ const UNIT_OBJECT: &str = "Lkotlin/Unit;";
 
 /// The pseudo-opcode of an optional `nop` (`Code::optional_nop`); none is left after `finish`.
 pub const OPTIONAL_NOP: i32 = -2;
+
+/// The pseudo-opcode of an `instanceof` that is statically true (a primitive's box whose wrapper is a
+/// subtype of the target, `i as? Number` of a local). kotlinc's boxing pass writes it as `iconst_1`, after
+/// its constant condition pass, so the test is no constant to that pass: `finish` writes `iconst_1` after
+/// `constant_condition::fold_constant_conditions` (`constant_condition::write_instanceof_true`).
+pub const INSTANCEOF_TRUE: i32 = -3;
 
 /// `try`/`catch`/`finally`, as kotlinc compiles it. A `nop` at the start holds the line of the `try`.
 /// The body's value goes to a temporary, then the `finally` block is copied after it, and `goto`s

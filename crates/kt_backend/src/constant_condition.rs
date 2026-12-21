@@ -23,7 +23,7 @@ use kt_asm::opcodes as op;
 use kt_asm::symbols::Constant;
 use kt_asm::tree::{Insn, TryCatchNode};
 
-use crate::code::OPTIONAL_NOP;
+use crate::code::{INSTANCEOF_TRUE, OPTIONAL_NOP};
 
 /// A value of the operand stack. `value` is the int constant it holds; `pusher` is the instruction
 /// that pushed it, when that is a constant or a local load (the only pushes a rewrite removes).
@@ -233,6 +233,8 @@ fn execute(insns: &[Insn], index: usize, frame: &mut Frame) -> Result<(), Unsupp
         Insn::Label(_) => {}
         Insn::Op(opcode) => match *opcode {
             op::NOP | OPTIONAL_NOP => {}
+            // A statically true `instanceof` is an unknown `int` here (kotlinc's boxing pass writes it later).
+            INSTANCEOF_TRUE => push_unknown(stack, false),
             op::ACONST_NULL => push_unknown(stack, false),
             op::ICONST_M1..=op::ICONST_5 => push_const(stack, index, opcode - op::ICONST_0),
             op::LCONST_0 | op::LCONST_1 | op::DCONST_0 | op::DCONST_1 => push_unknown(stack, true),
@@ -754,6 +756,19 @@ pub(crate) fn fold_constant_conditions(insns: Vec<Insn>, handlers: &[TryCatchNod
             None => return insns,
         }
     }
+}
+
+/// Writes the statically true `instanceof`s (`INSTANCEOF_TRUE`) as `iconst_1`. kotlinc's boxing pass does
+/// this after the constant condition pass, so they are never folded (`if_eq` on them stays).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingMethodTransformer.kt:adaptInstruction
+pub(crate) fn write_instanceof_true(insns: Vec<Insn>) -> Vec<Insn> {
+    insns
+        .into_iter()
+        .map(|insn| match insn {
+            Insn::Op(INSTANCEOF_TRUE) => Insn::Op(op::ICONST_1),
+            other => other,
+        })
+        .collect()
 }
 
 /// kotlinc's `hasOptimizableConditions`: the method has an `int` jump and an `int` constant. The pass

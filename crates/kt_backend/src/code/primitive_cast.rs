@@ -3,10 +3,12 @@ use super::*;
 // `x as T` and `x as? T` of a primitive value (`Int`, `Long`, `Double`, `Char`, `Boolean`, ...) to a class type
 // (`i as Number`, `c as Any`, `i as? String`). Derived from kotlinc output, probes of row 15u40j4a1a (`pa`..`pz`,
 // `pq`..`pu`, `qa`..`qj`): the value is boxed, then cast; a local is checked with `checkNotNull` first when the
-// target is not null; a safe cast tests the boxed value with `instanceof`, or folds the test to `iconst_1` when the
-// wrapper is statically a subtype of the target (a local only).
+// target is not null; a safe cast tests the boxed value with `instanceof`, or writes the test as `INSTANCEOF_TRUE`
+// (`iconst_1` after the constant condition pass) when the wrapper is statically a subtype of the target (a local
+// only).
 //
-// The kotlinc source was not consulted (the pinned tree was not fetched for this row); the rules above are measured.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingInterpreter.kt:isSafeCast
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/boxing/RedundantBoxingMethodTransformer.kt:adaptInstruction (INSTANCEOF -> ICONST_1)
 
 /// Whether a cast of a primitive operand to `target` is lowered here: the target is a reference class that is
 /// not a value class, a type parameter, or a mutable collection (those are refused here, not lowered).
@@ -87,12 +89,14 @@ pub(super) fn primitive_to_reference_class<'a>(
         crate::lambda::box_value(code, &pushed);
         return Ok(wanted);
     }
-    // A local whose wrapper is a subtype of the target: the test is `iconst_1` (folded), no `instanceof`, and the
-    // `checkcast` goes unless the target is `Object` (probes `pe`, `pw`, `pl`, `qc`, `qj`).
+    // A local whose wrapper is a subtype of the target: the test is the `instanceof` that kotlinc's boxing pass
+    // writes as `iconst_1` after its constant condition pass, so it stays (`iconst_1; ifeq`), and the
+    // `checkcast` goes unless the target is `Object` (probes `pe`, `pw`, `pl`, `qc`, `qj`; kotlinc output of
+    // `val i = 5; i as? Number`: `iconst_1; ifeq`, `iload; valueOf; checkcast Number; goto; aconst_null`).
     if local && wrapper_is_subtype(&primitive, &internal) {
         let end = code.new_label();
         let null = code.new_label();
-        code.push_int(1);
+        code.op(INSTANCEOF_TRUE);
         code.insn(Insn::Jump(op::IFEQ, null));
         let pushed = expression(code, facades, operand)?;
         crate::lambda::box_value(code, &pushed);
@@ -105,15 +109,16 @@ pub(super) fn primitive_to_reference_class<'a>(
         code.mark(end);
         return Ok(wanted);
     }
-    // A non-null `as? Any` of a computed value is the boxed value (probe `qa`).
-    if !local && !nullable && internal == "java/lang/Object" {
+    // `as? Any` (nullable or not) of a computed value is the boxed value (probe `qa`; kotlinc's null test of a
+    // box is removed, `(i + 1) as? Any?` is `valueOf` alone: row 15u40j4a1a3).
+    if !local && internal == "java/lang/Object" {
         let pushed = expression(code, facades, operand)?;
         crate::lambda::box_value(code, &pushed);
         return Ok(wanted);
     }
     // A computed value is boxed once into a temporary that both the test and the cast read (probes `pj`, `pu`,
-    // `qi`). A local, or a computed value to a nullable target, is not measured yet (refused).
-    if !local && !nullable {
+    // `qi`; a nullable class target such as `Number?` has the same shape: row 15u40j4a1a3). A local is below.
+    if !local {
         let pushed = expression(code, facades, operand)?;
         let boxed = crate::lambda::box_value(code, &pushed);
         let slot = code.temporary(&boxed);
@@ -131,24 +136,19 @@ pub(super) fn primitive_to_reference_class<'a>(
         code.mark(end);
         return Ok(wanted);
     }
-    if local {
-        // A local whose wrapper is not a subtype of the target is tested on a fresh box (probes `pf`, `qd`).
-        let end = code.new_label();
-        let null = code.new_label();
-        let pushed = expression(code, facades, operand)?;
-        crate::lambda::box_value(code, &pushed);
-        code.insn(Insn::Type(op::INSTANCEOF, internal.clone()));
-        code.insn(Insn::Jump(op::IFEQ, null));
-        expression(code, facades, operand)?;
-        crate::lambda::box_value(code, &pushed);
-        code.insn(Insn::Type(op::CHECKCAST, internal));
-        code.insn(Insn::Jump(op::GOTO, end));
-        code.mark(null);
-        code.op(op::ACONST_NULL);
-        code.mark(end);
-        return Ok(wanted);
-    }
-    Err(format!(
-        "a primitive value of a computed operand `as? {internal}` to a nullable type is not lowered yet (row 15u40j4a1a3)"
-    ))
+    // A local whose wrapper is not a subtype of the target is tested on a fresh box (probes `pf`, `qd`).
+    let end = code.new_label();
+    let null = code.new_label();
+    let pushed = expression(code, facades, operand)?;
+    crate::lambda::box_value(code, &pushed);
+    code.insn(Insn::Type(op::INSTANCEOF, internal.clone()));
+    code.insn(Insn::Jump(op::IFEQ, null));
+    expression(code, facades, operand)?;
+    crate::lambda::box_value(code, &pushed);
+    code.insn(Insn::Type(op::CHECKCAST, internal));
+    code.insn(Insn::Jump(op::GOTO, end));
+    code.mark(null);
+    code.op(op::ACONST_NULL);
+    code.mark(end);
+    Ok(wanted)
 }

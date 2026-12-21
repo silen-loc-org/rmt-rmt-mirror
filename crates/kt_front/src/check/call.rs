@@ -2072,11 +2072,27 @@ impl<'s, 'a> Checker<'s, 'a> {
         // A generic call whose value arguments are all integer literals has an integer literal type: it takes the
         // `Long` (or other integer) type of the parameter it is passed for, as `listOf(1, 2)` of a `List<Long>`.
         // Kotlin: compiler/resolution.common/src/org/jetbrains/kotlin/resolve/calls/inference/components/ResultTypeResolver.kt:approximateToSuperTypeOrSelf
-        let integer_call = !candidate.function.type_params.is_empty()
+        // A constructor of a generic class (`W(5)` for `class W<T>`) takes its variables from the class (probe
+        // `infer`), so it counts as a generic call too: its literal type is re-checked against the parameter.
+        // A `null` argument of a constructor of a generic class takes the `Int?` of the parameter it is passed for
+        // (`m(W(null))` for `fun m(w: W<Int?>)`, probe `p5`): the class's variable is invariant there. A generic
+        // function does not (`listOf(null, null)` for a `List<Any?>` is a `List<Nothing?>`, kotlinc `Void[]`).
+        let generic_function = !candidate.function.type_params.is_empty();
+        let generic_constructor =
+            !generic_function && !constructor_class_params(&candidate).is_empty();
+        let integer_call = (generic_function || generic_constructor)
             && !args.is_empty()
-            && args
-                .iter()
-                .all(|arg| matches!(arg.value, PreValue::Integer(_)));
+            && args.iter().all(|arg| {
+                matches!(arg.value, PreValue::Integer(_))
+                    || (generic_constructor
+                        && matches!(
+                            arg.value,
+                            PreValue::Checked(Expr::Const {
+                                value: crate::fir::Constant::Null,
+                                ..
+                            })
+                        ))
+            });
         // A function without a declared return type has the type of its body, which FIR resolves
         // before the call is completed, so the expected type bounds its variables before the
         // arguments are checked (`BiDiMapping({ it }, { it })` for a `BiDiMapping<String, T>`).
