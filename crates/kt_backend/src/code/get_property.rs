@@ -45,13 +45,44 @@ pub(super) fn set_package_property<'a>(
             )?;
         }
         let value_descriptor = descriptor(&symbol.ty)?;
+        // A private extension property assigned from another class of its file goes through the facade's
+        // `access$setX`, which takes the receiver as `$receiver` and the value as `<set-?>` and calls the private
+        // setter (derived from kotlinc output, probe `p4`: `Holder.bump` calls `MainKt.access$setHidden(II)V`,
+        // requested before the value's accessors).
+        // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/SyntheticAccessorLowering.kt
+        let through_accessor =
+            symbol.visibility == kt_front::symbols::Visibility::Private && code.owner != facade;
+        let setter = setter_name(&symbol.name);
+        let setter_descriptor = format!("({receiver_descriptor}{value_descriptor})V");
+        if through_accessor {
+            facades.request_member_at(
+                &facade,
+                crate::access::Synthetic::StaticCall {
+                    name: setter.clone(),
+                    descriptor: setter_descriptor.clone(),
+                    names: vec!["$receiver".to_owned(), "<set-?>".to_owned()],
+                },
+                line,
+                code.static_initializer,
+            );
+        }
         let pushed = expression(code, facades, value)?;
         checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+        if through_accessor {
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                facade,
+                crate::access::call_accessor(&setter),
+                setter_descriptor,
+                false,
+            ));
+            return Ok(());
+        }
         code.insn(Insn::Method(
             op::INVOKESTATIC,
             facade,
-            setter_name(&symbol.name),
-            format!("({receiver_descriptor}{value_descriptor})V"),
+            setter,
+            setter_descriptor,
             false,
         ));
         return Ok(());

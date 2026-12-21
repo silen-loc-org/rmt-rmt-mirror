@@ -1367,6 +1367,11 @@ pub(super) fn interface_class<'a>(
                 &property.ty,
             ),
             arguments: code::type_argument_refs(&class_scope, &class_scope, &property.ty)?,
+            outer_arguments: code::outer_type_argument_refs(
+                &class_scope,
+                &class_scope,
+                &property.ty,
+            )?,
             field_descriptor: None,
             flags: 518
                 + modality
@@ -1953,6 +1958,7 @@ pub(super) fn enum_class<'a>(
         nullable: false,
         alias: None,
         parameter_name: None,
+        outer_arguments: Vec::new(),
     };
     let enum_ctor_params: Vec<ValueParameter> = constructor
         .params
@@ -2014,6 +2020,7 @@ pub(super) fn enum_class<'a>(
                 0
             },
             arguments: code::type_argument_refs(&[], &[], &property.ty)?,
+            outer_arguments: code::outer_type_argument_refs(&[], &[], &property.ty)?,
             type_parameter: None,
             // The field's descriptor is written when the class id does not map to it, as for a class's property
             // (`lower.rs`; a nullable `Int` is `Ljava/lang/Integer;`; derived from kotlinc output, probe `e` of
@@ -2331,6 +2338,7 @@ pub(super) fn enum_body_property_signature(
             0
         },
         arguments: code::type_argument_refs(&[], &[], &property.ty)?,
+        outer_arguments: code::outer_type_argument_refs(&[], &[], &property.ty)?,
         type_parameter: None,
         // A body property's field descriptor is written when the class id does not map to it (`lower.rs`).
         field_descriptor: (has_field && field_descriptor_written(&property.ty, &descriptor))

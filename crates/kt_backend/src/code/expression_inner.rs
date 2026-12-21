@@ -5780,6 +5780,32 @@ pub(super) fn expression_inner<'a>(
                 checkcast_parameter(code, receiver, &pushed, symbol.receiver.as_ref().expect("checked above"))?;
             }
             let descriptor = descriptor(&symbol.ty)?;
+            // A private extension property read from another class of its file goes through the facade's
+            // `access$getX`, which takes the receiver as `$receiver` and calls the private getter (derived from
+            // kotlinc output, probe `p4`: `Holder.bump` calls `MainKt.access$getHidden(I)I`).
+            // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/SyntheticAccessorLowering.kt
+            if symbol.visibility == kt_front::symbols::Visibility::Private && code.owner != facade {
+                let getter = getter_name(&symbol.name);
+                let getter_descriptor = format!("({receiver_descriptor}){descriptor}");
+                facades.request_member_at(
+                    &facade,
+                    crate::access::Synthetic::StaticCall {
+                        name: getter.clone(),
+                        descriptor: getter_descriptor.clone(),
+                        names: vec!["$receiver".to_owned()],
+                    },
+                    code.last_line().unwrap_or(u32::MAX),
+                    code.static_initializer,
+                );
+                code.insn(Insn::Method(
+                    op::INVOKESTATIC,
+                    facade,
+                    crate::access::call_accessor(&getter),
+                    getter_descriptor,
+                    false,
+                ));
+                return Ok(descriptor);
+            }
             code.insn(Insn::Method(
                 op::INVOKESTATIC,
                 facade,
@@ -5988,6 +6014,18 @@ pub(super) fn expression_inner<'a>(
             let discarded = statement_when
                 && !joined
                 && (!same_type || branches.iter().all(shape_ok));
+            // A branch that is an inline call of a lambda whose last statement is an increment (`run { x++ }`): kotlinc
+            // writes the branch without its value and with `nop`s rmt does not write (probe `p6`, row 15r44c5d). The
+            // value is kept and popped at the join, so the bytes differ. Refused until lowered; the `if` form is row 15r44c5.
+            if let Some(branch) = branches
+                .iter()
+                .find(|branch| super::jump::inline_lambda_increment(&branch.body))
+            {
+                return Err(format!(
+                    "line {}: an increment as the result of an inlined lambda in a when branch is not lowered yet (row 15r44c5d)",
+                    branch.body.line()
+                ));
+            }
             let popped_start = code.value_popped_bodies.len();
             if discarded && !same_type {
                 // Mixed types: each increment's value is loaded and popped, a block's last increment too

@@ -147,6 +147,9 @@ pub enum TypeArgRef {
         nullable: bool,
         alias: Option<Box<AliasRef>>,
         parameter_name: Option<String>,
+        /// The type arguments of the outer class of an inner class of a generic class (`Outer<U>` of
+        /// `Outer<U>.In`), written in its `outer_type`; empty for any other class (row 15u20j1c).
+        outer_arguments: Vec<TypeArgRef>,
     },
     /// A class with its own type arguments, such as `Pair<String, String>` in `List<Pair<...>>`.
     Generic {
@@ -323,6 +326,7 @@ pub(crate) fn argument_type_message(
             nullable,
             alias,
             parameter_name,
+            outer_arguments,
         } => {
             if underlying && let Some(alias) = alias {
                 argument_type = abbreviated_type(strings, alias);
@@ -337,7 +341,7 @@ pub(crate) fn argument_type_message(
                     argument_type.int32(FIELD_TYPE_NULLABLE, 1);
                 }
                 argument_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(name));
-                if let Some(outer) = outer_type_message(strings, name, &[]) {
+                if let Some(outer) = outer_type_message(strings, name, outer_arguments) {
                     argument_type.message(FIELD_TYPE_OUTER_TYPE, outer);
                 }
                 if let Some(pname) = parameter_name {
@@ -897,6 +901,9 @@ pub struct PackagePropertySignature {
     pub delegate_method: Option<(String, String)>,
     /// A platform type (`DateTimeFormatter!`), written whole in place of `ty`.
     pub flexible: Option<TypeArgRef>,
+    /// The type arguments of the outer class of `ty` when it is an inner class of a generic class (`Outer<String>` of
+    /// `Outer<String>.In`), written in its `outer_type` (row 15u20j1b).
+    pub ty_outer_arguments: Vec<TypeArgRef>,
     /// The backing field's descriptor, when kotlinc writes it (`Array<Any?>` maps to no class, so its
     /// field is `[Ljava/lang/Object;`); the field's name is the property's, which is left out.
     pub field_descriptor: Option<String>,
@@ -1017,7 +1024,9 @@ fn facade_property_message(
             FIELD_VALUE_PARAMETER_TYPE,
             match &property.flexible {
                 Some(flexible) => argument_type_message(strings, flexible, false),
-                None => value_type_message(strings, &property.ty),
+                None => {
+                    value_type_message_outer(strings, &property.ty, &property.ty_outer_arguments)
+                }
             },
         );
         message.message(FIELD_PROPERTY_SETTER_PARAMETER, value);
@@ -1027,7 +1036,7 @@ fn facade_property_message(
         FIELD_PROPERTY_RETURN_TYPE,
         match &property.flexible {
             Some(flexible) => argument_type_message(strings, flexible, false),
-            None => value_type_message(strings, &property.ty),
+            None => value_type_message_outer(strings, &property.ty, &property.ty_outer_arguments),
         },
     );
     // The type parameters are numbered after the return type, which names them first, and before the

@@ -1499,6 +1499,7 @@ pub(super) fn delegation_members(
                         0
                     },
                     arguments: code::type_argument_refs(class_scope, class_scope, ty)?,
+                    outer_arguments: code::outer_type_argument_refs(class_scope, class_scope, ty)?,
                     type_parameter: code::type_parameter_reference(class_scope, class_scope, ty),
                     field_descriptor: None,
                     // Public, open, a delegation member, with a getter (and a `var`'s setter).

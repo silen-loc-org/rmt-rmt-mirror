@@ -959,6 +959,7 @@ pub fn value_class<'a>(
         annotations: Vec::new(),
     };
     let property_signature = PropertySignature {
+        outer_arguments: Vec::new(),
         delegate_method: None,
         type_parameter_offset: 0,
         type_parameters: Vec::new(),
@@ -1235,6 +1236,7 @@ fn property_signature_of(
         setter_parameter: None,
         getter_flags: 0x40 | (crate::class::visibility_bits(property.visibility) << 1),
         arguments: code::type_argument_refs(&[], &[], &property.ty)?,
+        outer_arguments: code::outer_type_argument_refs(&[], &[], &property.ty)?,
         type_parameter: None,
         field_descriptor: None,
         flags: 0,

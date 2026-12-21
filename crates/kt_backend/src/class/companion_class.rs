@@ -1496,6 +1496,7 @@ pub(super) fn companion_class<'a>(
                         });
                     }
                     property_signatures.push(PropertySignature {
+                        outer_arguments: Vec::new(),
                         delegate_method: None,
                         type_parameter_offset: 0,
                         type_parameters: Vec::new(),
@@ -1671,6 +1672,7 @@ pub(super) fn companion_class<'a>(
                         // A written getter is not the default: its flags are that and its visibility.
                         getter_flags: 0x40 | (visibility_bits(property.visibility) << 1),
                         arguments: code::type_argument_refs(&[], &scope, &property.ty)?,
+                        outer_arguments: code::outer_type_argument_refs(&[], &scope, &property.ty)?,
                         type_parameter: code::type_parameter_reference(&[], &scope, &property.ty),
                         type_parameters: member_extension_type_parameters(
                             property,
@@ -1941,6 +1943,7 @@ pub(super) fn companion_class<'a>(
                         receiver: None,
                         field_name: Some(format!("{}$delegate", property.name)),
                         arguments: code::type_argument_refs(&[], &[], &property.ty)?,
+                        outer_arguments: code::outer_type_argument_refs(&[], &[], &property.ty)?,
                         type_parameter: None,
                         field_descriptor: Some(match (&map_field, &user) {
                             (Some(field), _) => field.clone(),
@@ -2051,6 +2054,7 @@ pub(super) fn companion_class<'a>(
                         receiver: None,
                         field_name: Some(format!("{}$delegate", property.name)),
                         arguments: code::type_argument_refs(&[], &[], &property.ty)?,
+                        outer_arguments: code::outer_type_argument_refs(&[], &[], &property.ty)?,
                         type_parameter: None,
                         field_descriptor: Some(LAZY.to_owned()),
                         explicit_accessor_flags: false,
@@ -2382,6 +2386,7 @@ pub(super) fn companion_class<'a>(
                         0
                     },
                     arguments: code::type_argument_refs(&[], &[], &property.ty)?,
+                    outer_arguments: code::outer_type_argument_refs(&[], &[], &property.ty)?,
                     type_parameter: None,
                     // The field's descriptor is written when the value class erases to another type,
                     // when the type is an anonymous class, whose class id does not map to it, or when

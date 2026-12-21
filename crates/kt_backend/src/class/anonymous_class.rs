@@ -1494,6 +1494,7 @@ pub(super) fn anonymous_class<'a>(
                 0
             },
             arguments: code::type_argument_refs(&enclosing_scope, &[], &property.ty)?,
+            outer_arguments: code::outer_type_argument_refs(&enclosing_scope, &[], &property.ty)?,
             type_parameter: code::type_parameter_reference(&enclosing_scope, &[], &property.ty),
             // An anonymous class's type does not map back to its descriptor, which is written, and so is
             // a descriptor the class id does not map to (`field_descriptor_written`).

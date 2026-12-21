@@ -2573,9 +2573,11 @@ fn inline_body<'a>(function: &CheckedFunction<'a>) -> Option<InlineBody<'a>> {
 }
 
 /// The inner classes of a generic class (`class Outer<U> { inner class In }`) that a signature of the module
-/// names: a supertype, a property, a parameter or a result (`Outer<U>.In`). kotlinc writes the outer type's
-/// arguments in those signatures, which is not written yet (row 15u38u3). Only a class's own signatures and
-/// the top-level ones are read; a local `val` of the type writes no signature (probe `g2`).
+/// names without its outer type's arguments (`Outer<U>.In`): a supertype, a constructor's parameter, a `vararg`
+/// parameter, a receiver. kotlinc writes the outer type's arguments in those signatures, which is not written yet
+/// (row 15u38u3). A property's type, a function's result or non-`vararg` parameter, and the type arguments of
+/// those, are written with their outer arguments (rows 15u20c1, 15u20j1a, 15u20j1b, 15u20j1c). Only a class's own
+/// signatures and the top-level ones are read; a local `val` of the type writes no signature (probe `g2`).
 fn generic_inner_signature_classes(
     check: &ModuleCheck<'_>,
     inner: &HashMap<String, String>,
@@ -2616,25 +2618,34 @@ fn generic_inner_signature_classes(
             Type::Param { .. } | Type::Error => {}
         }
     }
-    // A function's result or non-`vararg` parameter that is such an inner class with its outer type's arguments is
-    // written by the metadata (`FunctionSignature::return_outer_arguments` and `parameter_outer_arguments`), so only
-    // its own arguments are visited (rows 15u20c1, 15u20j1a).
-    fn visit_result(
+    // A type that the metadata and the signatures write with its outer type's arguments (a property's type, a function's
+    // result or non-`vararg` parameter, and the type arguments of those): such an inner class with its outer arguments
+    // is not named, and its own arguments are visited the same way. The outer arguments are written by the metadata
+    // (`FunctionSignature::return_outer_arguments`, `parameter_outer_arguments`, `PropertySignature::outer_arguments`,
+    // `TypeArgRef::Class::outer_arguments`) and by `generic_text` (rows 15u20c1, 15u20j1a, 15u20j1b, 15u20j1c).
+    // Derived from kotlinc output: probes `p2` (property `LOuter<TU;>.In;`) and `p3` (`List<Outer<U>.In>`).
+    fn visit_written(
         ty: &kt_front::types::Type,
         generic_inner: &HashSet<&String>,
         found: &mut HashSet<String>,
     ) {
         match ty {
-            kt_front::types::Type::Class { id, args, .. }
-                if !ty.outer_args().is_empty() && generic_inner.contains(&id.internal_name()) =>
-            {
+            kt_front::types::Type::Class { id, args, .. } => {
+                let name = id.internal_name();
+                if generic_inner.contains(&name) && ty.outer_args().is_empty() {
+                    found.insert(name);
+                }
                 for arg in args {
                     if let kt_front::types::TypeArg::Type(_, inner) = arg {
-                        visit(inner, generic_inner, found);
+                        visit_written(inner, generic_inner, found);
                     }
                 }
             }
-            other => visit(other, generic_inner, found),
+            kt_front::types::Type::Flexible(lower, upper) => {
+                visit_written(lower, generic_inner, found);
+                visit_written(upper, generic_inner, found);
+            }
+            kt_front::types::Type::Param { .. } | kt_front::types::Type::Error => {}
         }
     }
     // A constructor's `return_type` is its class, which no signature names (only the parameters are).
@@ -2642,13 +2653,13 @@ fn generic_inner_signature_classes(
         |function: &FunctionSymbol<'_>, found: &mut HashSet<String>, result: bool| {
             for param in &function.params {
                 if result && param.vararg_element.is_none() {
-                    visit_result(&param.ty, &generic_inner, found);
+                    visit_written(&param.ty, &generic_inner, found);
                 } else {
                     visit(&param.ty, &generic_inner, found);
                 }
             }
             if result {
-                visit_result(&function.return_type, &generic_inner, found);
+                visit_written(&function.return_type, &generic_inner, found);
             }
             if let Some(receiver) = &function.receiver {
                 visit(receiver, &generic_inner, found);
@@ -2666,7 +2677,7 @@ fn generic_inner_signature_classes(
             visit_function(function, &mut found, true);
         }
         for property in &symbol.properties {
-            visit(&property.ty, &generic_inner, &mut found);
+            visit_written(&property.ty, &generic_inner, &mut found);
             if let Some(receiver) = &property.receiver {
                 visit(receiver, &generic_inner, &mut found);
             }
@@ -2676,7 +2687,7 @@ fn generic_inner_signature_classes(
         visit_function(&function.symbol, &mut found, true);
     }
     for property in check.properties.iter().flatten() {
-        visit(&property.symbol.ty, &generic_inner, &mut found);
+        visit_written(&property.symbol.ty, &generic_inner, &mut found);
     }
     found
 }

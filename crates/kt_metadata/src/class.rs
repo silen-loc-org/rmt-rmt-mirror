@@ -161,6 +161,9 @@ pub struct PropertySignature {
     pub setter_parameter: Option<String>,
     /// The type arguments of the property's type, such as `kotlin/String` in `List<String>`.
     pub arguments: Vec<TypeArgRef>,
+    /// The type arguments of the outer class of the property's type, when it is an inner class of a generic
+    /// class (`Outer<U>` of `Outer<U>.In`), written in its `outer_type` (row 15u20j1b).
+    pub outer_arguments: Vec<TypeArgRef>,
     /// The name of the type parameter that the property's type is, when it is one.
     pub type_parameter: Option<crate::package::TypeParamRef>,
     /// The JVM descriptor of the field, when it is not the one the type gives (a type parameter's
@@ -240,9 +243,11 @@ fn property_type_message(strings: &mut StringTable, property: &PropertySignature
                 ty.message(FIELD_TYPE_ARGUMENT, type_argument);
             }
             ty.int32(FIELD_TYPE_CLASS_NAME, class_name);
-            if let Some(outer) =
-                crate::package::outer_type_message(strings, &property.class_name, &[])
-            {
+            if let Some(outer) = crate::package::outer_type_message(
+                strings,
+                &property.class_name,
+                &property.outer_arguments,
+            ) {
                 ty.message(FIELD_TYPE_OUTER_TYPE, outer);
             }
             if property.extension {

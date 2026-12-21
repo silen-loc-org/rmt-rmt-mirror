@@ -1519,11 +1519,14 @@ pub(super) fn plain_type_arg_ref(
                     parameter_name,
                     extension: argument.is_extension_function(),
                 },
+                // An inner class of a generic class carries its outer type's arguments (`Outer<U>` of `Outer<U>.In`),
+                // as its `outer_type` in the metadata (derived from kotlinc output, probe `p3` of row 15u20j1c).
                 _ => kt_metadata::TypeArgRef::Class {
                     name: metadata_class(argument)?,
                     nullable,
                     alias,
                     parameter_name,
+                    outer_arguments: type_args_refs(class_scope, scope, argument.outer_args())?,
                 },
             }
         }

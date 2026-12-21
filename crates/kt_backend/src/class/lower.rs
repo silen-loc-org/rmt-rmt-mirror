@@ -214,7 +214,7 @@ pub fn class<'a>(
         // `Signature` (derived from kotlinc output, probe `g2`: `LOuter<TU;>;`, `(I)V`). Written for an inner class
         // of a class that is not inner itself, with no type parameters of its own, which reads none of the outer
         // class's type parameters and whose outer type no signature of the module names (`Outer<U>.In` as a
-        // result is not written yet, row 15u38u3).
+        // constructor parameter or a supertype is not written yet, row 15u38u3).
         // The outer types of an enclosing inner chain are named too: `Outer<U>.Mid` is the outer of `Outer$Mid$Leaf`'s
         // `this$0` (probe `u4`), so a chain with a generic class is refused where the outer class is inner.
         let generic_enclosing =
@@ -595,6 +595,11 @@ pub fn class<'a>(
                 &property.ty,
             ),
             arguments: code::type_argument_refs(&class_scope, &property_scope, &property.ty)?,
+            outer_arguments: code::outer_type_argument_refs(
+                &class_scope,
+                &property_scope,
+                &property.ty,
+            )?,
             // The field's descriptor is written when the class id does not map to it (a type parameter,
             // a nullable primitive, an `Array`) or for an anonymous class (`field_descriptor_written`).
             field_descriptor: own_delegate_field.clone().or_else(|| {

@@ -298,13 +298,9 @@ pub fn class<'a>(
         );
         if interface_delegate(property) {
             // A `Delegates.observable` or `vetoable` `var` keeps its `ReadWriteProperty` in a field, with a getter
-            // and a setter that call it with `null` as `thisRef` (derived from kotlinc output, probe `d1`).
-            if property.symbol.receiver.is_some() {
-                return Err(format!(
-                    "{}: a top-level extension `Delegates` property is not lowered yet (row 15r44a1a2d2)",
-                    property.symbol.name
-                ));
-            }
+            // and a setter that call it with `null` as `thisRef` (derived from kotlinc output, probe `d1`). An
+            // extension's accessors take the receiver, boxed, as `thisRef` (kotlinc output, probe `p1`:
+            // `getTwice(I)I` boxes `$this$twice` with `Integer.valueOf`, `setValue(Integer, KProperty, Integer)`).
             fields.push(FieldNode {
                 access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
                 name: format!("{}$delegate", property.symbol.name),
@@ -655,6 +651,12 @@ pub fn class<'a>(
             let is_const = code::is_const_property(&property.symbol);
             Ok(kt_metadata::PackagePropertySignature {
                 flexible: code::flexible_type_ref(&[], &scope, &property.symbol.ty)?,
+                // The outer type's arguments of an inner class of a generic class (`outer_type`, probe `p5` of row 15u20j1b).
+                ty_outer_arguments: code::outer_type_argument_refs(
+                    &[],
+                    &scope,
+                    &property.symbol.ty,
+                )?,
                 // The field's descriptor is written when the class id does not map to it (`Array<Any?>`),
                 // as a class's is (`class::field_descriptor_written`).
                 // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresPropertySignature
@@ -1646,6 +1648,11 @@ pub(super) fn generic_property_signature(
         ),
         kt_front::types::Type::Class { args, .. } if !args.is_empty() => {
             code::supertype_generic(ty, scope, None).map(Some)
+        }
+        // An inner class of a generic class is generic with its outer type's arguments (`LOuter<Ljava/lang/String;>.In;`,
+        // derived from kotlinc output, probe `p5` of row 15u20j1b).
+        kt_front::types::Type::Class { .. } if !ty.outer_args().is_empty() => {
+            code::generic_descriptor(ty, scope).map(Some)
         }
         _ if code::scoped_type_parameter(ty, scope).is_some() => {
             code::generic_descriptor(ty, scope).map(Some)
