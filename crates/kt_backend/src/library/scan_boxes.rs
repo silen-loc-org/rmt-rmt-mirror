@@ -1884,7 +1884,24 @@ pub(super) fn scan_boxes(
                         } else {
                             "java/lang/Number"
                         };
+                        // A box and its unboxing with an inlined call's `nop` or a spilled value's reload (`swap`) between
+                        // them keep both: kotlinc writes `Integer.valueOf; nop; checkcast Number; intValue; istore` for a
+                        // `getOrElse { -1 }` in a `run` or `forEach` body, and `Integer.valueOf; aload; swap; checkcast
+                        // Number; intValue` in a template (fixture `resultelse15h246b`, sweep `h246j`). Without the
+                        // check the box and unbox go, and the verifier rejects the `int` join (row 15h246b). Derived from
+                        // kotlinc output (probes p2, p3 and the template of `h246j`).
+                        let nop_between =
+                            stack.last().copied().flatten().is_some_and(|(_, box_at)| {
+                                box_at < index
+                                    && insns[box_at + 1..index].iter().any(|insn| {
+                                        matches!(
+                                            insn,
+                                            Insn::Op(op::NOP | code::OPTIONAL_NOP | op::SWAP)
+                                        )
+                                    })
+                            });
                         let is_unbox = descriptor == box_owner
+                            && !nop_between
                             && matches!(next, Some(Insn::Method(op::INVOKEVIRTUAL, owner, name, desc, _))
                                 if owner == box_owner && name == accessor && desc == accessor_desc);
                         if is_unbox {

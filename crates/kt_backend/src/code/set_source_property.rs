@@ -2078,6 +2078,24 @@ pub(super) fn set_source_property<'a>(
         && (symbol.visibility == kt_front::symbols::Visibility::Private || private_setter(symbol))
         && code.this_class.as_deref() == Some(owner_name.as_str())
         && facades.companion_of(&owner_name).is_some();
+    // An abstract `var` has no field: it is assigned through its setter, a virtual call on the receiver, from
+    // the declaring class too (derived from kotlinc output, fixture `absval15h246a`: `step = 5` in `reset` is
+    // `aload_0; iconst_5; invokevirtual setStep(I)V`).
+    if symbol.modality == kt_front::symbols::Modality::Abstract {
+        expression(code, facades, receiver)?;
+        let pushed = expression(code, facades, value)?;
+        checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+        // The setter is called on the receiver's class (`invokevirtual B.setY` for `y = x + 1` in `B`, fixture `absval15h246a`, `both`).
+        let named = receiver_class(receiver).map_or(owner_name, |class| class.internal_name());
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            named,
+            setter_name(&symbol.name),
+            format!("({descriptor})V"),
+            false,
+        ));
+        return Ok(());
+    }
     if (has_custom_setter(symbol) || lateinit_setter || delegated)
         && (inside || in_object || companion_private_delegate || companion_private_custom)
     {
@@ -2221,7 +2239,10 @@ pub(super) fn set_source_property<'a>(
     // companion's own `this` (also the receiver of `run { n = 3 }` inside the companion) goes through the companion
     // branch below (`invokevirtual setN`, derived from kotlinc output, probe `c2` of row 15r44c8b; a `putfield` on the
     // companion failed with `NoSuchFieldError`).
+    // A private field stored from a lambda of an inner class that captured the outer `this` is not a `putfield` of the
+    // lambda's method: it goes through the owner's `access$setX$p` below (derived from kotlinc output, probe `pd` of row 15h246d).
     let direct_store = inside
+        && !(code.foreign_this && symbol.visibility == kt_front::symbols::Visibility::Private)
         && facades.companion_of(&owner_name).is_none()
         && symbol.modality != kt_front::symbols::Modality::Open
         && !symbol
@@ -2316,10 +2337,49 @@ pub(super) fn set_source_property<'a>(
         return Ok(());
     }
     if symbol.visibility == kt_front::symbols::Visibility::Private {
-        return Err(format!(
-            "assigning the private property {} of another class is not lowered yet",
-            symbol.name
+        // A private `var` of a class, stored from another class (an inner or nested class's `balance = a` on its outer
+        // class's private field) is written by the owner's static setter `access$setBalance$p(LBank;J)V`, which does the
+        // `putfield` (derived from kotlinc output, probe `pa` of row 15h246d: `set(a)` is `aload_0; getfield this$0;
+        // lload_1; invokestatic Bank.access$setBalance$p`; `add(a)` is `aload_0; getfield this$0` twice around
+        // `access$getBalance$p`). The setter is requested before the value, as kotlinc's lowering visits the setter call
+        // first (`count += 2` asks for `access$setCount$p` before `access$getCount$p`). Derived from kotlinc output,
+        // probes `pa` and `pc`. Upstream source not fetched.
+        let plain_owner = !is_object_class(&owner_name)
+            && facades.companion_of(&owner_name).is_none()
+            && (code.this_class.as_deref() != Some(owner_name.as_str()) || code.foreign_this);
+        if !plain_owner || has_custom_setter(symbol) || delegated {
+            return Err(format!(
+                "assigning the private property {} of another class is not lowered yet",
+                symbol.name
+            ));
+        }
+        facades.request_member_at(
+            &owner_name,
+            crate::access::Synthetic::FieldSet {
+                field: symbol.name.clone(),
+                descriptor: descriptor.clone(),
+            },
+            code.last_line().unwrap_or(u32::MAX),
+            code.static_initializer,
+        );
+        let pushed_receiver = expression(code, facades, receiver)?;
+        if pushed_receiver == OBJECT_DESCRIPTOR
+            && (is_erased_property(receiver) || is_erased_call(receiver))
+        {
+            checkcast_parameter(code, receiver, &pushed_receiver, &receiver.ty())?;
+        }
+        let pushed = expression(code, facades, value)?;
+        let pushed = box_for_field(code, pushed, &descriptor);
+        checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+        mark_store_line(code, value, line);
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            owner_name.clone(),
+            crate::access::field_setter_accessor(&symbol.name),
+            format!("(L{owner_name};{descriptor})V"),
+            false,
         ));
+        return Ok(());
     }
     let pushed_receiver = expression(code, facades, receiver)?;
     // An erased receiver (`getValue` of a `Box<Box<Int>>`) is cast to its class before the setter: `getValue; checkcast

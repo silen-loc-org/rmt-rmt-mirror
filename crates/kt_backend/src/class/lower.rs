@@ -624,8 +624,16 @@ pub fn class<'a>(
             // A `var` sets the `IS_VAR` flag. A `val` with a literal initializer sets `HAS_CONSTANT`,
             // which the default flags (`518`) carry too. A `const val` sets `IS_CONST | HAS_CONSTANT`.
             // An abstract property keeps its visibility (`protected abstract val`: `548`, probe `p2`).
+            // An abstract `var` sets `IS_VAR` and `HAS_SETTER` too (derived from kotlinc output, fixture `absval15h246a`:
+            // `1830` = `512 | 6 | 32 | 256 | 1024` for a public `abstract var`; `550` without `IS_VAR` and `HAS_SETTER`).
             flags: if is_abstract {
-                512 | (visibility_bits(property.visibility) << 1) | ABSTRACT_BITS
+                512 | (visibility_bits(property.visibility) << 1)
+                    | ABSTRACT_BITS
+                    | if property.is_var {
+                        IS_VAR_BIT | HAS_SETTER_BIT
+                    } else {
+                        0
+                    }
             } else if is_const {
                 (visibility_bits(property.visibility) << 1) | 512 | (1 << 11) | HAS_CONSTANT_BIT
             } else {
@@ -1336,6 +1344,25 @@ pub fn class<'a>(
                 ),
             },
         };
+        // An abstract `var` has no field and no setter body: its setter is abstract, with the getter's visibility
+        // (derived from kotlinc output, fixture `absval15h246a`: `public abstract void setStep(int)`, no code, no parameter name).
+        if property.modality == Modality::Abstract {
+            method = MethodNode {
+                access: abstract_accessor_visibility(property) | op::ACC_ABSTRACT,
+                name: method.name.clone(),
+                descriptor: method.descriptor.clone(),
+                signature: None,
+                exceptions: Vec::new(),
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+                visible_parameter_annotations: Vec::new(),
+                annotable_parameters: None,
+                // The `<set-?>` parameter of a non-null reference is `@NotNull` as in the concrete setter (derived from
+                // kotlinc output, fixture `absval15h246a`: `RuntimeInvisibleParameterAnnotations` of `setLabel(String)`).
+                invisible_parameter_annotations: method.invisible_parameter_annotations.clone(),
+                code: None,
+            };
+        }
         method.signature = if property.receiver.is_some() {
             member_extension_setter_signature(property, &class_scope, &descriptor, facades)?
         } else {

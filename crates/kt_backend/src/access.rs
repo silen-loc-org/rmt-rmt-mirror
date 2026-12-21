@@ -500,6 +500,18 @@ pub fn add_members(class: &mut ClassNode, members: &[Synthetic], line: u32) {
         if members.contains(&Synthetic::CompanionMarker) {
             marker = Some(class.methods.remove(at));
         }
+    } else if at > 0
+        && class.methods[at - 1].name == "<init>"
+        && class.super_name.as_deref() == Some("java/lang/Enum")
+        && class.methods[at - 1]
+            .descriptor
+            .ends_with("Lkotlin/jvm/internal/DefaultConstructorMarker;)V")
+    {
+        // An enum's marker constructor (of its entries' bodies) is the class's last method, after the accessors of
+        // other classes (derived from kotlinc output, sweep program `h246p` of row 15h246e: `access$getBySymbol$cp`
+        // comes before `Op(String, int, String, int, DefaultConstructorMarker)`).
+        at -= 1;
+        marker = Some(class.methods.remove(at));
     }
     for synthetic in members {
         if *synthetic == Synthetic::CompanionMarker {

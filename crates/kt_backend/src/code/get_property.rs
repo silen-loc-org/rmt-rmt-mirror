@@ -1106,6 +1106,21 @@ pub(super) fn increment_member<'a>(
         }
     };
     if prefix {
+        // `++x` is `x = x + 1` with the setter outermost, so kotlinc's lowering requests the setter `access$setX$p`
+        // before the getter `access$getX$p`; the postfix form reads first (derived from kotlinc output, probes `pe1`,
+        // `pe3` and `pe2` of row 15h246d: `return ++count` and `--count` list `access$setCount$p` first, `count++` the
+        // getter first).
+        if private_accessors {
+            facades.request_member_at(
+                &owner_name,
+                crate::access::Synthetic::FieldSet {
+                    field: name.clone(),
+                    descriptor: descriptor.clone(),
+                },
+                code.last_line().unwrap_or(u32::MAX),
+                code.static_initializer,
+            );
+        }
         load_receiver(code, facades)?;
         read(code, facades)?;
         add_increment(code, &descriptor, delta);
@@ -2852,7 +2867,10 @@ pub(super) fn get_property<'a>(
     })?;
     // A property with a getter and no backing field is read through its getter.
     // An interface's property has no backing field: it is read through its getter.
+    // An abstract property has no backing field in its class: it is read through its getter, even inside
+    // the declaring class (derived from kotlinc output, fixture `absval15h246a`: `tick()` is `invokevirtual C.getStep()`).
     let has_field = !owner_is_interface(facades, class)
+        && symbol.modality != kt_front::symbols::Modality::Abstract
         && !symbol
             .declaration
             .is_some_and(|declaration| declaration.delegate.is_some())
@@ -2983,11 +3001,14 @@ pub(super) fn get_property<'a>(
         }
         return Ok(descriptor);
     }
+    // A lambda of an inner class that captured the outer `this` has the outer class as its `this_class`, but it is a method
+    // of the inner class: its private field is read through the owner's accessor too (derived from kotlinc output, probe
+    // `pd` of row 15h246d: `balance` in `run`'s lambda is `invokestatic Bank.access$getBalance$p`).
     let private_field = has_field
         && !inside
         && !through_value
         && symbol.visibility == kt_front::symbols::Visibility::Private
-        && code.this_class.as_deref() != Some(owner.as_str());
+        && (code.this_class.as_deref() != Some(owner.as_str()) || code.foreign_this);
     if inside && is_object_class(&owner) {
         code.insn(Insn::Field(
             op::GETSTATIC,
@@ -3050,6 +3071,11 @@ pub(super) fn get_property<'a>(
             format!("(L{owner};){descriptor}"),
             false,
         ));
+        // A private `lateinit` field is checked where another class reads it (derived from kotlinc output, probe `pf2`
+        // of row 15h246d: `access$getName$p; dup; ifnonnull; pop; ldc "name"; throwUninitializedPropertyAccessException`).
+        if private_lateinit {
+            lateinit_read_check(code, &symbol.name);
+        }
     } else {
         // The length of a string literal is a constant, which kotlinc folds.
         if let (

@@ -145,7 +145,7 @@ pub(super) fn enum_build_values(class: &str, entries: &[String], array: &str) ->
 /// and `$ENTRIES`. Returns it with the lambda methods of the entries' arguments (named after
 /// `_init_`, as kotlinc names them).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn enum_initializer(
+pub(super) fn enum_initializer<'a>(
     class: &str,
     file: usize,
     line: u32,
@@ -155,8 +155,9 @@ pub(super) fn enum_initializer(
     array: &str,
     entries_descriptor: &str,
     companion: Option<(&str, &str)>,
-    arguments: &EnumArguments<'_, '_>,
-) -> Result<(MethodNode, Vec<MethodNode>), String> {
+    companion_properties: Option<(&CheckedClass<'a>, &CheckedClass<'a>)>,
+    arguments: &EnumArguments<'_, 'a>,
+) -> Result<(MethodNode, Vec<MethodNode>, Vec<FieldNode>), String> {
     let mut code = Code::default();
     code.owner = class.to_owned();
     // The entries' inlined lines are mapped in the source map of the class's file.
@@ -269,6 +270,23 @@ pub(super) fn enum_initializer(
             format!("L{companion};"),
         ));
     }
+    // The companion's properties come after its instance, as in `companion_statics`: the enum's own static
+    // fields are written by these steps (`bySymbol`), after `$ENTRIES` and the companion (derived from kotlinc
+    // output, probe `r8` of row 15h246e: `Companion`, then `bySymbol = entries.associateBy { .. }`).
+    let mut statics = Vec::new();
+    if let (Some((outer, companion_checked)), Some((companion, _))) =
+        (companion_properties, companion)
+    {
+        code.naming_owner = Some(companion.to_owned());
+        code.static_initializer = true;
+        super::companion_class::companion_property_steps(
+            &mut code,
+            outer,
+            companion_checked,
+            arguments.facades,
+            &mut statics,
+        )?;
+    }
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
@@ -288,6 +306,7 @@ pub(super) fn enum_initializer(
             code: Some(code.finish(end)),
         },
         lambdas,
+        statics,
     ))
 }
 
@@ -629,6 +648,291 @@ pub(super) fn companion_bridge(
     })
 }
 
+/// The companion's properties and `init` blocks, in declaration order, written into the static initializer `code`
+/// of its outer class: each property's static field is pushed to `statics`. The outer class's `<clinit>` runs them
+/// after the companion is made (`companion_statics`, or an enum's `enum_initializer` after its entries).
+pub(super) fn companion_property_steps<'a>(
+    code: &mut Code<'a>,
+    outer: &CheckedClass<'a>,
+    companion: &CheckedClass<'a>,
+    facades: &Module<'a>,
+    statics: &mut Vec<FieldNode>,
+) -> Result<(), String> {
+    let name = outer.symbol.id.internal_name();
+    let companion_name = companion.symbol.id.internal_name();
+    // The companion's properties and `init` blocks, in declaration order: the outer class's static
+    // initializer runs them in that order (see `initialize_properties_and_inits`).
+    enum CompanionStep<'b, 'a> {
+        Property(&'b kt_front::check::CheckedProperty<'a>),
+        Init(&'b kt_front::fir::Body<'a>),
+    }
+    let mut steps: Vec<(u32, u32, CompanionStep<'_, 'a>)> = companion
+        .property_initializers
+        .iter()
+        .map(|initialized| {
+            (
+                initialized.order,
+                initialized.line,
+                CompanionStep::Property(initialized),
+            )
+        })
+        .chain(
+            companion
+                .init_blocks
+                .iter()
+                .map(|(order, line, body)| (*order, *line, CompanionStep::Init(body))),
+        )
+        .collect();
+    steps.sort_by_key(|(order, _, _)| *order);
+    for index in 0..steps.len() {
+        // The static initializer ends after its last step, with no line of its own (`None`).
+        let next_line = steps.get(index + 1).map(|(_, line, _)| *line);
+        let initialized = match &steps[index].2 {
+            CompanionStep::Init(body) => {
+                code.reference_scope = Some(companion_name.clone());
+                let initialized = initialize_block(code, facades, body, next_line);
+                code.reference_scope = None;
+                initialized?;
+                continue;
+            }
+            CompanionStep::Property(initialized) => *initialized,
+        };
+        let property = &initialized.symbol;
+        // A computed property has no field: its getter is lowered with the companion's members.
+        if initialized.initializer.is_none() && computed_property(companion, property) {
+            continue;
+        }
+        if property.receiver.is_some() {
+            return Err(format!(
+                "companion {companion_name}: a property with a receiver is not lowered yet (row 15r44a5f)"
+            ));
+        }
+        if code::is_const_property(property)
+            && let Some(constant) = facades.const_value(&companion_name, &property.name)
+        {
+            let descriptor = code::descriptor(&property.ty)?;
+            let private = property.visibility == Visibility::Private;
+            statics.push(FieldNode {
+                access: if private {
+                    op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
+                } else {
+                    op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
+                },
+                name: property.name.clone(),
+                descriptor,
+                signature: None,
+                constant: Some(constant),
+                visible_annotations: Vec::new(),
+                invisible_annotations: nullability(&property.ty)
+                    .map(annotation)
+                    .into_iter()
+                    .collect(),
+            });
+            continue;
+        }
+        // A companion's `observable` of an `Int` (row 15r44a1a2c2): the outer class holds the `ReadWriteProperty`
+        // field, made in the outer static initializer as an object's is (`initialize_properties`). Derived from
+        // kotlinc output (probe `compdeleg15r44a1a2c2`): `Holder.y$delegate` with `Signature` `<Object, Integer>`.
+        if initialized
+            .delegate_accessors
+            .as_ref()
+            .is_some_and(|accessors| accessors.interface)
+        {
+            statics.push(interface_delegate_field(property)?);
+            initialize_properties(
+                code,
+                &name,
+                facades,
+                std::slice::from_ref(initialized),
+                true,
+            )?;
+            continue;
+        }
+        // A companion's user-class delegate (`var y: Int by Counter()`) is the outer class's own static field, of the
+        // delegate's class, built in the outer static initializer as the object's is (derived from kotlinc output,
+        // probe `m2`: `private static final Counter y$delegate`, `new Counter` at the property's line).
+        if initialized
+            .delegate_accessors
+            .as_ref()
+            .is_some_and(|accessors| !accessors.interface)
+        {
+            statics.push(user_interface_delegate_field(initialized, facades)?);
+            initialize_properties(
+                code,
+                &name,
+                facades,
+                std::slice::from_ref(initialized),
+                true,
+            )?;
+            continue;
+        }
+        if let Some(delegate) = &initialized.delegate {
+            delegate_descriptor(&property.name, delegate)?;
+            let field = format!("{}$delegate", property.name);
+            // The type argument of `Lazy<T>` is boxed: `Lazy<Ljava/lang/Integer;>` for an `Int` (derived from
+            // kotlinc output, fixture `jvmstaticdel15r44a5b1`).
+            let argument = match generic_property_signature(&property.ty, &[], facades)? {
+                Some(signature) => signature,
+                None => boxed_signature(&code::descriptor(&property.ty)?),
+            };
+            statics.push(FieldNode {
+                access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
+                name: field.clone(),
+                descriptor: LAZY.to_owned(),
+                signature: Some(format!("Lkotlin/Lazy<{argument}>;")),
+                constant: None::<Constant>,
+                visible_annotations: Vec::new(),
+                invisible_annotations: vec![annotation(NOT_NULL)],
+            });
+            // The delegate is made by a lambda of the outer class, in its static initializer.
+            code.line(initialized.line);
+            code.set_names(&initialized.locals);
+            code.lambda_count = 0;
+            let function = std::mem::replace(
+                &mut code.function_name,
+                format!("{}_delegate", property.name),
+            );
+            let class_scope = code.class_scope.replace(property.name.clone());
+            let pushed = code::expression(code, facades, delegate);
+            code.class_scope = class_scope;
+            code.function_name = function;
+            let pushed = pushed?;
+            if pushed != LAZY {
+                if pushed == "Lkotlin/properties/ReadWriteProperty;" {
+                    return Err(format!(
+                        "{}: a `Delegates` property of a companion is not lowered yet (row 15r44a1a2c1)",
+                        property.name
+                    ));
+                }
+                return Err(format!(
+                    "{}: the delegate does not have the type of the delegate field",
+                    property.name
+                ));
+            }
+            code.insn(Insn::Field(
+                op::PUTSTATIC,
+                name.clone(),
+                field,
+                LAZY.to_owned(),
+            ));
+            continue;
+        }
+        // A `lateinit var` of a companion has no initializer: its field is a static field of the outer class, public
+        // or, when the property is private, private (derived from kotlinc output, probes `i1` (public, row 15r44a5i1)
+        // and `priv` (private, row 15r44a5i1a)), with no nullability annotation and no store in the static initializer.
+        // A public one's accessors read and write it directly; a private one's go through the outer class's
+        // `access$getX$cp` and `access$setX$cp`. A `lateinit val` keeps the refusal below.
+        if initialized.initializer.is_none()
+            && property.is_lateinit
+            && property.is_var
+            && !facades.is_interface(&name)
+        {
+            statics.push(FieldNode {
+                access: if property.visibility == Visibility::Private {
+                    op::ACC_PRIVATE | op::ACC_STATIC
+                } else {
+                    op::ACC_PUBLIC | op::ACC_STATIC
+                },
+                name: property.name.clone(),
+                descriptor: code::descriptor(&property.ty)?,
+                signature: generic_property_signature(&property.ty, &[], facades)?,
+                constant: None::<Constant>,
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+            });
+            continue;
+        }
+        // A `var` of a companion without an initializer is assigned in an `init` block (`var n: Num; init { n = Num(3) }`):
+        // its field is that of an initialized `var` (below, with the same access and nullability annotation), and the
+        // assignment stores it in the outer class's static initializer. Derived from kotlinc output (probes `pub`, `priv`,
+        // `intpub`, row 15r44a5i1b): `private static Num n` with `@NotNull`, `new Num; ...; putstatic n` in `<clinit>`.
+        if initialized.initializer.is_none() && !property.is_var {
+            return Err(format!(
+                "companion {companion_name}: a property without an initializer is not lowered yet"
+            ));
+        }
+        let descriptor = code::descriptor(&property.ty)?;
+        let jvm_field = code::is_jvm_field(property);
+        let mut invisible = Vec::new();
+        if jvm_field {
+            invisible.push(annotation("Lkotlin/jvm/JvmField;"));
+        }
+        invisible.extend(nullability(&property.ty).map(annotation));
+        statics.push(FieldNode {
+            access: if jvm_field {
+                op::ACC_PUBLIC | op::ACC_STATIC | if property.is_var { 0 } else { op::ACC_FINAL }
+            } else {
+                op::ACC_PRIVATE | op::ACC_STATIC | if property.is_var { 0 } else { op::ACC_FINAL }
+            },
+            name: property.name.clone(),
+            descriptor: descriptor.clone(),
+            signature: generic_property_signature(&property.ty, &[], facades)?,
+            constant: None::<Constant>,
+            visible_annotations: Vec::new(),
+            invisible_annotations: invisible.clone(),
+        });
+        let Some(initializer) = &initialized.initializer else {
+            continue;
+        };
+        // A property whose initializer is the JVM default of its type (`0`, `false`, `null`) is not
+        // stored: the field already holds it (as `initialize_properties` does for the outer class).
+        if matches!(initializer, Expr::Const { value, .. } if is_default_store(value, &property.ty))
+        {
+            continue;
+        }
+        code::mark_field_line(code, initializer);
+        code.field_store_line = code::is_inline_call(initializer);
+        // The initializer's lambdas name their parameters (`{ _, t -> .. }`: `<unused var>`, `t`).
+        code.set_names(&initialized.locals);
+        code.reference_scope = Some(companion_name.clone());
+        let function = std::mem::replace(&mut code.function_name, property.name.clone());
+        // A copy made by an inline call in the initializer is named `special` and enclosed by the
+        // outer class's `<clinit>`, as a top-level property's is (`ZipkinTraces$special$$inlined$composite$1`).
+        let copy = code
+            .initializer_copy
+            .replace(("special".to_owned(), "<clinit>".to_owned()));
+        let descriptor_before = std::mem::replace(&mut code.function_descriptor, "()V".to_owned());
+        code.stored_expansion =
+            matches!(initializer, Expr::Call { function, .. } if function.flags.inline);
+        let pushed = code::expression(code, facades, initializer);
+        code.stored_expansion = false;
+        code.function_descriptor = descriptor_before;
+        code.initializer_copy = copy;
+        code.function_name = function;
+        code.reference_scope = None;
+        let mut pushed = pushed?;
+        if let Some(text) = code::platform_text(initializer)
+            && pushed.starts_with('L')
+            && !code::is_nullable(&property.ty)
+        {
+            code.op(op::DUP);
+            code.insn(Insn::Ldc(Constant::String(text)));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullExpressionValue".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+        // A primitive stored in a reference-typed companion property is boxed first (`val k: Any = 3` is
+        // `iconst_3; Integer.valueOf; putstatic k`), as the outer class's properties are (`constructor_method.rs`).
+        // Derived from kotlinc output (probe `d` of row 15u35a5aaa). Before this, the `int` was stored unboxed.
+        if pushed.len() == 1 && descriptor.starts_with('L') {
+            pushed = code::box_for(code, &pushed, &property.ty);
+        }
+        code::checkcast_parameter(code, initializer, &pushed, &property.ty)?;
+        code::mark_field_store_line(code, initializer);
+        code.insn(Insn::Field(
+            op::PUTSTATIC,
+            name.clone(),
+            property.name.clone(),
+            descriptor,
+        ));
+    }
+    Ok(())
+}
+
 /// The statics that a companion's properties need in the outer class, for a companion that has
 /// properties: a `private static final` field for each, typed as the property, an
 /// `access$getX$cp` accessor for each (read by the companion's getters), and the `<clinit>` that
@@ -730,276 +1034,7 @@ pub(super) fn companion_statics<'a>(
         field,
         format!("L{companion_name};"),
     ));
-    // The companion's properties and `init` blocks, in declaration order: the outer class's static
-    // initializer runs them in that order (see `initialize_properties_and_inits`).
-    enum CompanionStep<'b, 'a> {
-        Property(&'b kt_front::check::CheckedProperty<'a>),
-        Init(&'b kt_front::fir::Body<'a>),
-    }
-    let mut steps: Vec<(u32, u32, CompanionStep<'_, 'a>)> = companion
-        .property_initializers
-        .iter()
-        .map(|initialized| {
-            (
-                initialized.order,
-                initialized.line,
-                CompanionStep::Property(initialized),
-            )
-        })
-        .chain(
-            companion
-                .init_blocks
-                .iter()
-                .map(|(order, line, body)| (*order, *line, CompanionStep::Init(body))),
-        )
-        .collect();
-    steps.sort_by_key(|(order, _, _)| *order);
-    for index in 0..steps.len() {
-        // The static initializer ends after its last step, with no line of its own (`None`).
-        let next_line = steps.get(index + 1).map(|(_, line, _)| *line);
-        let initialized = match &steps[index].2 {
-            CompanionStep::Init(body) => {
-                code.reference_scope = Some(companion_name.clone());
-                let initialized = initialize_block(&mut code, facades, body, next_line);
-                code.reference_scope = None;
-                initialized?;
-                continue;
-            }
-            CompanionStep::Property(initialized) => *initialized,
-        };
-        let property = &initialized.symbol;
-        // A computed property has no field: its getter is lowered with the companion's members.
-        if initialized.initializer.is_none() && computed_property(companion, property) {
-            continue;
-        }
-        if property.receiver.is_some() {
-            return Err(format!(
-                "companion {companion_name}: a property with a receiver is not lowered yet (row 15r44a5f)"
-            ));
-        }
-        if code::is_const_property(property)
-            && let Some(constant) = facades.const_value(&companion_name, &property.name)
-        {
-            let descriptor = code::descriptor(&property.ty)?;
-            let private = property.visibility == Visibility::Private;
-            statics.push(FieldNode {
-                access: if private {
-                    op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
-                } else {
-                    op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
-                },
-                name: property.name.clone(),
-                descriptor,
-                signature: None,
-                constant: Some(constant),
-                visible_annotations: Vec::new(),
-                invisible_annotations: nullability(&property.ty)
-                    .map(annotation)
-                    .into_iter()
-                    .collect(),
-            });
-            continue;
-        }
-        // A companion's `observable` of an `Int` (row 15r44a1a2c2): the outer class holds the `ReadWriteProperty`
-        // field, made in the outer static initializer as an object's is (`initialize_properties`). Derived from
-        // kotlinc output (probe `compdeleg15r44a1a2c2`): `Holder.y$delegate` with `Signature` `<Object, Integer>`.
-        if initialized
-            .delegate_accessors
-            .as_ref()
-            .is_some_and(|accessors| accessors.interface)
-        {
-            statics.push(interface_delegate_field(property)?);
-            initialize_properties(
-                &mut code,
-                &name,
-                facades,
-                std::slice::from_ref(initialized),
-                true,
-            )?;
-            continue;
-        }
-        // A companion's user-class delegate (`var y: Int by Counter()`) is the outer class's own static field, of the
-        // delegate's class, built in the outer static initializer as the object's is (derived from kotlinc output,
-        // probe `m2`: `private static final Counter y$delegate`, `new Counter` at the property's line).
-        if initialized
-            .delegate_accessors
-            .as_ref()
-            .is_some_and(|accessors| !accessors.interface)
-        {
-            statics.push(user_interface_delegate_field(initialized, facades)?);
-            initialize_properties(
-                &mut code,
-                &name,
-                facades,
-                std::slice::from_ref(initialized),
-                true,
-            )?;
-            continue;
-        }
-        if let Some(delegate) = &initialized.delegate {
-            delegate_descriptor(&property.name, delegate)?;
-            let field = format!("{}$delegate", property.name);
-            // The type argument of `Lazy<T>` is boxed: `Lazy<Ljava/lang/Integer;>` for an `Int` (derived from
-            // kotlinc output, fixture `jvmstaticdel15r44a5b1`).
-            let argument = match generic_property_signature(&property.ty, &[], facades)? {
-                Some(signature) => signature,
-                None => boxed_signature(&code::descriptor(&property.ty)?),
-            };
-            statics.push(FieldNode {
-                access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
-                name: field.clone(),
-                descriptor: LAZY.to_owned(),
-                signature: Some(format!("Lkotlin/Lazy<{argument}>;")),
-                constant: None::<Constant>,
-                visible_annotations: Vec::new(),
-                invisible_annotations: vec![annotation(NOT_NULL)],
-            });
-            // The delegate is made by a lambda of the outer class, in its static initializer.
-            code.line(initialized.line);
-            code.set_names(&initialized.locals);
-            code.lambda_count = 0;
-            let function = std::mem::replace(
-                &mut code.function_name,
-                format!("{}_delegate", property.name),
-            );
-            let class_scope = code.class_scope.replace(property.name.clone());
-            let pushed = code::expression(&mut code, facades, delegate);
-            code.class_scope = class_scope;
-            code.function_name = function;
-            let pushed = pushed?;
-            if pushed != LAZY {
-                if pushed == "Lkotlin/properties/ReadWriteProperty;" {
-                    return Err(format!(
-                        "{}: a `Delegates` property of a companion is not lowered yet (row 15r44a1a2c1)",
-                        property.name
-                    ));
-                }
-                return Err(format!(
-                    "{}: the delegate does not have the type of the delegate field",
-                    property.name
-                ));
-            }
-            code.insn(Insn::Field(
-                op::PUTSTATIC,
-                name.clone(),
-                field,
-                LAZY.to_owned(),
-            ));
-            continue;
-        }
-        // A `lateinit var` of a companion has no initializer: its field is a static field of the outer class, public
-        // or, when the property is private, private (derived from kotlinc output, probes `i1` (public, row 15r44a5i1)
-        // and `priv` (private, row 15r44a5i1a)), with no nullability annotation and no store in the static initializer.
-        // A public one's accessors read and write it directly; a private one's go through the outer class's
-        // `access$getX$cp` and `access$setX$cp`. A `lateinit val` keeps the refusal below.
-        if initialized.initializer.is_none()
-            && property.is_lateinit
-            && property.is_var
-            && !facades.is_interface(&name)
-        {
-            statics.push(FieldNode {
-                access: if property.visibility == Visibility::Private {
-                    op::ACC_PRIVATE | op::ACC_STATIC
-                } else {
-                    op::ACC_PUBLIC | op::ACC_STATIC
-                },
-                name: property.name.clone(),
-                descriptor: code::descriptor(&property.ty)?,
-                signature: generic_property_signature(&property.ty, &[], facades)?,
-                constant: None::<Constant>,
-                visible_annotations: Vec::new(),
-                invisible_annotations: Vec::new(),
-            });
-            continue;
-        }
-        // A `var` of a companion without an initializer is assigned in an `init` block (`var n: Num; init { n = Num(3) }`):
-        // its field is that of an initialized `var` (below, with the same access and nullability annotation), and the
-        // assignment stores it in the outer class's static initializer. Derived from kotlinc output (probes `pub`, `priv`,
-        // `intpub`, row 15r44a5i1b): `private static Num n` with `@NotNull`, `new Num; ...; putstatic n` in `<clinit>`.
-        if initialized.initializer.is_none() && !property.is_var {
-            return Err(format!(
-                "companion {companion_name}: a property without an initializer is not lowered yet"
-            ));
-        }
-        let descriptor = code::descriptor(&property.ty)?;
-        let jvm_field = code::is_jvm_field(property);
-        let mut invisible = Vec::new();
-        if jvm_field {
-            invisible.push(annotation("Lkotlin/jvm/JvmField;"));
-        }
-        invisible.extend(nullability(&property.ty).map(annotation));
-        statics.push(FieldNode {
-            access: if jvm_field {
-                op::ACC_PUBLIC | op::ACC_STATIC | if property.is_var { 0 } else { op::ACC_FINAL }
-            } else {
-                op::ACC_PRIVATE | op::ACC_STATIC | if property.is_var { 0 } else { op::ACC_FINAL }
-            },
-            name: property.name.clone(),
-            descriptor: descriptor.clone(),
-            signature: generic_property_signature(&property.ty, &[], facades)?,
-            constant: None::<Constant>,
-            visible_annotations: Vec::new(),
-            invisible_annotations: invisible.clone(),
-        });
-        let Some(initializer) = &initialized.initializer else {
-            continue;
-        };
-        // A property whose initializer is the JVM default of its type (`0`, `false`, `null`) is not
-        // stored: the field already holds it (as `initialize_properties` does for the outer class).
-        if matches!(initializer, Expr::Const { value, .. } if is_default_store(value, &property.ty))
-        {
-            continue;
-        }
-        code::mark_field_line(&mut code, initializer);
-        code.field_store_line = code::is_inline_call(initializer);
-        // The initializer's lambdas name their parameters (`{ _, t -> .. }`: `<unused var>`, `t`).
-        code.set_names(&initialized.locals);
-        code.reference_scope = Some(companion_name.clone());
-        let function = std::mem::replace(&mut code.function_name, property.name.clone());
-        // A copy made by an inline call in the initializer is named `special` and enclosed by the
-        // outer class's `<clinit>`, as a top-level property's is (`ZipkinTraces$special$$inlined$composite$1`).
-        let copy = code
-            .initializer_copy
-            .replace(("special".to_owned(), "<clinit>".to_owned()));
-        let descriptor_before = std::mem::replace(&mut code.function_descriptor, "()V".to_owned());
-        code.stored_expansion =
-            matches!(initializer, Expr::Call { function, .. } if function.flags.inline);
-        let pushed = code::expression(&mut code, facades, initializer);
-        code.stored_expansion = false;
-        code.function_descriptor = descriptor_before;
-        code.initializer_copy = copy;
-        code.function_name = function;
-        code.reference_scope = None;
-        let mut pushed = pushed?;
-        if let Some(text) = code::platform_text(initializer)
-            && pushed.starts_with('L')
-            && !code::is_nullable(&property.ty)
-        {
-            code.op(op::DUP);
-            code.insn(Insn::Ldc(Constant::String(text)));
-            code.insn(Insn::Method(
-                op::INVOKESTATIC,
-                "kotlin/jvm/internal/Intrinsics".to_owned(),
-                "checkNotNullExpressionValue".to_owned(),
-                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
-                false,
-            ));
-        }
-        // A primitive stored in a reference-typed companion property is boxed first (`val k: Any = 3` is
-        // `iconst_3; Integer.valueOf; putstatic k`), as the outer class's properties are (`constructor_method.rs`).
-        // Derived from kotlinc output (probe `d` of row 15u35a5aaa). Before this, the `int` was stored unboxed.
-        if pushed.len() == 1 && descriptor.starts_with('L') {
-            pushed = code::box_for(&mut code, &pushed, &property.ty);
-        }
-        code::checkcast_parameter(&mut code, initializer, &pushed, &property.ty)?;
-        code::mark_field_store_line(&mut code, initializer);
-        code.insn(Insn::Field(
-            op::PUTSTATIC,
-            name.clone(),
-            property.name.clone(),
-            descriptor,
-        ));
-    }
+    companion_property_steps(&mut code, outer, companion, facades, &mut statics)?;
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);

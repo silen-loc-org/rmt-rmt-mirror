@@ -1663,21 +1663,19 @@ pub(super) fn enum_class<'a>(
         .any(|function| function.symbol.modality == Modality::Abstract);
     let companion_info = match (&symbol.companion, companion) {
         (None, _) => None,
-        (Some(_), Some(companion))
-            if companion.property_initializers.is_empty()
-                && companion.symbol.properties.is_empty() =>
-        {
-            Some((
-                companion.symbol.id.internal_name(),
-                companion_simple_name(symbol).unwrap_or_default(),
-            ))
-        }
-        (Some(_), _) => {
-            return Err(format!(
-                "enum {name}: a companion with members is not lowered yet"
-            ));
+        (Some(_), Some(companion)) => Some((
+            companion.symbol.id.internal_name(),
+            companion_simple_name(symbol).unwrap_or_default(),
+        )),
+        (Some(_), None) => {
+            return Err(format!("enum {name}: a companion is expected"));
         }
     };
+    // A companion's properties and `init` blocks are static members of the enum, written by its static initializer
+    // after `$ENTRIES` and the companion (`companion_property_steps`). A companion with only functions has none.
+    let companion_steps = companion.filter(|companion| {
+        !companion.property_initializers.is_empty() || !companion.init_blocks.is_empty()
+    });
 
     let mut fields: Vec<FieldNode> = Vec::new();
     if let Some((companion_name, field)) = &companion_info {
@@ -1758,6 +1756,9 @@ pub(super) fn enum_class<'a>(
                 .collect(),
         });
     }
+    // The companion's static fields go before the entries (`bySymbol` before `ADD` in kotlinc's output), after the
+    // body properties. They are made with the static initializer below and spliced in here.
+    let companion_fields_at = fields.len();
     fields.extend(entries.iter().map(|entry| FieldNode {
         access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL | op::ACC_ENUM,
         name: entry.clone(),
@@ -1955,7 +1956,7 @@ pub(super) fn enum_class<'a>(
     methods.push(enum_value_of(&name));
     methods.push(enum_get_entries(&name, entries_descriptor));
     methods.push(enum_build_values(&name, entries, &array));
-    let (initializer, lambdas) = enum_initializer(
+    let (initializer, lambdas, companion_statics) = enum_initializer(
         &name,
         match symbol.origin {
             Origin::Source { file } => file,
@@ -1970,6 +1971,7 @@ pub(super) fn enum_class<'a>(
         companion_info
             .as_ref()
             .map(|(companion_name, field)| (companion_name.as_str(), field.as_str())),
+        companion_steps.map(|companion| (checked, companion)),
         &EnumArguments {
             calls: &checked.entry_calls,
             locals: &checked.entry_locals,
@@ -1977,7 +1979,14 @@ pub(super) fn enum_class<'a>(
             facades,
         },
     )?;
+    fields.splice(companion_fields_at..companion_fields_at, companion_statics);
     methods.extend(lambdas);
+    // The static bridges of the companion's `@JvmStatic` members come after the static initializer's lambdas, as the
+    // companion's statics are built before them for an ordinary class (derived from kotlinc output, probes `p3` and
+    // `s15h246e` of row 15h246e: `public static final Level parse(String)` after `lazyCodes_delegate$lambda$0`).
+    if let Some(companion_checked) = companion {
+        methods.extend(jvm_static_bridges(checked, companion_checked, facades)?);
+    }
     // The synthetic constructor with the `DefaultConstructorMarker` is the superclass call of an entry's body.
     if abstract_enum || !symbol.enum_entry_bodies.is_empty() {
         methods.push(enum_marker_constructor(
