@@ -189,6 +189,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 if self.is_unconstrained(&checked)
                     || self.is_integer_call(&checked)
                     || self.is_generic_constructor_call(&checked)
+                    || self.is_bound_generic_call(other, &checked)
                     || (matches!(other, ast::Expr::Binary { .. })
                         && integer_literal_operand_call(other))
                 {
@@ -222,6 +223,12 @@ impl<'s, 'a> Checker<'s, 'a> {
     /// Whether a call is a constructor of a generic class (`W(x)` for `class W<T>`).
     pub fn is_generic_constructor_call(&self, expr: &Expr<'a>) -> bool {
         call_key(expr).is_some_and(|key| self.generic_constructor_calls.contains(&key))
+    }
+
+    /// Whether an argument (`written`, checked as `checked`) is a call of a generic function that its own arguments
+    /// bound (see `bound_generic_call`), and not one whose variables fell back.
+    pub fn is_bound_generic_call(&self, written: &ast::Expr, checked: &Expr<'a>) -> bool {
+        bound_generic_call(written, checked) && !self.is_unconstrained(checked)
     }
 
     /// The implicit receivers in the tower, innermost first, with their depth.
@@ -1716,7 +1723,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             false
                         }
                     }
-                    PreValue::Generic(_, provisional) => {
+                    PreValue::Generic(written, provisional) => {
                         let target = inference.apply(&target);
                         match &target {
                             // A type parameter in scope (not a variable of the call) takes no
@@ -1733,10 +1740,20 @@ impl<'s, 'a> Checker<'s, 'a> {
                                     _ => true,
                                 }
                             }
+                            // A generic function call against a parameter with open variables adds its type as a lower
+                            // bound here, as a checked argument does, before the other arguments are completed. It comes
+                            // before the integer call arm: `integer_calls` is keyed by function and line, so a sibling
+                            // `listOf(3)` on the same line would mark `listOf("n")` too (`pairs(listOf("n"), listOf(3))`).
+                            _ if self.is_bound_generic_call(written, provisional)
+                                && inference.mentions_unfixed(&target) =>
+                            {
+                                inference.add_subtype(&provisional.ty(), &target)?
+                            }
                             _ if self.is_integer_call(provisional) => {
                                 self.integer_class_fits(&provisional.ty(), &target)?
                             }
-                            _ if self.is_generic_constructor_call(provisional)
+                            _ if (self.is_generic_constructor_call(provisional)
+                                || self.is_bound_generic_call(written, provisional))
                                 && !inference.mentions_unfixed(&target) =>
                             {
                                 self.constructor_fits(&provisional.ty(), &target)?
@@ -2207,6 +2224,15 @@ impl<'s, 'a> Checker<'s, 'a> {
                         && inference.mentions_unfixed(&inference.apply(&target)) =>
                 {
                     inference.add_subtype(&value.ty(), &target)?;
+                    checked[index] = Some(value.clone());
+                }
+                // A generic function call bound by its arguments is checked like a checked argument: its bound was
+                // added when the candidate was checked (`largest(arrayOf("b", "a"))` for `Array<T>`: `T` takes the
+                // `String` of the call, as kotlinc's `anewarray String`).
+                PreValue::Generic(written, value)
+                    if self.is_bound_generic_call(written, value)
+                        && inference.mentions_unfixed(&inference.apply(&target)) =>
+                {
                     checked[index] = Some(value.clone());
                 }
                 PreValue::Integer(value) | PreValue::Generic(value, _) => {
@@ -3270,27 +3296,28 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.class_fits(have, want)
     }
 
-    /// Whether a constructor call of a generic class (`W("a")` of `W<String>`) fits a parameter of the same class
-    /// (`W<String?>`): its type arguments are lower bounds of the class's variables, so each one must be a subtype
+    /// Whether a call of a generic class constructor or generic function, whose type arguments its arguments bound
+    /// (`W("a")` of `W<String>`, `mutableMapOf("k" to "v")` of `MutableMap<String, String>`), fits a parameter
+    /// (`W<String?>`, `MutableMap<String, Any?>`): its type arguments are lower bounds of the call's variables, so
+    /// each one, seen in the parameter's class (`ArrayList<String>` is a `MutableList<String>`), must be a subtype
     /// of the parameter's argument (`W<String>` fits `W<CharSequence>` and `W<Any?>`, not `W<Int?>`). The call is
-    /// then checked against the parameter, which takes that type. Derived from kotlinc output (probe
-    /// `infer15u37l2ma1b`); upstream path not fetched.
+    /// then checked against the parameter, which takes that type. Derived from kotlinc output (fixtures
+    /// `infer15u37l2ma1b`, `infer15u37l2ma1c`); upstream path not fetched.
     fn constructor_fits(&self, have: &Type, want: &Type) -> Result<bool, String> {
-        if let (
-            Type::Class {
-                id: have_id,
-                args: have_args,
-                ..
-            },
-            Type::Class {
-                id: want_id,
-                args: want_args,
-                ..
-            },
-        ) = (have, want)
-            && have_id == want_id
+        if let Type::Class {
+            id: want_id,
+            args: want_args,
+            nullable: want_nullable,
+            ..
+        } = want
+            && !want_args.is_empty()
+            && (*want_nullable || !have.is_marked_nullable())
+            && let Some(Type::Class {
+                args: have_args, ..
+            }) = self
+                .session
+                .supertype_of_class(&have.clone().with_nullable(false), want_id)?
             && have_args.len() == want_args.len()
-            && !have_args.is_empty()
         {
             for (have_arg, want_arg) in have_args.iter().zip(want_args) {
                 let fits = match (have_arg, want_arg) {
@@ -3792,6 +3819,65 @@ fn value_ast<'a>(value: &PreValue<'a>) -> &'a ast::Expr {
         PreValue::Integer(value) | PreValue::Generic(value, _) | PreValue::Deferred(value) => value,
         // Not reached from user input: only a generic argument (`PreValue::Generic`) is re-checked, and the caller (`open` above) passes only those.
         PreValue::Lambda(..) | PreValue::Checked(_) => unreachable!("not a re-checked argument"),
+    }
+}
+
+/// Whether an argument is a call of a generic function that its own arguments bind: `mutableMapOf("k" to "v")`,
+/// `box("z")`, `arrayListOf("s")`. Its type arguments are lower bounds of the function's variables, so it is checked
+/// again against the parameter's type, as kotlinc does; `val m: MutableMap<String, Any?> = mutableMapOf("a" to "b")`
+/// takes `Any?` the same way. Derived from kotlinc output (probes and fixture `infer15u37l2ma1c`); upstream path not
+/// fetched. Left to the other rules: a lambda or callable reference argument (`getOrElse(1, { "" })`), an integer
+/// literal argument, which joins its siblings (`mapOf("a" to 1, "b" to 2L)` is a `Map<String, Long>`), and an
+/// all-`null` argument list (`listOf(null, null)` stays a `List<Nothing?>`, fixture `voidvararg15u40a`).
+fn bound_generic_call(written: &ast::Expr, checked: &Expr<'_>) -> bool {
+    let Expr::Call { function, .. } = checked else {
+        return false;
+    };
+    if function.type_params.is_empty() {
+        return false;
+    }
+    let arguments: Vec<&ast::Expr> = match written {
+        ast::Expr::Call {
+            arguments,
+            trailing_lambda: None,
+            ..
+        } => arguments.iter().map(|argument| &argument.value).collect(),
+        ast::Expr::Binary {
+            operator,
+            left,
+            right,
+            ..
+        } if operator.chars().all(char::is_alphabetic) && operator != "in" => {
+            vec![left.as_ref(), right.as_ref()]
+        }
+        _ => return false,
+    };
+    !arguments.is_empty()
+        && arguments.iter().all(|argument| {
+            !matches!(
+                argument,
+                ast::Expr::Lambda(_)
+                    | ast::Expr::CallableReference { .. }
+                    | ast::Expr::AnonymousFunction(_)
+            ) && !has_integer_literal(argument)
+        })
+        && arguments
+            .iter()
+            .any(|argument| !matches!(argument, ast::Expr::Null { .. }))
+}
+
+/// Whether an argument's own call or infix arguments, at any depth, include an integer literal (`arrayOf(3, 11)` in
+/// `largest(arrayOf(3, 11))`, `2L` in `"b" to 2L`): such an argument is typed with its siblings, not re-checked.
+fn has_integer_literal(value: &ast::Expr) -> bool {
+    match value {
+        ast::Expr::Integer { .. } => true,
+        ast::Expr::Call { arguments, .. } => arguments
+            .iter()
+            .any(|argument| has_integer_literal(&argument.value)),
+        ast::Expr::Binary { left, right, .. } => {
+            has_integer_literal(left) || has_integer_literal(right)
+        }
+        _ => false,
     }
 }
 

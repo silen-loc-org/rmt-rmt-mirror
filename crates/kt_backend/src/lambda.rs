@@ -1050,7 +1050,9 @@ fn map_delegate_read(
         "(Ljava/util/Map;Ljava/lang/Object;)Ljava/lang/Object;".to_owned(),
         false,
     ));
-    body.insn(Insn::Type(op::CHECKCAST, cast));
+    if let Some(cast) = cast {
+        body.insn(Insn::Type(op::CHECKCAST, cast));
+    }
     if let Some((owner, method, unbox_descriptor)) = unbox {
         body.insn(Insn::Method(
             op::INVOKEVIRTUAL,

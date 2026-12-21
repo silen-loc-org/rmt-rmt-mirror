@@ -1349,9 +1349,12 @@ pub(super) fn companion_class<'a>(
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/MoveCompanionObjectFieldsLowering.kt:MoveOrCopyCompanionObjectFieldsLowering.handle
     // A computed property (a custom getter and no initializer) has no field: its getter is a method of the
     // companion, which reads the outer class's fields (`computed_property`).
-    // An extension property with a getter and no `var` is a computed property of the companion (row 15r44a5f).
+    // An extension property with a getter is a computed property of the companion (row 15r44a5f); a `var` one also
+    // has a custom setter, which is written as its own method (row 15r44a5f1a).
     let value_properties = symbol.properties.iter().all(|property| {
-        (property.receiver.is_none() || (!property.is_var && code::has_custom_getter(property)))
+        (property.receiver.is_none()
+            || (code::has_custom_getter(property)
+                && (!property.is_var || code::has_custom_setter(property))))
             && true
             && !matches!(&property.ty, Type::Param { .. })
     });
@@ -1617,7 +1620,52 @@ pub(super) fn companion_class<'a>(
                             },
                         ),
                     };
+                    // A `var` with a custom setter and no field writes its setter from the body, its receiver first
+                    // (`setLastOr(List, String)`), as a member extension's setter does (`class/lower.rs`). Its
+                    // `Signature` is written when the receiver has type arguments or the value has a generic type.
+                    // Derived from kotlinc output (probes `h2` and `g1` of row 15r44a5f1a; upstream not fetched).
+                    let setter_method = if property.is_var {
+                        let Some((setter, locals)) = initialized.and_then(|initialized| {
+                            initialized
+                                .setter
+                                .as_ref()
+                                .map(|setter| (setter, &initialized.locals))
+                        }) else {
+                            return Err(format!(
+                                "companion {name}: a `var` extension property has no setter body"
+                            ));
+                        };
+                        let mut method = custom_setter_method(
+                            &name,
+                            property,
+                            &descriptor,
+                            setter,
+                            locals,
+                            None,
+                            facades,
+                        )?;
+                        let value_signature =
+                            generic_property_signature(&property.ty, &[], facades)?;
+                        method.signature = match &property.receiver {
+                            Some(recv)
+                                if code::has_type_arguments(recv) || value_signature.is_some() =>
+                            {
+                                Some(format!(
+                                    "({}{})V",
+                                    code::parameter_generic_descriptor(recv, &[], facades)?,
+                                    value_signature
+                                        .clone()
+                                        .unwrap_or_else(|| descriptor.clone())
+                                ))
+                            }
+                            _ => None,
+                        };
+                        Some(method)
+                    } else {
+                        None
+                    };
                     let mut group = vec![getter_method];
+                    group.extend(setter_method);
                     if jvm_static_property(property) {
                         group.push(property_annotations_method(
                             &getter,
@@ -1628,6 +1676,10 @@ pub(super) fn companion_class<'a>(
                         member_key(line, property_order(checked, &property.name)),
                         group,
                     ));
+                    let mut setter_name = crate::code::setter_name(&property.name);
+                    if code::setter_module_mangled(property) {
+                        setter_name = format!("{setter_name}${}", facades.module_suffix());
+                    }
                     property_signatures.push(PropertySignature {
                         delegate_method: None,
                         type_parameter_offset: 0,
@@ -1642,8 +1694,16 @@ pub(super) fn companion_class<'a>(
                         receiver: receiver_parameter,
                         field_name: None,
                         explicit_accessor_flags: false,
-                        setter_flags: 0,
-                        setter_parameter: None,
+                        setter_flags: if property.is_var {
+                            code::setter_flags(property)
+                        } else {
+                            0
+                        },
+                        setter_parameter: if property.is_var {
+                            code::setter_parameter_name(property)
+                        } else {
+                            None
+                        },
                         // A written getter is not the default: its flags are that and its visibility.
                         getter_flags: 0x40 | (visibility_bits(property.visibility) << 1),
                         arguments: code::type_argument_refs(&[], &[], &property.ty)?,
@@ -1656,13 +1716,20 @@ pub(super) fn companion_class<'a>(
                             Visibility::Protected => 516,
                             Visibility::Internal => 512,
                             _ => {
-                                if jvm_static_property(property) {
+                                if jvm_static_property(property) || property.is_var {
                                     518
                                 } else {
                                     0
                                 }
                             }
-                        }) | i32::from(jvm_static_property(property)),
+                        }) | i32::from(jvm_static_property(property))
+                            // A `var` sets `IS_VAR` and `HAS_SETTER`, on the public default `518` (as `class/lower.rs`
+                            // does). Derived from kotlinc output (probe `h2`: property flags `1798` = `518 | 256 | 1024`).
+                            | if property.is_var {
+                                IS_VAR_BIT | HAS_SETTER_BIT
+                            } else {
+                                0
+                            },
                         name: property.name.clone(),
                         class_name: code::metadata_class(&property.ty)?,
                         nullable: code::is_marked_nullable(&property.ty),
@@ -1676,8 +1743,19 @@ pub(super) fn companion_class<'a>(
                             "({}){descriptor}",
                             receiver_descriptor.as_deref().unwrap_or("")
                         ),
-                        setter_name: String::new(),
-                        setter_descriptor: String::new(),
+                        setter_name: if property.is_var {
+                            setter_name
+                        } else {
+                            String::new()
+                        },
+                        setter_descriptor: if property.is_var {
+                            format!(
+                                "({}{descriptor})V",
+                                receiver_descriptor.as_deref().unwrap_or("")
+                            )
+                        } else {
+                            String::new()
+                        },
                         annotations: if jvm_static_property(property) {
                             vec![kt_metadata::MetaAnnotation::new("kotlin/jvm/JvmStatic")]
                         } else {

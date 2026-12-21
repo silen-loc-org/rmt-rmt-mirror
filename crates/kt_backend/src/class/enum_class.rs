@@ -368,21 +368,37 @@ pub(super) fn delegated_interface_setter(
     })
 }
 
-/// (row 15r44a1a3). Derived from kotlinc output (fixture `delegprop15r44a1a3`).
+/// The cast and unbox of a `Map` delegate's value (row 15r44a1a3, 15r44a1a3b). Derived from kotlinc output (fixture
+/// `delegprop15r44a1a3`, probe `p1` for the other types): a numeric primitive is cast to `Number` and unboxed with its
+/// `xValue()`, a `Boolean` and a `Char` are cast to their wrapper and unboxed with `booleanValue()` and `charValue()`, a
+/// class is cast to itself, and `Any` (`Object`) gets no cast at all.
 pub(crate) fn map_value_cast(name: &str, descriptor: &str) -> Result<MapValueCast, String> {
     let refuse =
         format!("{name}: a `Map` delegate of this type is not lowered yet (row 15r44a1a3b)");
+    let number = |method: &'static str, unbox: &'static str| -> Result<MapValueCast, String> {
+        Ok((
+            Some(("java/lang/Number", method, unbox)),
+            Some("java/lang/Number".to_owned()),
+        ))
+    };
     match descriptor {
-        "I" => Ok((
-            Some(("java/lang/Number", "intValue", "()I")),
-            "java/lang/Number".to_owned(),
+        "I" => number("intValue", "()I"),
+        "J" => number("longValue", "()J"),
+        "F" => number("floatValue", "()F"),
+        "D" => number("doubleValue", "()D"),
+        "B" => number("byteValue", "()B"),
+        "S" => number("shortValue", "()S"),
+        "Z" => Ok((
+            Some(("java/lang/Boolean", "booleanValue", "()Z")),
+            Some("java/lang/Boolean".to_owned()),
         )),
-        "J" => Ok((
-            Some(("java/lang/Number", "longValue", "()J")),
-            "java/lang/Number".to_owned(),
+        "C" => Ok((
+            Some(("java/lang/Character", "charValue", "()C")),
+            Some("java/lang/Character".to_owned()),
         )),
-        _ if descriptor.starts_with('L') && descriptor != "Ljava/lang/Object;" => {
-            Ok((None, descriptor[1..descriptor.len() - 1].to_owned()))
+        "Ljava/lang/Object;" => Ok((None, None)),
+        _ if descriptor.starts_with('L') => {
+            Ok((None, Some(descriptor[1..descriptor.len() - 1].to_owned())))
         }
         _ => Err(refuse),
     }
@@ -431,7 +447,9 @@ pub(crate) fn map_getter_body(
         "(Ljava/util/Map;Ljava/lang/Object;)Ljava/lang/Object;".to_owned(),
         false,
     ));
-    code.insn(Insn::Type(op::CHECKCAST, cast));
+    if let Some(cast) = cast {
+        code.insn(Insn::Type(op::CHECKCAST, cast));
+    }
     if let Some((owner, method, unbox_descriptor)) = unbox {
         code.insn(Insn::Method(
             op::INVOKEVIRTUAL,
@@ -562,6 +580,8 @@ pub(crate) fn map_setter_body(
     index: usize,
     load: impl FnOnce(&mut Code<'_>),
 ) -> Result<(), String> {
+    // A primitive is boxed with its wrapper's `valueOf`, and a reference (`Any` included) is stored as it is (derived from
+    // kotlinc output, probe `p1`: `setD` `Double.valueOf`, `setFlag` `Boolean.valueOf`, `setO` no boxing).
     let boxed = match descriptor {
         "I" => Some((
             "java/lang/Integer",
@@ -569,7 +589,33 @@ pub(crate) fn map_setter_body(
             "Ljava/lang/Integer;",
         )),
         "J" => Some(("java/lang/Long", "(J)Ljava/lang/Long;", "Ljava/lang/Long;")),
-        _ if descriptor.starts_with('L') && descriptor != "Ljava/lang/Object;" => None,
+        "Z" => Some((
+            "java/lang/Boolean",
+            "(Z)Ljava/lang/Boolean;",
+            "Ljava/lang/Boolean;",
+        )),
+        "C" => Some((
+            "java/lang/Character",
+            "(C)Ljava/lang/Character;",
+            "Ljava/lang/Character;",
+        )),
+        "B" => Some(("java/lang/Byte", "(B)Ljava/lang/Byte;", "Ljava/lang/Byte;")),
+        "S" => Some((
+            "java/lang/Short",
+            "(S)Ljava/lang/Short;",
+            "Ljava/lang/Short;",
+        )),
+        "F" => Some((
+            "java/lang/Float",
+            "(F)Ljava/lang/Float;",
+            "Ljava/lang/Float;",
+        )),
+        "D" => Some((
+            "java/lang/Double",
+            "(D)Ljava/lang/Double;",
+            "Ljava/lang/Double;",
+        )),
+        _ if descriptor.starts_with('L') => None,
         _ => {
             return Err(format!(
                 "{name}: a `Map` delegate of this type is not lowered yet (row 15r44a1a3b)"

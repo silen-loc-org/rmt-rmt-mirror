@@ -886,6 +886,26 @@ pub(crate) fn remove_not_null_instanceofs(
     // `ifnull` / `ifnonnull` of a value that is null or not null is decided (`transformTrivialNullJump`): the
     // value is popped, and the jump becomes a `goto` or goes. The value is `true` when the jump is taken.
     // Derived from kotlinc output, probe nul15u48c: `var v: Int? = null; v == null` is `iconst_1`.
+    // Kotlin-derived: kotlinc keeps a null test inside a loop, whatever the frame says (probe `loop` of row
+    // 15u37i4a: `aload_1; ifnonnull` and `aload_1; dup; ifnull` in a `for` body stay). A loop is a backward jump,
+    // from `index` to a label at or before it.
+    let mut label_at: HashMap<usize, usize> = HashMap::new();
+    for (index, insn) in insns.iter().enumerate() {
+        if let Insn::Label(label) = insn {
+            label_at.insert(*label, index);
+        }
+    }
+    let mut in_loop = vec![false; insns.len()];
+    for (index, insn) in insns.iter().enumerate() {
+        if let Insn::Jump(_, target) = insn
+            && let Some(&head) = label_at.get(target)
+            && head <= index
+        {
+            in_loop[head..=index]
+                .iter_mut()
+                .for_each(|inside| *inside = true);
+        }
+    }
     let mut decisions: HashMap<usize, bool> = HashMap::new();
     for (index, insn) in insns.iter().enumerate() {
         let Insn::Jump(opcode, _) = insn else {
@@ -897,9 +917,19 @@ pub(crate) fn remove_not_null_instanceofs(
         let Some(frame) = &frames[index] else {
             continue;
         };
-        // Only a test of a local read right before it (`aload; ifnull`): a null test of a `dup` of a captured
-        // read stays (sweep capval15u40o1, kotlinc keeps it in the inlined lambda's body).
-        let loads_local = index > 0 && matches!(insns[index - 1], Insn::Var(op::ALOAD, _));
+        if in_loop[index] {
+            continue;
+        }
+        // Only a test of a local read right before it (`aload; ifnull`), or of a `dup` of one (`aload; dup; ifnull`):
+        // a null test of a `dup` of a captured read stays (sweep capval15u40o1, now stopped by the loop test).
+        let loads_local = index > 0
+            && match insns[index - 1] {
+                Insn::Var(op::ALOAD, _) => true,
+                Insn::Op(op::DUP) => {
+                    index > 1 && matches!(insns[index - 2], Insn::Var(op::ALOAD, _))
+                }
+                _ => false,
+            };
         let taken = match frame.stack.last() {
             Some(Value::Null) if loads_local => *opcode == op::IFNULL,
             // A not-null value's test is not decided here yet: the safe-call patterns after this pass need it

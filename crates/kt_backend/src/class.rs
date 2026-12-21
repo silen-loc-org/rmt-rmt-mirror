@@ -138,7 +138,10 @@ fn companion_delegates_lowered(checked: &CheckedClass<'_>) -> bool {
 /// The unboxing of a `Map` value read as a property's type: `checkcast Number; intValue` for an `Int`,
 /// `longValue` for a `Long`, `checkcast` of the class for a reference type. Other types are refused
 /// The unboxing of a `Map` value: the owner, method and descriptor of its call, if any, and the cast's class.
-pub(crate) type MapValueCast = (Option<(&'static str, &'static str, &'static str)>, String);
+pub(crate) type MapValueCast = (
+    Option<(&'static str, &'static str, &'static str)>,
+    Option<String>,
+);
 
 /// The member functions' local user delegates of a class, as `(name, var, position)`: `position` is the local's index
 /// among all the class's local delegated properties, which names its reference `<v#position>` (derived from kotlinc
