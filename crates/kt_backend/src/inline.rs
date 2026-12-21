@@ -1223,7 +1223,13 @@ pub fn invoke_lambda<'a>(
                 );
             }
             Some(ordinal) if code.lambda_scope.is_empty() => {
-                let base = format!("{}$lambda${}", code.function_name, ordinal);
+                // In a member of a value class the method is its `-impl` JVM name, with `_` (`doubled_impl$lambda$0`;
+                // derived from kotlinc output, probe `target/probe-15u39e7/p2`).
+                let method = code
+                    .value_member_lambda_base
+                    .clone()
+                    .unwrap_or_else(|| code.function_name.clone());
+                let base = format!("{method}$lambda${ordinal}");
                 code.name_local(
                     &format!("$this${}", base.replace('$', "_u24")),
                     &descriptor,

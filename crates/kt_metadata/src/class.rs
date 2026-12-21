@@ -55,6 +55,7 @@ const FIELD_VALUE_PARAMETER_VARARG_ELEMENT_TYPE: u32 = 4;
 const FIELD_VALUE_PARAMETER_FLAGS: u32 = 1;
 const FIELD_PROPERTY_NAME: u32 = 2;
 const FIELD_PROPERTY_RECEIVER_TYPE: u32 = 5;
+const FIELD_PROPERTY_TYPE_PARAMETER: u32 = 4;
 const FIELD_PROPERTY_RETURN_TYPE: u32 = 3;
 const FIELD_PROPERTY_SIGNATURE: u32 = 100;
 const FIELD_PROPERTY_JVM_FLAGS: u32 = 101;
@@ -187,6 +188,9 @@ pub struct PropertySignature {
     /// The synthetic `getX$annotations()V` method that holds the annotations, named by the getter's
     /// name (`JvmPropertySignature.synthetic_method`, field 2); `None` when there is none.
     pub synthetic_method: Option<String>,
+    /// The type parameters of a member extension property (`T` of `val <T> List<T>.middle`), written after the
+    /// return type (`Property.type_parameter`, field 4), as a top-level property's are.
+    pub type_parameters: Vec<crate::package::TypeParameterSignature>,
 }
 
 /// Encodes the `Class` message of a class with the given superclass, which is `kotlin/Any` for a
@@ -270,6 +274,22 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
         FIELD_PROPERTY_RETURN_TYPE,
         property_type_message(strings, property),
     );
+    // Kotlin: core/metadata/src/metadata.proto:Property.type_parameter (field 4), numbered after the return type.
+    for (index, parameter) in property.type_parameters.iter().enumerate() {
+        let mut type_parameter = Message::new();
+        type_parameter.int32(FIELD_TYPE_PARAMETER_ID, index as i32);
+        type_parameter.int32(
+            FIELD_TYPE_PARAMETER_NAME,
+            strings.string_index(&parameter.name),
+        );
+        for bound in &parameter.upper_bounds {
+            type_parameter.message(
+                FIELD_TYPE_PARAMETER_UPPER_BOUND,
+                bound_message(strings, bound),
+            );
+        }
+        message.message(FIELD_PROPERTY_TYPE_PARAMETER, type_parameter);
+    }
     if let Some(receiver) = &property.receiver {
         message.message(
             FIELD_PROPERTY_RECEIVER_TYPE,

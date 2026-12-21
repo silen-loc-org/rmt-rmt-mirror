@@ -265,6 +265,10 @@ pub fn value_class<'a>(
     // The computed properties' getters: static methods over the underlying value (`getVersion-impl(I)I`),
     // whose metadata is a property with the getter's name (kotlinc writes no descriptor for it).
     let mut computed_signatures = Vec::new();
+    // The getters and member functions, each with its methods and the lambdas it made, in declaration order (kotlinc
+    // writes `plusOne-impl`, `getLazyish-impl`, `doubled-impl` in source order; derived from kotlinc output, probe
+    // `target/probe-15u39e7/p5`). The lambdas are static methods of the class, after its other methods.
+    let mut member_groups: Vec<(u32, Vec<MethodNode>, Vec<MethodNode>)> = Vec::new();
     for getter in &computed_getters {
         let fields = code::Fields {
             value_underlying: Some(descriptor.to_owned()),
@@ -272,12 +276,6 @@ pub fn value_class<'a>(
         };
         let (method, produced, _) =
             crate::facade::lower_function(getter, facades, Some(&name), &fields)?;
-        if !produced.is_empty() {
-            return Err(format!(
-                "value class {name}: a lambda in the getter {} is not lowered yet (row 15u39e7)",
-                method.name
-            ));
-        }
         let property = computed
             .iter()
             .find(|property| {
@@ -289,7 +287,10 @@ pub fn value_class<'a>(
             &method.name,
             &method.descriptor,
         )?);
-        methods.push(method);
+        let line = property
+            .declaration
+            .map_or(0, |declaration| declaration.line);
+        member_groups.push((line, vec![method], produced));
     }
 
     // The class's own member functions: each is a static method over the underlying value, named by its
@@ -311,12 +312,6 @@ pub fn value_class<'a>(
         };
         let (method, produced, signature) =
             crate::facade::lower_function(function, facades, Some(&name), &fields)?;
-        if !produced.is_empty() {
-            return Err(format!(
-                "value class {name}: a lambda in member {} is not lowered yet (row 15u39e7)",
-                function.symbol.name
-            ));
-        }
         let wrapper = overrides_comparable(checked, function).then(|| {
             let names: Vec<String> = function
                 .symbol
@@ -330,11 +325,23 @@ pub fn value_class<'a>(
                 .map_or(0, |declaration| declaration.line);
             instance_override(&name, property, descriptor, &method, &names, line)
         });
-        methods.push(method);
+        let line = function
+            .symbol
+            .declaration
+            .map_or(0, |declaration| declaration.line);
+        let mut group = vec![method];
         if let Some(wrapper) = wrapper {
-            methods.push(wrapper?);
+            group.push(wrapper?);
         }
+        member_groups.push((line, group, produced));
         signatures.push(signature);
+    }
+    // Stable sort: the members keep their order within one line.
+    member_groups.sort_by_key(|(line, _, _)| *line);
+    let mut lambdas = Vec::new();
+    for (_, group, produced) in member_groups {
+        methods.extend(group);
+        lambdas.extend(produced);
     }
 
     // `toString-impl(value)`: `Name(value=...)`, unless the class declares its own.
@@ -894,6 +901,7 @@ pub fn value_class<'a>(
         annotations: Vec::new(),
     };
     let property_signature = PropertySignature {
+        type_parameters: Vec::new(),
         enum_constructor: false,
         enhanced: false,
         order: 0,
@@ -1004,6 +1012,7 @@ pub fn value_class<'a>(
     // The bridges of the overrides of the interfaces come last (`compareTo(Object)I` after the members, derived from
     // kotlinc output).
     crate::class::override_bridges(checked, &name, &mut methods, false)?;
+    methods.extend(lambdas);
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
         access: op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER,
@@ -1146,6 +1155,7 @@ fn property_signature_of(
     getter_descriptor: &str,
 ) -> Result<PropertySignature, String> {
     Ok(PropertySignature {
+        type_parameters: Vec::new(),
         enum_constructor: false,
         enhanced: false,
         order: property

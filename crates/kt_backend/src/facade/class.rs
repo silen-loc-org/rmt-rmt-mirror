@@ -1,5 +1,9 @@
 use super::*;
 
+use super::map_delegate::{
+    MAP, MapHolder, map_field, map_getter, map_holder, map_property_delegate, map_setter,
+};
+
 /// The facade's internal name from its package and simple name: `MainKt` in package `p` is
 /// `p/MainKt`.
 /// The metadata of a local delegated property (`val numbers by lazy { .. }`): the type its getter returns (`List<Int>`).
@@ -155,6 +159,21 @@ pub fn class<'a>(
     local_delegates: &[kt_front::check::LocalDelegate],
 ) -> Result<ClassNode, String> {
     let mut fields = Vec::new();
+    // Two delegated top-level properties of one name are extensions on different receivers (`val String.tag by ..`,
+    // `val Int.tag by ..`): kotlinc names the second field `tag$delegate$1`, which is not lowered yet, so such a file is
+    // refused rather than written with two `tag$delegate` fields (row 15r44a1a7a1a).
+    let mut delegate_names = std::collections::HashSet::new();
+    for property in properties
+        .iter()
+        .filter(|property| property.delegate.is_some())
+    {
+        if !delegate_names.insert(property.symbol.name.as_str()) {
+            return Err(format!(
+                "{}: two delegated top-level extensions of one name are not lowered yet (row 15r44a1a7a1a)",
+                property.symbol.name
+            ));
+        }
+    }
     let mut methods = Vec::new();
     // The getters and functions are emitted in the order of their declarations, as kotlinc emits them.
     // Keyed by the declaration's line, then its `order` (declarations on one line are written in source order).
@@ -290,13 +309,42 @@ pub fn class<'a>(
             ));
             continue;
         }
+        if map_delegate(property) {
+            // A `Map` delegate (row 15r44a1a7a3): a `by map` keeps the map in a `name$delegate` field; a `by` a property
+            // reads that property's field, and gets a private `getName$delegate()` (`facade/map_delegate.rs`).
+            if property.symbol.receiver.is_some() {
+                return Err(format!(
+                    "{}: a top-level extension `Map` delegate is not lowered yet (row 15r44a1a7a3a)",
+                    property.symbol.name
+                ));
+            }
+            let holder = map_holder(property, properties)?;
+            let index = property.delegate_index;
+            let mut group = Vec::new();
+            if matches!(holder, MapHolder::Field) {
+                fields.push(map_field(property));
+            }
+            group.push(map_getter(facade, property, &descriptor, index, &holder)?);
+            if property.symbol.is_var {
+                group.push(map_setter(facade, property, &descriptor, index, &holder)?);
+            }
+            if matches!(holder, MapHolder::Property(_)) {
+                group.push(map_property_delegate(facade, property, &holder)?);
+            }
+            members.push((key, group));
+            continue;
+        }
         if let Some(field) = user_delegate_descriptor(property)? {
             // A user delegate keeps its instance in a field of the delegate's class, and its accessors call `getValue`
             // and `setValue` on it with `null` as `thisRef` (derived from kotlinc output, probe `pval`: `getTop` loads
             // `top$delegate`, `aconst_null`, `$$delegatedProperties[0]`, `invokevirtual Plain.getValue`).
-            if property.symbol.receiver.is_some() {
+            // A private extension user delegate is not measured (its accessors are private static, as the lazy one's,
+            // row 15r44a1a2d1c); a public one is lowered as a member of the facade (row 15r44a1a7a1, probes `pext` to `pext4`).
+            if property.symbol.receiver.is_some()
+                && property.symbol.visibility == Visibility::Private
+            {
                 return Err(format!(
-                    "{}: a top-level extension user delegate is not lowered yet (row 15r44a1a7a1)",
+                    "{}: a private top-level extension user delegate is not lowered yet (row 15r44a1a7a1b)",
                     property.symbol.name
                 ));
             }
@@ -663,8 +711,25 @@ pub fn class<'a>(
                 delegated: property.delegate.is_some(),
                 delegate_descriptor: if interface_delegate(property) {
                     Some(READ_WRITE.to_owned())
+                } else if map_delegate(property) {
+                    Some(MAP.to_owned())
                 } else {
                     user_delegate_descriptor(property)?
+                },
+                // A `by` a top-level map property has no field: its synthetic `getX$delegate()` is written instead
+                // (`facade/map_delegate.rs`, probe `pm2`).
+                delegate_method: match map_delegate(property)
+                    .then(|| map_holder(property, properties))
+                    .transpose()?
+                {
+                    Some(MapHolder::Property(_)) => Some((
+                        format!(
+                            "{}$delegate",
+                            crate::mangle::getter_name(&property.symbol.name, &property.symbol.ty)
+                        ),
+                        "()Ljava/lang/Object;".to_owned(),
+                    )),
+                    _ => None,
                 },
                 getter: ((!hidden
                     || code::has_custom_getter(&property.symbol)
@@ -736,6 +801,26 @@ pub(super) fn delegated_accessor(
     code.owner = facade.to_owned();
     let start = code.new_label();
     code.mark(start);
+    // An extension's receiver is the first parameter, `$this$name`, checked for `null` as `delegated_property_getter`
+    // checks it (derived from kotlinc output, probes `pext2`: `getTag(String)` checks `<this>`, then passes the receiver
+    // as `thisRef`).
+    let receiver = property.symbol.receiver.as_ref();
+    let receiver_desc = receiver.map(code::descriptor).transpose()?;
+    if let (Some(recv), Some(recv_desc)) = (receiver, &receiver_desc) {
+        code.anonymous_parameter(&format!("$this${}", property.symbol.name), recv_desc, start);
+        // A primitive receiver is not checked (probe `pext`: `getTag(int)` has no `checkNotNullParameter`).
+        if !code::is_nullable(recv) && (recv_desc.starts_with('L') || recv_desc.starts_with('[')) {
+            code.insn(Insn::Var(op::ALOAD, 0));
+            code.insn(Insn::Ldc(Constant::String("<this>".to_owned())));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+    }
     let slot = setter.then(|| code.anonymous_parameter("<set-?>", descriptor, start));
     // A private property's accessors have no parameter null check and no nullability annotation (derived from
     // kotlinc output, probe `rf`, as row 15b's private functions).
@@ -765,7 +850,14 @@ pub(super) fn delegated_accessor(
         format!("{}$delegate", property.symbol.name),
         field.to_owned(),
     ));
-    code.op(op::ACONST_NULL);
+    match receiver_desc.as_deref() {
+        // The receiver is `thisRef`, boxed when it is primitive (probe `pext2`: `Integer.valueOf` for an `Int`).
+        Some(recv) => {
+            code.load(recv, 0);
+            crate::lambda::box_value(&mut code, recv);
+        }
+        None => code.op(op::ACONST_NULL),
+    }
     code.insn(Insn::Field(
         op::GETSTATIC,
         facade.to_owned(),
@@ -845,17 +937,41 @@ pub(super) fn delegated_accessor(
     }
     let end = code.new_label();
     code.mark(end);
+    let recv = receiver_desc.clone().unwrap_or_default();
     let (name, method_descriptor) = match slot {
         Some(_) => (
             crate::code::setter_name(&property.symbol.name),
-            format!("({descriptor})V"),
+            format!("({recv}{descriptor})V"),
         ),
         None => (
             crate::mangle::getter_name(&property.symbol.name, &property.symbol.ty),
-            format!("(){descriptor}"),
+            format!("({recv}){descriptor}"),
         ),
     };
     let annotation_class = nullability(&property.symbol.ty).filter(|_| !private);
+    // The parameters' nullability annotations: the receiver's (when it is written), then the setter's value's. A list
+    // of no annotations is left out.
+    let receiver_annotation = receiver
+        .and_then(nullability)
+        .map(annotation)
+        .into_iter()
+        .collect::<Vec<_>>();
+    let value_annotation = slot
+        .and(annotation_class)
+        .map(|class| vec![annotation(class)])
+        .unwrap_or_default();
+    let mut parameter_annotations = Vec::new();
+    if receiver.is_some() {
+        parameter_annotations.push(receiver_annotation);
+    }
+    if slot.is_some() {
+        parameter_annotations.push(value_annotation);
+    }
+    let parameter_annotations = if parameter_annotations.iter().all(Vec::is_empty) {
+        Vec::new()
+    } else {
+        parameter_annotations
+    };
     // A private property's accessors are private static methods too (derived from kotlinc output, probe `rf`).
     let access = if property.symbol.visibility == Visibility::Private {
         op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL
@@ -875,12 +991,7 @@ pub(super) fn delegated_accessor(
         },
         visible_parameter_annotations: Vec::new(),
         annotable_parameters: None,
-        invisible_parameter_annotations: match slot {
-            Some(_) => annotation_class
-                .map(|class| vec![vec![annotation(class)]])
-                .unwrap_or_default(),
-            None => Vec::new(),
-        },
+        invisible_parameter_annotations: parameter_annotations,
         code: Some(code.finish(end)),
     })
 }
@@ -931,26 +1042,42 @@ pub(super) fn emit_file_delegated_properties(
         code.insn(Insn::Var(op::ALOAD, 0));
         code.push_int(index as i32);
         let (class, name, signature) = match entry {
-            FileDelegate::Property(property) => (
-                // A `val` user delegate is a `PropertyReference0Impl` (probe `pval`); a `var` is mutable.
-                if property.symbol.is_var {
-                    "kotlin/jvm/internal/MutablePropertyReference0Impl"
-                } else {
-                    "kotlin/jvm/internal/PropertyReference0Impl"
-                },
-                property.symbol.name.clone(),
-                format!(
-                    "{}(){}",
-                    crate::mangle::getter_name(&property.symbol.name, &property.symbol.ty),
-                    code::descriptor(&property.symbol.ty).unwrap_or_default()
-                ),
-            ),
+            FileDelegate::Property(property) => {
+                // A `val` user delegate is a `PropertyReference0Impl` (probe `pval`); a `var` is mutable. An extension's
+                // getter takes its receiver, so it is a `PropertyReference1Impl` with the receiver in the signature
+                // (probe `pext2`: `getTag(Ljava/lang/String;)Ljava/lang/String;`, `getCount(I)I`).
+                let receiver = property
+                    .symbol
+                    .receiver
+                    .as_ref()
+                    .map(|recv| code::descriptor(recv).unwrap_or_default());
+                let arity = if receiver.is_some() { "1" } else { "0" };
+                let class = format!(
+                    "kotlin/jvm/internal/{}PropertyReference{arity}Impl",
+                    if property.symbol.is_var {
+                        "Mutable"
+                    } else {
+                        ""
+                    }
+                );
+                (
+                    class,
+                    property.symbol.name.clone(),
+                    format!(
+                        "{}({}){}",
+                        crate::mangle::getter_name(&property.symbol.name, &property.symbol.ty),
+                        receiver.unwrap_or_default(),
+                        code::descriptor(&property.symbol.ty).unwrap_or_default()
+                    ),
+                )
+            }
             FileDelegate::Local(position, local) => (
                 if local.mutable {
                     "kotlin/jvm/internal/MutablePropertyReference0Impl"
                 } else {
                     "kotlin/jvm/internal/PropertyReference0Impl"
-                },
+                }
+                .to_owned(),
                 local.name.clone(),
                 format!("<v#{position}>"),
             ),
@@ -1585,6 +1712,7 @@ pub(super) fn property_initializer<'a>(
             let expected = match user_delegate_descriptor(property)? {
                 Some(field) => field,
                 None if interface_delegate(property) => READ_WRITE.to_owned(),
+                None if map_delegate(property) => MAP.to_owned(),
                 None => LAZY.to_owned(),
             };
             if pushed != expected {
@@ -1593,12 +1721,19 @@ pub(super) fn property_initializer<'a>(
                     property.symbol.name
                 ));
             }
-            code.insn(Insn::Field(
-                op::PUTSTATIC,
-                facade.to_owned(),
-                format!("{}$delegate", property.symbol.name),
-                pushed,
-            ));
+            // A `by` a property has no field: its value is read and popped (derived from kotlinc output, probe `pm2`).
+            let by_property = map_delegate(property)
+                && matches!(map_holder(property, properties)?, MapHolder::Property(_));
+            if by_property {
+                code.op(op::POP);
+            } else {
+                code.insn(Insn::Field(
+                    op::PUTSTATIC,
+                    facade.to_owned(),
+                    format!("{}$delegate", property.symbol.name),
+                    pushed,
+                ));
+            }
             code.free_temporaries(saved);
             continue;
         }

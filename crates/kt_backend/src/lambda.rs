@@ -1535,6 +1535,9 @@ fn lambda_with<'a>(
             };
             if code.is_lambda {
                 format!("{}${ordinal}", code.function_name)
+            } else if let Some(base) = &code.value_member_lambda_base {
+                // A lambda of a member of a value class takes its method's JVM name, `-` as `_` (`scaled_impl$lambda$0`).
+                format!("{base}$lambda${ordinal}")
             } else {
                 format!("{}$lambda${ordinal}", code.function_name)
             }
@@ -1619,6 +1622,14 @@ fn lambda_with<'a>(
                 .as_ref()
                 .map(|(_, _, d)| d.clone())
                 .unwrap_or_default(),
+            // A lambda in a member of a value class captures the underlying value as `this`, not a box: the
+            // member is a static method over it (derived from kotlinc output, probe `target/probe-15u39e7/p1`:
+            // `scaled_impl$lambda$0(II)I`, the captured `$arg0` is `I`).
+            Capture::This if code.value_this.is_some() => code
+                .value_this
+                .as_ref()
+                .map(|(_, underlying)| underlying.clone())
+                .unwrap_or_default(),
             Capture::This => match &code.this_class {
                 Some(class) => format!("L{class};"),
                 None => return Err("a lambda captures `this` in a static method".to_owned()),
@@ -1659,6 +1670,11 @@ fn lambda_with<'a>(
                         .unwrap_or_else(|| "<local>".to_owned())
                 );
                 body.captured_parameter(*id, captured, descriptor, start);
+            }
+            Capture::This if code.value_this.is_some() => {
+                // The underlying value is the lambda's first parameter, read by the body as the member's `this`.
+                let slot = body.anonymous_parameter("$arg0", descriptor, start);
+                body.value_this = Some((slot, descriptor.clone()));
             }
             Capture::This => {
                 let slot = body.anonymous_parameter("this$0", descriptor, start);
@@ -1905,6 +1921,11 @@ fn lambda_with<'a>(
         match capture {
             Capture::Local { id, .. } => {
                 crate::code::load_capture(code, *id)?;
+            }
+            Capture::This if code.value_this.is_some() => {
+                if let Some((slot, underlying)) = code.value_this.clone() {
+                    code.load(&underlying, slot);
+                }
             }
             Capture::This => {
                 load_current_this(code)?;

@@ -32,6 +32,7 @@ use std::rc::Rc;
 mod class;
 mod local_functions;
 mod lower_function;
+mod map_delegate;
 mod multifile_stubs;
 pub use class::*;
 pub use local_functions::*;
@@ -69,10 +70,20 @@ pub(crate) fn user_delegate(property: &CheckedProperty<'_>) -> bool {
             .is_some_and(|accessors| !accessors.interface && !accessors.map)
 }
 
-/// Whether a top-level property's delegate is listed in the file's `$$delegatedProperties`: a `Delegates` one, or a
-/// user delegate (`facade/class.rs`, `emit_file_delegated_properties`).
+/// Whether a top-level property's delegate is a `Map` (`by map`, or `by` a top-level property that holds a map):
+/// its accessors read the map through `MapsKt` (`facade/map_delegate.rs`, row 15r44a1a7a3).
+pub(crate) fn map_delegate(property: &CheckedProperty<'_>) -> bool {
+    property.delegate.is_some()
+        && property
+            .delegate_accessors
+            .as_ref()
+            .is_some_and(|accessors| accessors.map)
+}
+
+/// Whether a top-level property's delegate is listed in the file's `$$delegatedProperties`: a `Delegates` one, a user
+/// delegate (`facade/class.rs`, `emit_file_delegated_properties`) or a `Map` one.
 pub(crate) fn listed_delegate(property: &CheckedProperty<'_>) -> bool {
-    interface_delegate(property) || user_delegate(property)
+    interface_delegate(property) || user_delegate(property) || map_delegate(property)
 }
 
 /// The descriptor of a user delegate's field: the delegate's class, the type of the `by` expression (derived from

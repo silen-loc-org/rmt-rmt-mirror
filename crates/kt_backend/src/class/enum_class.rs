@@ -358,33 +358,28 @@ pub(crate) fn map_value_cast(name: &str, descriptor: &str) -> Result<MapValueCas
     }
 }
 
-/// The getter of a property delegated to a `Map`: `MapsKt.getOrImplicitDefaultNullable(this.x$delegate,
-/// property.name)`, cast to the property's type (derived from kotlinc output, fixture `delegprop15r44a1a3`).
-/// The `Map` is held in a temporary, and the line is set again at the return.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn delegated_map_getter(
-    class: &str,
+/// The body of a `Map` delegate's getter, from its line to the return: `load` pushes the map (a class's field, or a
+/// file facade's static field), then `MapsKt.getOrImplicitDefaultNullable(map, property.name)` cast to the
+/// property's type. `owner` holds `$$delegatedProperties` at `index`. The `Map` is held in a temporary, and the
+/// line is set again at the return (derived from kotlinc output, fixtures `delegprop15r44a1a3` and probes `pm1`,
+/// `pm2` for a top-level `Map`).
+pub(crate) fn map_getter_body(
+    code: &mut Code<'_>,
     line: u32,
-    property: &kt_front::symbols::PropertySymbol<'_>,
-    getter: &str,
+    name: &str,
     descriptor: &str,
-    delegate: &str,
+    owner: &str,
     index: usize,
-    object: bool,
-    outer: Option<&str>,
-) -> Result<MethodNode, String> {
-    let (unbox, cast) = map_value_cast(&property.name, descriptor)?;
-    let mut code = Code::default();
-    let start = code.new_label();
-    code.mark(start);
-    code.this_local(class, start);
+    load: impl FnOnce(&mut Code<'_>),
+) -> Result<(), String> {
+    let (unbox, cast) = map_value_cast(name, descriptor)?;
     code.line(line);
-    load_user_delegate(&mut code, class, outer, &property.name, delegate, object);
+    load(code);
     let map = code.temporary("Ljava/util/Map;");
     code.store("Ljava/util/Map;", map);
     code.insn(Insn::Field(
         op::GETSTATIC,
-        class.to_owned(),
+        owner.to_owned(),
         DELEGATED_PROPERTIES.to_owned(),
         DELEGATED_PROPERTIES_DESC.to_owned(),
     ));
@@ -418,6 +413,36 @@ pub(super) fn delegated_map_getter(
     }
     code.line_again(line);
     code.return_value(descriptor);
+    Ok(())
+}
+
+/// The getter of a property delegated to a `Map`: `MapsKt.getOrImplicitDefaultNullable(this.x$delegate,
+/// property.name)`, cast to the property's type (derived from kotlinc output, fixture `delegprop15r44a1a3`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn delegated_map_getter(
+    class: &str,
+    line: u32,
+    property: &kt_front::symbols::PropertySymbol<'_>,
+    getter: &str,
+    descriptor: &str,
+    delegate: &str,
+    index: usize,
+    object: bool,
+    outer: Option<&str>,
+) -> Result<MethodNode, String> {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    map_getter_body(
+        &mut code,
+        line,
+        &property.name,
+        descriptor,
+        class,
+        index,
+        |code| load_user_delegate(code, class, outer, &property.name, delegate, object),
+    )?;
     let end = code.new_label();
     code.mark(end);
     Ok(MethodNode {
@@ -439,21 +464,21 @@ pub(super) fn delegated_map_getter(
     })
 }
 
-/// The setter of a `var` delegated to a `MutableMap`: `MapsKt`-free `Map.put(this.x$delegate,
-/// property.name, value)`. A reference value is passed as it is; a primitive is boxed into a temporary
-/// first (`Integer.valueOf`), and the map and the property are held in temporaries (derived from
-/// kotlinc output, fixture `delegprop15r44a1a3`).
+/// The body of a `Map` delegate's setter, from its line to the return: `load` pushes the map (see
+/// `map_getter_body`), then `Map.put(map, property.name, value)`. A reference value is passed as it is; a primitive
+/// is boxed into a temporary first (`Integer.valueOf`), and the map and the property are held in temporaries
+/// (derived from kotlinc output, fixture `delegprop15r44a1a3` and probe `pm3` for a top-level `MutableMap`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn delegated_map_setter(
-    class: &str,
+pub(crate) fn map_setter_body(
+    code: &mut Code<'_>,
     line: u32,
-    property: &kt_front::symbols::PropertySymbol<'_>,
+    name: &str,
     descriptor: &str,
-    delegate: &str,
+    slot: u16,
+    owner: &str,
     index: usize,
-    object: bool,
-    outer: Option<&str>,
-) -> Result<MethodNode, String> {
+    load: impl FnOnce(&mut Code<'_>),
+) -> Result<(), String> {
     let boxed = match descriptor {
         "I" => Some((
             "java/lang/Integer",
@@ -464,36 +489,17 @@ pub(super) fn delegated_map_setter(
         _ if descriptor.starts_with('L') && descriptor != "Ljava/lang/Object;" => None,
         _ => {
             return Err(format!(
-                "{}: a `Map` delegate of this type is not lowered yet (row 15r44a1a3b)",
-                property.name
+                "{name}: a `Map` delegate of this type is not lowered yet (row 15r44a1a3b)"
             ));
         }
     };
-    let mut code = Code::default();
-    let start = code.new_label();
-    code.mark(start);
-    code.this_local(class, start);
-    let slot = code.anonymous_parameter("<set-?>", descriptor, start);
-    if nullability(&property.ty) == Some(NOT_NULL)
-        && (descriptor.starts_with('L') || descriptor.starts_with('['))
-    {
-        code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
-        code.insn(Insn::Ldc(Constant::String("<set-?>".to_owned())));
-        code.insn(Insn::Method(
-            op::INVOKESTATIC,
-            "kotlin/jvm/internal/Intrinsics".to_owned(),
-            "checkNotNullParameter".to_owned(),
-            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
-            false,
-        ));
-    }
     code.line(line);
-    load_user_delegate(&mut code, class, outer, &property.name, delegate, object);
+    load(code);
     let map = code.temporary("Ljava/util/Map;");
     code.store("Ljava/util/Map;", map);
     code.insn(Insn::Field(
         op::GETSTATIC,
-        class.to_owned(),
+        owner.to_owned(),
         DELEGATED_PROPERTIES.to_owned(),
         DELEGATED_PROPERTIES_DESC.to_owned(),
     ));
@@ -548,6 +554,50 @@ pub(super) fn delegated_map_setter(
     code.op(op::POP);
     code.line_again(line);
     code.op(op::RETURN);
+    Ok(())
+}
+
+/// The setter of a `var` delegated to a `MutableMap`: `MapsKt`-free `Map.put(this.x$delegate,
+/// property.name, value)` (see `map_setter_body`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn delegated_map_setter(
+    class: &str,
+    line: u32,
+    property: &kt_front::symbols::PropertySymbol<'_>,
+    descriptor: &str,
+    delegate: &str,
+    index: usize,
+    object: bool,
+    outer: Option<&str>,
+) -> Result<MethodNode, String> {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.this_local(class, start);
+    let slot = code.anonymous_parameter("<set-?>", descriptor, start);
+    if nullability(&property.ty) == Some(NOT_NULL)
+        && (descriptor.starts_with('L') || descriptor.starts_with('['))
+    {
+        code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+        code.insn(Insn::Ldc(Constant::String("<set-?>".to_owned())));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullParameter".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
+    map_setter_body(
+        &mut code,
+        line,
+        &property.name,
+        descriptor,
+        slot,
+        class,
+        index,
+        |code| load_user_delegate(code, class, outer, &property.name, delegate, object),
+    )?;
     let end = code.new_label();
     code.mark(end);
     Ok(MethodNode {
@@ -1134,6 +1184,7 @@ pub(super) fn interface_class<'a>(
         // An abstract `var` is a `var` with a setter (`IS_VAR`, `HAS_SETTER`).
         let abstract_var = property.is_var && !default_getter;
         property_signatures.push(PropertySignature {
+            type_parameters: Vec::new(),
             enum_constructor: false,
             declared: property
                 .declaration
@@ -1774,6 +1825,7 @@ pub(super) fn enum_class<'a>(
         let private_prop = property.visibility == Visibility::Private;
         let jvm_field = code::is_jvm_field(property);
         enum_property_signatures.push(PropertySignature {
+            type_parameters: Vec::new(),
             enum_constructor: true,
             declared: property
                 .declaration
@@ -2089,6 +2141,7 @@ pub(super) fn enum_body_property_signature(
         0
     };
     Ok(PropertySignature {
+        type_parameters: Vec::new(),
         enum_constructor: false,
         declared: property
             .declaration

@@ -1384,7 +1384,12 @@ pub(super) fn inline_lambda_body<'a>(
             format!("{}${index}", code.function_name)
         } else {
             let index = code.next_lambda_index(facades);
-            format!("{}$lambda${index}", code.function_name)
+            // A member of a value class names its lambdas after its `-impl` JVM name (`doubled_impl$lambda$0`).
+            let method = code
+                .value_member_lambda_base
+                .clone()
+                .unwrap_or_else(|| code.function_name.clone());
+            format!("{method}$lambda${index}")
         };
         code.lambda_bases.insert(lambda_key, base.clone());
         base

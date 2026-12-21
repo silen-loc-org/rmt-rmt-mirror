@@ -1100,6 +1100,10 @@ pub fn lower_function<'a>(
         .local_name
         .clone()
         .unwrap_or_else(|| symbol.name.clone());
+    code.value_member_lambda_base = fields
+        .value_underlying
+        .as_ref()
+        .map(|_| code::method_name(symbol).replace('-', "_"));
     code.function_descriptor = descriptor.clone();
     code.returns_non_null = matches!(
         symbol.return_type,

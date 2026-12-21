@@ -22,6 +22,8 @@ const FIELD_PROPERTY_SETTER_FLAGS: u32 = 8;
 const FIELD_PROPERTY_SETTER_PARAMETER: u32 = 6;
 const FIELD_PROPERTY_JVM_SIGNATURE: u32 = 100;
 const FIELD_PROPERTY_JVM_FIELD: u32 = 1;
+/// `JvmPropertySignature.delegateMethod` (field 5, as kotlinc's `getX$delegate` of a by-property delegate).
+const FIELD_PROPERTY_JVM_DELEGATE_METHOD: u32 = 5;
 const FIELD_PROPERTY_BACKING_FIELD_ANNOTATION: u32 = 34;
 const FIELD_PROPERTY_JVM_GETTER: u32 = 3;
 const FIELD_PROPERTY_JVM_SETTER: u32 = 4;
@@ -887,6 +889,9 @@ pub struct PackagePropertySignature {
     pub delegated: bool,
     /// The descriptor of the delegate field when it is not a `Lazy` (`ReadWriteProperty` of `Delegates.observable`).
     pub delegate_descriptor: Option<String>,
+    /// The synthetic `getX$delegate` of a delegate that has no field (a `by` a top-level map property), with its
+    /// descriptor: written as the JVM signature's `delegateMethod` in place of the field.
+    pub delegate_method: Option<(String, String)>,
     /// A platform type (`DateTimeFormatter!`), written whole in place of `ty`.
     pub flexible: Option<TypeArgRef>,
     /// The backing field's descriptor, when kotlinc writes it (`Array<Any?>` maps to no class, so its
@@ -1078,6 +1083,12 @@ fn facade_property_message(
     if property.setter_flags != 0 || (property.jvm_field && property.mutable) {
         message.int32(FIELD_PROPERTY_SETTER_FLAGS, property.setter_flags);
     }
+    // A delegate that is a property's own field (`by` a top-level map property) has a synthetic `getX$delegate()`
+    // instead of a field, numbered before the getter's names (derived from kotlinc output, probe `pm2`).
+    let delegate_method = property
+        .delegate_method
+        .as_ref()
+        .map(|(name, descriptor)| crate::class::method_signature(strings, name, descriptor));
     // The getter's names are numbered before the delegate field's, as kotlinc numbers them.
     let getter = property
         .getter
@@ -1097,17 +1108,22 @@ fn facade_property_message(
         if let Some(setter) = setter {
             jvm.message(FIELD_PROPERTY_JVM_SETTER, setter);
         }
-        jvm.message(
-            FIELD_PROPERTY_JVM_FIELD,
-            crate::class::method_signature(
-                strings,
-                &format!("{}$delegate", property.name),
-                property
-                    .delegate_descriptor
-                    .as_deref()
-                    .unwrap_or("Lkotlin/Lazy;"),
-            ),
-        );
+        if let Some(method) = delegate_method {
+            jvm.message(FIELD_PROPERTY_JVM_DELEGATE_METHOD, method);
+        }
+        if property.delegate_method.is_none() {
+            jvm.message(
+                FIELD_PROPERTY_JVM_FIELD,
+                crate::class::method_signature(
+                    strings,
+                    &format!("{}$delegate", property.name),
+                    property
+                        .delegate_descriptor
+                        .as_deref()
+                        .unwrap_or("Lkotlin/Lazy;"),
+                ),
+            );
+        }
         message.message(FIELD_PROPERTY_JVM_SIGNATURE, jvm);
         return message;
     }

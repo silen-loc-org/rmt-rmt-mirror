@@ -1476,6 +1476,7 @@ pub(super) fn delegation_members(
                     }
                 }
                 out.properties.push(PropertySignature {
+                    type_parameters: Vec::new(),
                     enum_constructor: false,
                     enhanced: false,
                     order: 0,

@@ -43,6 +43,7 @@ mod delegation_members;
 mod enum_class;
 mod java_collection_bridges;
 mod lower;
+mod member_extension;
 pub use anonymous_class::*;
 pub use companion_class::*;
 pub(crate) use constructor_method::*;
@@ -51,6 +52,7 @@ pub use delegation_members::*;
 pub(crate) use enum_class::*;
 pub(crate) use java_collection_bridges::*;
 pub use lower::*;
+use member_extension::*;
 
 const OBJECT_DESCRIPTOR: &str = "Ljava/lang/Object;";
 

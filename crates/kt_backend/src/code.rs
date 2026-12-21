@@ -922,6 +922,10 @@ pub struct Code<'a> {
     /// The `this` of a value class member: the slot of its first parameter and the underlying descriptor
     /// (`this.raw` is the value itself, derived from kotlinc output: `lload_0` in `Cents.plus-Xx5qc34`).
     pub(crate) value_this: Option<(u16, String)>,
+    /// The name a lambda of a value class member takes its method's name from: the member's JVM name with `-`
+    /// as `_` (`scaled_impl$lambda$0` for `scaled-impl`, `add_Xx5qc34$lambda$0` for `add-Xx5qc34`; derived from
+    /// kotlinc output, probes `target/probe-15u39e7/p3`, `p4`). `None` outside a value class member.
+    pub(crate) value_member_lambda_base: Option<String>,
     /// In a member of an anonymous object, the `this$0` field that holds the enclosing class's
     /// `this`: the enclosing class, the field's name and its descriptor.
     pub(crate) outer_field: Option<(String, String, String)>,

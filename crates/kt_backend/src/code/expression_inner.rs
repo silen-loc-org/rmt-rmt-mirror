@@ -2890,6 +2890,49 @@ pub(super) fn expression_inner<'a>(
                 ));
                 return Ok("Ljava/lang/String;".to_owned());
             }
+            // `hashCode()` on a nullable receiver resolves to the stdlib `@InlineOnly fun Any?.hashCode(): Int =
+            // this?.hashCode() ?: 0`, which kotlinc inlines: `dup; ifnull L; invokevirtual Object.hashCode; goto end;
+            // L: pop; iconst_0; end`. A statement's value is popped in each branch and nothing is left (derived from
+            // kotlinc output, probe hashnull15u38x1b; Kotlin: stdlib `commonMain/kotlin/util/HashCode.kt` of the 2.4.21
+            // sources jar). A `String?` or `Int?` receiver is `Object.hashCode` too.
+            if let Some(receiver) = dispatch
+                && function.name == "hashCode"
+                && args.is_empty()
+                && (receiver.ty().is_marked_nullable()
+                    || matches!(receiver.ty(), Type::Param { .. }) && is_nullable(&receiver.ty()))
+            {
+                let discarded = std::mem::take(&mut code.call_discarded);
+                expression(code, facades, receiver)?;
+                let null = code.new_label();
+                let end = code.new_label();
+                code.op(op::DUP);
+                code.insn(Insn::Jump(op::IFNULL, null));
+                code.insn(Insn::Method(
+                    op::INVOKEVIRTUAL,
+                    "java/lang/Object".to_owned(),
+                    "hashCode".to_owned(),
+                    "()I".to_owned(),
+                    false,
+                ));
+                if discarded {
+                    code.op(op::POP);
+                }
+                code.insn(Insn::Jump(op::GOTO, end));
+                code.mark(null);
+                code.op(op::POP);
+                if !discarded {
+                    code.op(op::ICONST_0);
+                }
+                code.mark(end);
+                // The value's line is written again after the expansion (kotlinc's `markLineNumber` after an inline
+                // expansion); a discarded statement only resets its last line, so the statement's own mark is written.
+                if discarded {
+                    code.line_reset_at = Some(code.line_count());
+                    return Ok("V".to_owned());
+                }
+                code.line_again(*line);
+                return Ok("I".to_owned());
+            }
             if let (Some(receiver), Owner::Class(class)) = (dispatch, &function.owner)
                 && class.internal_name() == "kotlin/Any"
                 && matches!(function.name.as_str(), "toString" | "hashCode" | "equals")

@@ -311,7 +311,14 @@ pub fn class<'a>(
         let getter_expression = checked.property_initializers.iter().any(|initialized| {
             initialized.symbol.name == property.name && initialized.getter.is_some()
         });
-        if property.receiver.is_some()
+        // A member extension property is lowered as a computed property: its getter takes the receiver and it has no field
+        // (row 15u37l2a). Its getter is always written, so one without a getter is still refused.
+        let receiver_getter = property.receiver.is_some()
+            && getter_expression
+            && checked.property_initializers.iter().all(|initialized| {
+                initialized.symbol.name != property.name || initialized.initializer.is_none()
+            });
+        if (property.receiver.is_some() && !receiver_getter)
             || (property.constructor_parameter.is_none() && !initialized && !getter_expression)
             || (custom_getter && !getter_expression && property.constructor_parameter.is_none())
         {
@@ -364,6 +371,15 @@ pub fn class<'a>(
     let mut getters = Vec::new();
     for property in &symbol.properties {
         let descriptor = code::descriptor(&property.ty)?;
+        // A member extension property's receiver and own type parameters are in scope of its types (`member_extension.rs`).
+        check_member_extension(property, &class_scope)?;
+        let property_scope = member_extension_scope(property, &class_scope);
+        let receiver_descriptor = property
+            .receiver
+            .as_ref()
+            .map(code::descriptor)
+            .transpose()?
+            .unwrap_or_default();
         let invisible = nullability(&property.ty)
             .map(annotation)
             .into_iter()
@@ -512,6 +528,12 @@ pub fn class<'a>(
             crate::code::setter_name(&property.name)
         };
         property_signatures.push(PropertySignature {
+            type_parameters: member_extension_type_parameters(
+                property,
+                &class_scope,
+                &property_scope,
+                facades,
+            )?,
             enum_constructor: false,
             declared: property
                 .declaration
@@ -520,7 +542,7 @@ pub fn class<'a>(
                 .declaration
                 .map_or(0, |declaration| declaration.order),
             has_field,
-            receiver: None,
+            receiver: member_extension_receiver(property, &class_scope, &property_scope)?,
             field_name: delegate_field
                 .as_ref()
                 .map(|_| format!("{}$delegate", property.name)),
@@ -561,10 +583,10 @@ pub fn class<'a>(
             },
             type_parameter: code::type_parameter_reference(
                 &class_scope,
-                &class_scope,
+                &property_scope,
                 &property.ty,
             ),
-            arguments: code::type_argument_refs(&class_scope, &class_scope, &property.ty)?,
+            arguments: code::type_argument_refs(&class_scope, &property_scope, &property.ty)?,
             // The field's descriptor is written when the class id does not map to it (a type parameter,
             // a nullable primitive, an `Array`) or for an anonymous class (`field_descriptor_written`).
             field_descriptor: delegate_field.clone().or_else(|| {
@@ -638,9 +660,9 @@ pub fn class<'a>(
             name: property.name.clone(),
             class_name: code::metadata_class(&property.ty)?,
             nullable: code::is_marked_nullable(&property.ty),
-            alias: code::type_alias_ref(&class_scope, &class_scope, &property.ty)?,
+            alias: code::type_alias_ref(&class_scope, &property_scope, &property.ty)?,
             extension: property.ty.is_extension_function(),
-            flexible: code::flexible_type_ref(&class_scope, &class_scope, &property.ty)?,
+            flexible: code::flexible_type_ref(&class_scope, &property_scope, &property.ty)?,
             // A `@JvmField` property's field carries the annotation in its metadata (derived from kotlinc output,
             // probes `a`-`c`: field 34 `kotlin/jvm/JvmField`).
             backing_field_annotations: if code::is_jvm_field(property) {
@@ -662,7 +684,7 @@ pub fn class<'a>(
             } else {
                 getter.clone()
             },
-            getter_descriptor: format!("(){getter_type}"),
+            getter_descriptor: format!("({receiver_descriptor}){getter_type}"),
             // A `var` has a setter, unless it is private (then its field is written directly).
             setter_name: if property.is_var
                 && !code::is_jvm_field(property)
@@ -1140,8 +1162,12 @@ pub fn class<'a>(
                 facades,
             )?
         };
-        method.signature = generic_property_signature(&property.ty, &class_scope, facades)?
-            .map(|signature| format!("(){signature}"));
+        method.signature = if property.receiver.is_some() {
+            member_extension_getter_signature(property, &class_scope, descriptor, facades)?
+        } else {
+            generic_property_signature(&property.ty, &class_scope, facades)?
+                .map(|signature| format!("(){signature}"))
+        };
         property_groups.insert(property.name.clone(), groups.len());
         groups.push((
             member_key(line, property_order(checked, &property.name)),

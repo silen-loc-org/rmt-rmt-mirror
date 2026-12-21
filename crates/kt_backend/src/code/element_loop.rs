@@ -125,16 +125,9 @@ pub(super) fn element_loop<'a>(
             Some(TypeArg::Type(_, element)) => element.clone(),
             // `for (x in items)` over a `List<*>` (or any `Iterable<*>`) iterates `Any?`: the element is
             // read as `Object` with no `checkcast` (derived from kotlinc 2.4.21 output, probe `x1`).
-            // A star-projected `Map` has its entries as the element, not lowered yet (row 15u38x1).
-            Some(TypeArg::Star) => {
-                if descriptor(&ty).is_ok_and(|d| d.ends_with("Map;")) {
-                    return Err(
-                        "a for loop over a star-projected Map is not lowered yet (row 15u38x1)"
-                            .to_owned(),
-                    );
-                }
-                Type::nullable_any()
-            }
+            // A star-projected `Map` is iterated by its entries (`Map.iterator()`, see below): the element is the
+            // `Map.Entry`, its components `Any?` (derived from kotlinc output, probes `p1`, `p2` of row 15u38x1).
+            Some(TypeArg::Star) => Type::nullable_any(),
         },
         _ => return Err("a for loop over this iterable is not lowered yet".to_owned()),
     };
