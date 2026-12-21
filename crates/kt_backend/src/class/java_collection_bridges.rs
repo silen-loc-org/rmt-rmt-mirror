@@ -383,7 +383,7 @@ pub(super) fn anonymous_constructor<'a>(
     // A captured `this` (`this$0`) is read from its parameter in the constructor's initializers: kotlinc loads
     // `$receiver` (`aload_1; invokevirtual Span.getFrom`), not the field (derived from kotlinc output, probe `anon15u35j`).
     for (parameter, slot) in captured.iter().zip(&slots) {
-        if parameter.field.as_deref() == Some("this$0") {
+        if parameter.outer_this {
             code.inline_this = Some((*slot, parameter.descriptor.clone()));
         }
     }

@@ -526,8 +526,16 @@ pub(super) fn platform_null_test<'a>(
     let refused =
         || "a platform null test of this shape is not lowered yet (row 15r35aq15c)".to_owned();
     let start = code.insns.len();
+    // A Java call of a value class of the module is tested as its erased `Object`, with no cast (`put(k, v) == null`
+    // is `invokevirtual put; ifnonnull`; derived from kotlinc output, probe `b1`, sweep `h246d`; row 15u40c3).
+    let java_value = java_value_class_call(operand);
+    let outer_use = code.java_value_use;
     match operand {
         Expr::GetLocal { .. } => code.keep_platform_wrapper = true,
+        Expr::Call { .. } if java_value => {
+            code.java_value_use =
+                Some((std::ptr::from_ref(operand) as usize, JavaValueUse::NullTest));
+        }
         // A Kotlin function returning a platform wrapper (`fun ai(n: Int) = Integer.valueOf(n)`) is tested as
         // it returns (derived from kotlinc output, fixture platop15r35aq8x: `invokestatic ai; ifnonnull`).
         Expr::Call { function, .. } if !matches!(function.origin, Origin::Java) => {}
@@ -540,6 +548,7 @@ pub(super) fn platform_null_test<'a>(
     let pushed = expression(code, facades, operand);
     code.keep_platform_wrapper = false;
     code.boxed_store = false;
+    code.java_value_use = outer_use;
     let pushed = pushed?;
     let equal = matches!(operator, Eq::Equals | Eq::Identity);
     if !pushed.starts_with('L') {
@@ -1047,7 +1056,15 @@ pub(super) fn reference_equality<'a>(
     };
     if is_null(right) || is_null(left) {
         let value = if is_null(right) { left } else { right };
-        expression(code, facades, value)?;
+        // A Java call of a value class of the module tested for `null` is its erased `Object` (row 15u40c3).
+        let outer_use = code.java_value_use;
+        if java_value_class_call(value) {
+            code.java_value_use =
+                Some((std::ptr::from_ref(value) as usize, JavaValueUse::NullTest));
+        }
+        let pushed = expression(code, facades, value);
+        code.java_value_use = outer_use;
+        pushed?;
         // A generic call's value is tested as `Any?`: kotlinc does not cast it to the call's type
         // (`xs.find { .. } != null`, derived from kotlinc output), as for `is`.
         if matches!(value, Expr::Call { .. }) {
@@ -1153,8 +1170,16 @@ pub(super) fn reference_equality<'a>(
         code.free_temporaries(saved);
         return Ok(());
     }
-    reference_operand(code, facades, left)?;
-    reference_operand(code, facades, right)?;
+    // A Java call of a value class of the module compared with `null` is tested as its erased `Object` (row 15u40c3).
+    let outer_use = code.java_value_use;
+    for (operand, other) in [(left, right), (right, left)] {
+        if java_value_class_call(operand) && is_null_constant(other) {
+            code.java_value_use =
+                Some((std::ptr::from_ref(operand) as usize, JavaValueUse::NullTest));
+        }
+        reference_operand(code, facades, operand)?;
+        code.java_value_use = outer_use;
+    }
     // An enum value is compared by reference.
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/intrinsics/Equals.kt:isEnumValue
     let enum_value = |value: &Expr<'_>| matches!(value.ty(), Type::Class { id, .. } if facades.is_enum(&id.internal_name()));
@@ -2054,8 +2079,9 @@ pub(super) fn statement_after<'a>(
             }
             // A call of a function that returns `Nothing` is followed by kotlinc's exception for a
             // value that cannot come back, which ends the path.
-            // An inlined call (`error(..)`) ends with its own `athrow`.
-            if matches!(expr, Expr::Call { function, .. } if !(function.flags.inline && function.flags.body_class.is_some()))
+            // An inlined call (`error(..)`) ends with its own `athrow`; one that returns its `Nothing` value without
+            // throwing (`getOrThrow()` of a `Result<Nothing>`) is followed by the exception too.
+            if matches!(expr, Expr::Call { function, .. } if !(function.flags.inline && function.flags.body_class.is_some()) || !ends_with_athrow(code))
                 && is_nothing(&expr.ty())
             {
                 nothing_value_exception(code);
@@ -2210,6 +2236,24 @@ pub(super) fn statement_after<'a>(
                 if !function.flags.inline
                     && args.iter().any(|argument| matches!(argument, Argument::Vararg(..)))
                     && args.iter().any(|argument| matches!(argument, Argument::Default)));
+            // A Java call of a value class of the module stored in a local: a nullable local keeps the box (`checkcast`
+            // only), a non-null one reads it unboxed (row 15u40c3; derived from kotlinc output, probes `a1`, `a3`). An
+            // inferred platform local is not lowered yet.
+            if java_value_class_call(value) {
+                code.java_value_use = match code.types.get(id) {
+                    Some(ty @ Type::Class { nullable: true, .. }) if is_module_value_class(ty) => {
+                        Some((std::ptr::from_ref(value) as usize, JavaValueUse::Stored))
+                    }
+                    Some(
+                        ty @ Type::Class {
+                            nullable: false, ..
+                        },
+                    ) if is_module_value_class(ty) => {
+                        Some((std::ptr::from_ref(value) as usize, JavaValueUse::NonNull))
+                    }
+                    _ => None,
+                };
+            }
             let array_start = code.save_slots();
             let reserved = match value {
                 _ if array_call => None,

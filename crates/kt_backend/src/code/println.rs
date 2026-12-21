@@ -1265,7 +1265,9 @@ pub(super) fn println<'a>(
     // unboxed here (sweep `s15u13f1a`, `s15u13f3`: `checkcast Number` of a `kotlin.UInt` fails).
     let pushed = match descriptor(&value.ty()) {
         Ok(wanted)
-            if !is_primitive_value_class(&value.ty()) && !is_module_value_class(&value.ty()) =>
+            if !is_primitive_value_class(&value.ty())
+                && !is_module_value_class(&value.ty())
+                && !java_value_class_call(value) =>
         {
             unbox_erased_part(code, value, pushed, &wanted)?
         }

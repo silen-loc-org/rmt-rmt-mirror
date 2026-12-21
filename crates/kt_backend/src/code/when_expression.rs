@@ -429,6 +429,17 @@ pub(super) fn elvis_right_value<'a>(
     Ok(pushed)
 }
 
+/// Whether the code emitted so far ends with an `athrow` (a `Nothing` inline body that throws, `error(..)`): its
+/// call then gets no `KotlinNothingValueException`. An inline body that returns a `Nothing` value (`getOrThrow()` of a
+/// `Result<Nothing>`, whose `throwOnFailure` is followed by `value as Nothing`) ends without one.
+pub(crate) fn ends_with_athrow(code: &Code<'_>) -> bool {
+    code.insns()
+        .iter()
+        .rev()
+        .find(|insn| !matches!(insn, Insn::Label(_)))
+        .is_some_and(|insn| matches!(insn, Insn::Op(op::ATHROW)))
+}
+
 /// The end of a path that a call of a function returning `Nothing` does not leave: kotlinc throws a
 /// `KotlinNothingValueException` after the call, as the code after it is unreachable.
 pub(crate) fn nothing_value_exception(code: &mut Code<'_>) {

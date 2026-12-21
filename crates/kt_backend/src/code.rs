@@ -188,6 +188,18 @@ pub(crate) struct BackingField {
     pub companion_outer: Option<String>,
 }
 
+/// How the consumer of a Java generic call that returns a value class of the module reads its erased `Object`
+/// (row 15u40c3; derived from kotlinc output, probe `a1`-`a7`, `b1`, `b2`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum JavaValueUse {
+    /// `x == null` or `x != null`: the `Object` is tested as it is, with no cast (`put(k, v) == null` is `put; ifnonnull`).
+    NullTest,
+    /// A local stored with a nullable or an inferred platform type: `checkcast Id; astore` (the box is kept).
+    Stored,
+    /// A non-null value: `dup; ldc "get(...)"; checkNotNullExpressionValue; checkcast Id; unbox-impl`.
+    NonNull,
+}
+
 /// The instructions of a method under construction.
 #[derive(Default)]
 pub struct Code<'a> {
@@ -592,6 +604,9 @@ pub struct Code<'a> {
     /// The address of the expression statement being lowered, when it is a call (`statement_after`),
     /// so that a Java generic call that is a statement is recognised at its own lowering.
     pub(crate) discarded_java_call: usize,
+    /// The Java generic call of a value class of the module that its consumer reads, as `(address, use)`: the
+    /// consumer sets it before it lowers the call (row 15u40c3). A call without one is refused.
+    pub(crate) java_value_use: Option<(usize, JavaValueUse)>,
     /// The address of the argument of `println` being lowered, so that a `getOrDefault` of a Java map is
     /// checked under its text before it is unboxed (only there; a template reads it unchecked).
     pub(crate) println_call: usize,

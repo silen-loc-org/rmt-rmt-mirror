@@ -648,6 +648,23 @@ pub(super) fn lambda_ends_with_nothing(lambda: &Lambda<'_>) -> bool {
         }
 }
 
+/// Whether a lambda's body ends with an inline call of a function returning `Nothing` whose body is a library
+/// inline body (`getOrThrow()` of a `Result<Nothing>`). Its code gets kotlinc's `KotlinNothingValueException` unless it
+/// throws; `lambda_ends_with_nothing` leaves these out, as `error(..)`'s body throws itself.
+pub(super) fn lambda_ends_with_inline_nothing(lambda: &Lambda<'_>) -> bool {
+    let inline_call = |expr: &Expr<'_>| {
+        matches!(expr, Expr::Call { function, .. } if function.flags.inline && function.flags.body_class.is_some())
+            && code::is_nothing(&expr.ty())
+    };
+    lambda_diverges(lambda)
+        && match &*lambda.body {
+            Expr::Block { statements, .. } => {
+                matches!(statements.last(), Some(Statement::Expr(last)) if inline_call(last))
+            }
+            body => inline_call(body),
+        }
+}
+
 /// Whether a lambda's body ends with a `throw` or with an inline call of a function returning `Nothing`
 /// (`error("no")`), so that the code after its `invoke` is dead. Such a body gets no `KotlinNothingValueException`;
 /// kotlinc writes the call's line again at the handler of the library's `try` (derived from kotlinc output,
@@ -1554,7 +1571,11 @@ pub(super) fn inline_lambda_body<'a>(
     // `KotlinNothingValueException`, which ends the path, so the code after the inlined call is dead (derived from
     // kotlinc output, sweep `d12` line 63: `runCatching<Nothing> { fail(..) }` is `invokestatic fail; pop; new
     // KotlinNothingValueException; dup; invokespecial; athrow`, then the handler).
-    let nothing_body = lambda_ends_with_nothing(lambda);
+    // An inline body that returns a `Nothing` value (the lambda's `getOrThrow()` of a `Result<Nothing>`) is followed by
+    // the exception too, unless its code throws (derived from kotlinc output, probe `n1` of row 15h246b3: `runCatching {
+    // runCatching { throw e }.getOrThrow() }`: `throwOnFailure; new KotlinNothingValueException; athrow`, then the handler).
+    let nothing_body = lambda_ends_with_nothing(lambda)
+        || (lambda_ends_with_inline_nothing(lambda) && !code::ends_with_athrow(code));
     if nothing_body {
         code::discard(code, &pushed);
         code::nothing_value_exception(code);

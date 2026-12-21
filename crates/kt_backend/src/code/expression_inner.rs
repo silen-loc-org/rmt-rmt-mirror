@@ -437,6 +437,19 @@ pub fn is_module_value_class(ty: &Type) -> bool {
     matches!(ty, Type::Class { id, .. } if VALUE_CLASSES.with(|table| table.borrow().contains_key(&id.internal_name())))
 }
 
+/// A Java call whose result is a value class of the module (`ArrayList<Id>.get(0)`, a platform `Id!`): its erased
+/// `Object` is read by the consumer that set `java_value_use` (row 15u40c3).
+pub fn java_value_class_call(expr: &Expr<'_>) -> bool {
+    if !matches!(expr, Expr::Call { function, .. } if matches!(function.origin, Origin::Java)) {
+        return false;
+    }
+    let ty = match expr.ty() {
+        Type::Flexible(lower, _) => *lower,
+        ty => ty,
+    };
+    is_module_value_class(&ty)
+}
+
 /// The underlying descriptor of a non-null value class of the module given directly to a type parameter of an
 /// inlined user function (`twice(Sku("a")) { .. }` with `inline fun <T> twice(t: T, ..)`). kotlinc inlines the
 /// body with the type argument substituted, so the value stays its underlying value in the body's locals and
@@ -1484,7 +1497,26 @@ pub(super) fn expression_value<'a>(
     {
         code.lambda_anchor = Some(*line);
     }
+    // The underlying property of a value class read on a Java generic call (`al.get(1).v`) reads its receiver as a
+    // non-null value: checked, cast and unboxed (row 15u40c3; derived from kotlinc output, probe `a2`). A computed
+    // member (`.domain`) is not lowered from it yet: it stays refused.
+    let outer_use = code.java_value_use;
+    if let Expr::GetProperty {
+        property: kt_front::fir::PropertyTarget::Property(symbol),
+        dispatch: Some(receiver),
+        safe: false,
+        ..
+    } = expr
+        && symbol.constructor_parameter.is_some()
+        && java_value_class_call(receiver)
+    {
+        code.java_value_use = Some((
+            std::ptr::from_ref(receiver.as_ref()) as usize,
+            JavaValueUse::NonNull,
+        ));
+    }
     let pushed = expression_inner(code, facades, expr);
+    code.java_value_use = outer_use;
     code.lambda_anchor = saved_anchor;
     let mut pushed = pushed.map_err(|error| {
         if error.contains("(line ") {
@@ -1494,15 +1526,13 @@ pub(super) fn expression_value<'a>(
         }
     })?;
     // A Java generic call whose result is a value class of the module (`ArrayList<Id>.get(0)`, `Id(val v: Long)`,
-    // a platform `Id!`) was read as the underlying primitive's wrapper (`checkcast Number; longValue`, a
-    // ClassCastException or a VerifyError); kotlinc keeps the boxed `Id` (`println(al[0])` passes the `Object`).
-    // Refused (row 15u40c3; derived from kotlinc output).
+    // a platform `Id!`) is read from its erased `Object` by its consumer (`java_value_use`, row 15u40c3): a
+    // discarded call or a `println` argument keeps the `Object`; a null test tests it as it is; a stored local
+    // is cast to its box; a non-null use is checked, cast and unboxed (derived from kotlinc output, probes
+    // `a1`-`a7`, `b1`, `b2`). Any other consumer is refused, as it was before (a ClassCastException or a VerifyError).
     if let Expr::Call { function, .. } = expr
         && matches!(function.origin, Origin::Java)
         && pushed == OBJECT_DESCRIPTOR
-        // A discarded result is popped as its erased `Object`, with no cast (`putIfAbsent(k, v)` as a statement of
-        // `buildMap`, `d03`; derived from kotlinc output, probe `g1`: `invokeinterface Map.putIfAbsent; pop`).
-        && !discarded_call
         && {
             let ty = match expr.ty() {
                 Type::Flexible(lower, _) => *lower,
@@ -1511,11 +1541,72 @@ pub(super) fn expression_value<'a>(
             is_module_value_class(&ty)
         }
     {
-        return Err(format!(
-            "{}: a value class of the module read from a Java generic call is not lowered yet (row 15u40c3) (line {})",
-            function.name,
-            expr.line()
-        ));
+        let address = std::ptr::from_ref(expr) as usize;
+        if discarded_call || code.println_call == address {
+            return Ok(OBJECT_DESCRIPTOR.to_owned());
+        }
+        let kind = code
+            .java_value_use
+            .filter(|(use_address, _)| *use_address == address)
+            .map(|(_, kind)| kind);
+        let Some(kind) = kind else {
+            return Err(format!(
+                "{}: a value class of the module read from a Java generic call is not lowered yet (row 15u40c3) (line {})",
+                function.name,
+                expr.line()
+            ));
+        };
+        let ty = match expr.ty() {
+            Type::Flexible(lower, _) => *lower,
+            ty => ty,
+        };
+        let Type::Class { id, .. } = &ty else {
+            // Not reached from user input: a value class is a class type, as the checker builds it.
+            unreachable!("a value class is a class type");
+        };
+        let class = id.internal_name();
+        match kind {
+            JavaValueUse::NullTest => return Ok(OBJECT_DESCRIPTOR.to_owned()),
+            JavaValueUse::Stored => {
+                // A nullable value class over a reference is stored unboxed, null-safely (`checkcast; dup; ifnull;
+                // unbox-impl`), and boxed again at the store (derived from kotlinc output of `val e: Email? =
+                // mail.get(0)`, row 15u40c3c): not lowered yet, so it stays refused.
+                if value_class_underlying(id)
+                    .is_some_and(|underlying| underlying.starts_with(['L', '[']))
+                {
+                    return Err(format!(
+                        "{}: a value class of the module read from a Java generic call is not lowered yet (row 15u40c3) (line {})",
+                        function.name,
+                        expr.line()
+                    ));
+                }
+                code.insn(Insn::Type(op::CHECKCAST, class.clone()));
+                return Ok(format!("L{class};"));
+            }
+            JavaValueUse::NonNull => {
+                if let Some(text) = platform_text(expr) {
+                    code.op(op::DUP);
+                    code.insn(Insn::Ldc(Constant::String(text)));
+                    code.insn(Insn::Method(
+                        op::INVOKESTATIC,
+                        "kotlin/jvm/internal/Intrinsics".to_owned(),
+                        "checkNotNullExpressionValue".to_owned(),
+                        "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                        false,
+                    ));
+                }
+                let underlying = value_class_underlying(id).unwrap_or_default();
+                code.insn(Insn::Type(op::CHECKCAST, class.clone()));
+                code.insn(Insn::Method(
+                    op::INVOKEVIRTUAL,
+                    class,
+                    "unbox-impl".to_owned(),
+                    format!("(){underlying}"),
+                    false,
+                ));
+                return Ok(underlying);
+            }
+        }
     }
     // An elvis of a primitive type whose wrapper was pushed (a boxed right side) is unboxed.
     if let Expr::Elvis { ty, .. } = expr

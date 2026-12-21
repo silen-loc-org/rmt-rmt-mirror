@@ -5321,8 +5321,13 @@ pub(super) fn expand_call<'a>(
     // box and the erased value of the receiver join, and the call's `Int` is unboxed after the join, before the
     // enclosing lambda boxes it again (derived from kotlinc output, probe `inner15u39c8a2`: `valueOf; checkcast
     // Number; intValue; nop; valueOf`). Outside a lambda the caller unboxes it (`top15u39c8a2`).
+    // A join whose every path is a box of one kind (`Result.fold` of an `Int` in a `forEach` body) has its boxes and
+    // its unboxing removed by `unbox_erased_locals` (`trailing_unbox`): the join is `int` already, and no unboxing goes
+    // after it (kotlinc: `bipush -2; istore`, with the `onSuccess` value unboxed before its `goto`; probe `q3` of row
+    // 15h246b2, sweep `s15h246b2`).
     if merges_values
         && lambda_value
+        && trailing_unbox.is_none()
         && result == OBJECT
         && receiver_cast.is_none()
         && result_cast.is_none()

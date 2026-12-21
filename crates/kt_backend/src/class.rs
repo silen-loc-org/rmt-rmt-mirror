@@ -225,6 +225,9 @@ struct AnonymousParameter {
     generic: Option<String>,
     /// The key of the receiver that a constructor-only parameter holds (`this` of an extension).
     receiver: Option<u32>,
+    /// The captured `this` of the enclosing class (`this$0`, or the `$receiver` a constructor reads for its
+    /// initializers without a field).
+    outer_this: bool,
 }
 
 /// The constructor flag of a secondary constructor (`IS_SECONDARY`).

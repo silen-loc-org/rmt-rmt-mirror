@@ -1104,6 +1104,32 @@ pub(super) fn collect_type_params(ty: &Type, out: &mut Vec<kt_front::types::Type
 
 /// An anonymous object: a final class named by its enclosing function, with a package-private
 /// constructor at the object's line, its members, and the `EnclosingMethod` of its function.
+/// The class whose `this` an anonymous object captures: the enclosing class, or the owner of the property
+/// whose initializer the object is in. An object in a function's `this` is refused.
+fn captured_this_class(checked: &CheckedClass<'_>, name: &str) -> Result<String, String> {
+    match checked.enclosing.as_ref().map(|e| &e.owner) {
+        Some(Owner::Class(class)) => Ok(class.internal_name()),
+        None if checked.property_owner.is_some() => Ok(checked
+            .property_owner
+            .as_ref()
+            .map(|class| class.internal_name())
+            .unwrap_or_default()),
+        _ => Err(format!(
+            "{name}: an anonymous object that uses the `this` of a function is not lowered yet"
+        )),
+    }
+}
+
+/// The generic form of a captured `this` of the class `outer` (`LBox<TT;>;`), when the class has type
+/// parameters.
+fn this_generic_signature(outer: &str, facades: &Module<'_>) -> Option<String> {
+    let scope = facades.class_type_scope(outer);
+    (!scope.is_empty()).then(|| {
+        let arguments: String = scope.iter().map(|(_, name)| format!("T{name};")).collect();
+        format!("L{outer}<{arguments}>;")
+    })
+}
+
 pub(super) fn anonymous_class<'a>(
     checked: &CheckedClass<'a>,
     source_file: &str,
@@ -1241,6 +1267,23 @@ pub(super) fn anonymous_class<'a>(
                     local: None,
                     generic: None,
                     receiver: Some(*key),
+                    outer_this: false,
+                });
+                continue;
+            }
+            if let Capture::This = capture {
+                // A `this` that only the constructor reads (the initializers of `val cur = head`) is a constructor
+                // parameter `$receiver` with no `this$0` field (derived from kotlinc output, probe r6:
+                // `Stack$iter$1.<init>(LStack;)V` reads `$receiver` for `access$getHead$p` and stores nothing).
+                let outer = captured_this_class(checked, &name)?;
+                captured_values.push(AnonymousParameter {
+                    field: None,
+                    parameter: "$receiver".to_owned(),
+                    descriptor: format!("L{outer};"),
+                    local: None,
+                    generic: this_generic_signature(&outer, facades),
+                    receiver: None,
+                    outer_this: true,
                 });
                 continue;
             }
@@ -1267,6 +1310,7 @@ pub(super) fn anonymous_class<'a>(
                     generic
                 },
                 receiver: None,
+                outer_this: false,
             });
             continue;
         }
@@ -1305,19 +1349,7 @@ pub(super) fn anonymous_class<'a>(
                 (name, "$receiver".to_owned(), descriptor)
             }
             Capture::This => {
-                let outer = match checked.enclosing.as_ref().map(|e| &e.owner) {
-                    Some(Owner::Class(class)) => class.internal_name(),
-                    None if checked.property_owner.is_some() => checked
-                        .property_owner
-                        .as_ref()
-                        .map(|class| class.internal_name())
-                        .unwrap_or_default(),
-                    _ => {
-                        return Err(format!(
-                            "{name}: an anonymous object that uses the `this` of a function is not lowered yet"
-                        ));
-                    }
-                };
+                let outer = captured_this_class(checked, &name)?;
                 let descriptor = format!("L{outer};");
                 fields.outer = Some((outer, "this$0".to_owned(), descriptor.clone()));
                 ("this$0".to_owned(), "$receiver".to_owned(), descriptor)
@@ -1326,15 +1358,7 @@ pub(super) fn anonymous_class<'a>(
         // The `this` of a generic class is the class with its own type parameters
         // (`BiDiLensSpec<TIN;TOUT;>`).
         let this_generic = match capture {
-            Capture::This => {
-                let outer = &descriptor[1..descriptor.len() - 1];
-                let scope = facades.class_type_scope(outer);
-                (!scope.is_empty()).then(|| {
-                    let arguments: String =
-                        scope.iter().map(|(_, name)| format!("T{name};")).collect();
-                    format!("L{outer}<{arguments}>;")
-                })
-            }
+            Capture::This => this_generic_signature(&descriptor[1..descriptor.len() - 1], facades),
             _ => None,
         };
         let field_signature = match capture {
@@ -1384,6 +1408,7 @@ pub(super) fn anonymous_class<'a>(
                 Capture::Receiver { key, .. } => Some(*key),
                 _ => None,
             },
+            outer_this: matches!(capture, Capture::This),
         });
     }
     // The superclass call's lifted arguments come after the captured values, each read through its
@@ -1396,6 +1421,7 @@ pub(super) fn anonymous_class<'a>(
             local: Some(*id),
             generic: parameter_generic_signature(ty, facades)?,
             receiver: None,
+            outer_this: false,
         });
     }
     // The body properties with an initializer are fields, set by the constructor after the superclass
@@ -1413,7 +1439,13 @@ pub(super) fn anonymous_class<'a>(
         // Without a getter it is not written (not lowered).
         let computed = initialized.initializer.is_none();
         if computed && initialized.getter.is_none() {
-            continue;
+            // Without an initializer and a getter the property has a backing field, which an init block sets
+            // (`private var cur: Int` then `init { cur = 4 }`, probe p8). Writing no field there makes the
+            // constructor's `putfield` fail at run time (`NoSuchFieldError`), so it is refused (child row).
+            return Err(format!(
+                "{}: a property without an initializer in an anonymous object is not lowered yet",
+                initialized.symbol.name
+            ));
         }
         let property = &initialized.symbol;
         // A `@JvmField` property of an anonymous object is a field with no accessors: `protected` stays protected,

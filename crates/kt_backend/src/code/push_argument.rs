@@ -463,6 +463,25 @@ pub fn push_argument<'a>(
         parameter_descriptor(parameter).as_deref() == Ok(OBJECT_DESCRIPTOR)
     });
     let arg_saved_slots = code.save_slots();
+    // A Java call of a value class of the module given to a parameter of that class: a non-null parameter reads it
+    // unboxed, a nullable one keeps the box (row 15u40c3; derived from kotlinc output, probes `a1`, `a3`).
+    // The enclosing consumer's flag is restored after the value: a nested argument's flag does not clear it.
+    let outer_use = code.java_value_use;
+    if java_value_class_call(value) {
+        code.java_value_use = match function.params.get(index).map(|parameter| &parameter.ty) {
+            Some(
+                ty @ Type::Class {
+                    nullable: false, ..
+                },
+            ) if is_module_value_class(ty) => {
+                Some((std::ptr::from_ref(value) as usize, JavaValueUse::NonNull))
+            }
+            Some(ty @ Type::Class { nullable: true, .. }) if is_module_value_class(ty) => {
+                Some((std::ptr::from_ref(value) as usize, JavaValueUse::Stored))
+            }
+            _ => None,
+        };
+    }
     let pushed = if object_parameter
         && matches!(value, Expr::GetLocal { .. })
         && lambda_box_local(code, value).is_some()
@@ -471,6 +490,7 @@ pub fn push_argument<'a>(
     } else {
         expression(code, facades, value)
     };
+    code.java_value_use = outer_use;
     // An `arrayOf(...)` argument is a fresh array: its vararg temporary is freed once the array is on the stack, so
     // the next argument's temporary takes the same slot (`interleave(arrayOf(1, 2), arrayOf(3))`: `astore_0` for
     // both). Derived from kotlinc output (probe `p1`, sweep `d15`), as for an `arrayOf` receiver (library.rs).
@@ -697,6 +717,8 @@ pub fn push_argument<'a>(
         && let Some(text) = platform_text(value)
         && (pushed.starts_with('L') || pushed.starts_with('['))
         && !is_nullable(&receiver_argument_type(code, function, &parameter.ty))
+        // A Java call of a value class is checked before its cast and unboxing by its own lowering (row 15u40c3).
+        && !java_value_class_call(value)
     {
         // A platform value of a Java field or call passed to a non-null parameter is checked, as kotlinc does.
         code.op(op::DUP);
