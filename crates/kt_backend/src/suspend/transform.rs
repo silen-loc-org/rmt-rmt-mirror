@@ -402,12 +402,33 @@ pub(crate) fn transform(
             ] => {
                 stored_casts.insert(*slot, class.clone());
             }
+            // `x = new C()`: `<init>` of `C` stores a `C` (kotlinc reloads `checkcast C`, row 15h254e).
+            [
+                Insn::Method(_, owner, name, _, _),
+                Insn::Var(op::ASTORE, slot),
+            ] if name == "<init>" => {
+                stored_casts.insert(*slot, owner.clone());
+            }
             [
                 Insn::Method(_, _, _, descriptor, _),
                 Insn::Var(op::ASTORE, slot),
             ] => {
                 let result = descriptor.rsplit(')').next().unwrap_or_default();
                 if let Some(class) = result.strip_prefix('L').and_then(|d| d.strip_suffix(';'))
+                    && class != "java/lang/Object"
+                {
+                    stored_casts.insert(*slot, class.to_owned());
+                }
+            }
+            // `val s = this.$src` with a `String` field: the store takes the field's class (kotlinc `checkcast
+            // java/lang/String` on the reload; without it the loop's frame merges `Object` and fails, row 15h254e).
+            [
+                Insn::Field(op::GETFIELD, _, _, descriptor),
+                Insn::Var(op::ASTORE, slot),
+            ] => {
+                if let Some(class) = descriptor
+                    .strip_prefix('L')
+                    .and_then(|d| d.strip_suffix(';'))
                     && class != "java/lang/Object"
                 {
                     stored_casts.insert(*slot, class.to_owned());

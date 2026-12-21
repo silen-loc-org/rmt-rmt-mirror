@@ -798,9 +798,14 @@ pub(super) fn array_access<'a>(
     // (derived from kotlinc output, probe `b3`: `fun <T> firstOf(xs: Array<T>): T = xs[0]` is `aaload`).
     if !primitive
         && type_args.iter().any(|argument| {
+            // A platform element (`Array<out Annotation!>` of `Class.getAnnotations()`) is a flexible type: its
+            // elements are read with `aaload` too (derived from kotlinc output, probe `p4`: `val y = c.annotations; y[0]`).
             !matches!(
                 argument,
-                TypeArg::Type(_, Type::Class { .. } | Type::Param { .. })
+                TypeArg::Type(
+                    _,
+                    Type::Class { .. } | Type::Param { .. } | Type::Flexible(..)
+                )
             )
         })
     {

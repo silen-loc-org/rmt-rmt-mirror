@@ -1273,10 +1273,11 @@ impl<'s, 'a> Checker<'s, 'a> {
         expected: Option<&Type>,
         line: u32,
     ) -> Result<Expr<'a>, String> {
-        // kotlinc's builder inference: a `sequence { }` without a type argument or an expected type takes its element
-        // type from its `yield`s. The first pass checks the call; when the yields agree on one type, the second pass
-        // checks it with that type argument (row 15u35f2h3).
-        if name == "sequence"
+        // kotlinc's builder inference: a `sequence { }` or `iterator { }` without a type argument or an expected type
+        // takes its element type from its `yield`s (both take `suspend SequenceScope<T>.() -> Unit`). The first pass
+        // checks the call; when the yields agree on one type, the second pass checks it with that type argument
+        // (row 15u35f2h3, row 15h254e).
+        if matches!(name, "sequence" | "iterator")
             && arguments.is_empty()
             && type_arguments.is_empty()
             && expected.is_none()

@@ -32,7 +32,7 @@ use crate::captures::{
 use crate::fir::{self, Body, Capture, Expr, Local, LocalAccessor, LocalId, LocalKind, ThisTarget};
 use crate::module::class_name;
 use crate::names::ClassId;
-use crate::session::{Session, TypeContext};
+use crate::session::{Session, TypeContext, substitute};
 use crate::symbols::{ClassKind, ClassSymbol, FunctionSymbol, Origin, Owner, PropertySymbol};
 use crate::types::{Type, TypeArg, TypeParamId, Variance};
 use lookup::{IMPORT_KINDS, ImportKind};
@@ -3579,7 +3579,12 @@ impl<'s, 'a> Checker<'s, 'a> {
         };
         match get {
             Some(get) if !is_var || set.is_some() => {
-                let value = self.function_return_type(&get)?;
+                // The delegate's type arguments are substituted into `getValue`'s return type: `Slot<Int>`
+                // makes `getValue(): T` an `Int` (derived from kotlinc output, probe `pe3`: `val size by
+                // slot(0)` with `inner class Slot<T>` is `Int`, row 15h254d). Without it the value is the
+                // class's own `T`, and `size + 1` is refused as `unresolved call plus on T`.
+                let substitution = self.member_substitution(delegate, &get)?;
+                let value = substitute(&self.function_return_type(&get)?, &substitution);
                 if matches!(value, Type::Error) {
                     self.error(line, refuse);
                     return Ok((Type::Error, None));

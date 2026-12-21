@@ -1602,65 +1602,24 @@ pub fn type_args_refs(
 
 /// The JVM class of a Kotlin built-in class: the collection interfaces are the `java.util` ones.
 /// The metadata keeps the Kotlin name.
+///
+/// Every caller that names a class by its JVM name goes through here, array elements included: the
+/// descriptor of `Array<Annotation>` is `[Ljava/lang/annotation/Annotation;` only because `descriptor`
+/// reaches this function for the element (derived from kotlinc output, probe `arr15h254c2d`).
 pub fn jvm_name(internal: &str) -> String {
-    if let Some(name) = internal.strip_prefix("kotlin/")
-        && matches!(
-            name,
-            "String"
-                | "CharSequence"
-                | "Comparable"
-                | "Number"
-                | "Throwable"
-                | "Enum"
-                | "Cloneable"
-        )
+    // The mapped classes (`kotlin/Any`, `kotlin/Annotation`, `kotlin/String`, `kotlin/collections/List`, ...)
+    // have one table, in the front end: `kt_front::types::kotlin_to_java`.
+    if let Some(java) =
+        kt_front::types::kotlin_to_java(&kt_front::session::class_id_of_internal_name(internal))
     {
-        return format!("java/lang/{name}");
+        return java.to_owned();
     }
     if let Some(arity) = internal.strip_prefix("kotlin/Function")
         && arity.parse::<u32>().is_ok()
     {
         return format!("kotlin/jvm/functions/Function{arity}");
     }
-    match internal {
-        "kotlin/Any" => "java/lang/Object",
-        // Kotlin: core/compiler.common.jvm/src/org/jetbrains/kotlin/builtins/jvm/JavaToKotlinClassMap.kt:init
-        "kotlin/concurrent/atomics/AtomicInt" => "java/util/concurrent/atomic/AtomicInteger",
-        "kotlin/concurrent/atomics/AtomicLong" => "java/util/concurrent/atomic/AtomicLong",
-        "kotlin/concurrent/atomics/AtomicBoolean" => "java/util/concurrent/atomic/AtomicBoolean",
-        "kotlin/concurrent/atomics/AtomicReference" => {
-            "java/util/concurrent/atomic/AtomicReference"
-        }
-        "kotlin/concurrent/atomics/AtomicIntArray" => {
-            "java/util/concurrent/atomic/AtomicIntegerArray"
-        }
-        "kotlin/concurrent/atomics/AtomicLongArray" => {
-            "java/util/concurrent/atomic/AtomicLongArray"
-        }
-        "kotlin/concurrent/atomics/AtomicArray" => {
-            "java/util/concurrent/atomic/AtomicReferenceArray"
-        }
-        "kotlin/collections/List" | "kotlin/collections/MutableList" => "java/util/List",
-        "kotlin/collections/Collection" | "kotlin/collections/MutableCollection" => {
-            "java/util/Collection"
-        }
-        "kotlin/collections/Set" | "kotlin/collections/MutableSet" => "java/util/Set",
-        "kotlin/collections/Map" | "kotlin/collections/MutableMap" => "java/util/Map",
-        "kotlin/collections/Map$Entry" | "kotlin/collections/MutableMap$MutableEntry" => {
-            "java/util/Map$Entry"
-        }
-        "kotlin/collections/Iterable" | "kotlin/collections/MutableIterable" => {
-            "java/lang/Iterable"
-        }
-        "kotlin/collections/Iterator" | "kotlin/collections/MutableIterator" => {
-            "java/util/Iterator"
-        }
-        "kotlin/collections/ListIterator" | "kotlin/collections/MutableListIterator" => {
-            "java/util/ListIterator"
-        }
-        other => other,
-    }
-    .to_owned()
+    internal.to_owned()
 }
 
 /// The operands of a chain of `String.plus` calls, in order: a nested `plus` is one builder, as
