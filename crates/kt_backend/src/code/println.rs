@@ -147,18 +147,18 @@ pub(super) fn call_member_extension<'a>(
 pub(crate) fn unsigned_operation(expr: &Expr<'_>) -> bool {
     matches!(expr, Expr::Call { function, dispatch: Some(receiver), .. }
         if function.flags.inline
-            && matches!(function.name.as_str(), "plus" | "minus" | "times")
+            && matches!(function.name.as_str(), "plus" | "minus" | "times" | "xor" | "and" | "or" | "shl" | "shr" | "inv" | "toUInt" | "toULong" | "toUByte" | "toUShort")
             && matches!(receiver.ty(), Type::Class { id, nullable: false, .. }
-                if matches!(id.internal_name().as_str(), "kotlin/UInt" | "kotlin/ULong")))
+                if matches!(id.internal_name().as_str(), "kotlin/UInt" | "kotlin/ULong" | "kotlin/UByte" | "kotlin/UShort")))
 }
 
-/// A division or remainder of an unsigned class: its expansion is the JDK's static method, with no marker, so
+/// A division, remainder or comparison of an unsigned class: its expansion is the JDK's static method, with no marker, so
 /// kotlinc leaves its value on the stack for `println` and writes no temporary (derived from kotlinc output,
 /// probes `ud` and `ul3`: `iload_0; iconst_2; invokestatic Integer.divideUnsigned; box-impl; getstatic; swap`).
 pub(crate) fn unsigned_division(expr: &Expr<'_>) -> bool {
     matches!(expr, Expr::Call { function, dispatch: Some(receiver), .. }
         if function.flags.inline
-            && matches!(function.name.as_str(), "div" | "rem")
+            && matches!(function.name.as_str(), "div" | "rem" | "compareTo")
             && matches!(receiver.ty(), Type::Class { id, nullable: false, .. }
                 if matches!(id.internal_name().as_str(), "kotlin/UInt" | "kotlin/ULong")))
 }
@@ -204,6 +204,335 @@ pub(super) fn platform_value_check(code: &mut Code<'_>, receiver: &Expr<'_>) -> 
     Ok(())
 }
 
+/// A value read from locals and members only, with no constant in it (`ch.code.toUInt()` of a local `ch`).
+fn constant_free(expr: &Expr<'_>) -> bool {
+    let optional = |expr: &Option<Box<Expr<'_>>>| expr.as_deref().is_none_or(constant_free);
+    match expr {
+        Expr::GetLocal { .. } => true,
+        Expr::GetProperty {
+            dispatch,
+            extension,
+            safe: false,
+            ..
+        } => optional(dispatch) && optional(extension),
+        Expr::Call {
+            dispatch,
+            extension,
+            args,
+            safe: false,
+            ..
+        } => {
+            optional(dispatch)
+                && optional(extension)
+                && args.iter().all(
+                    |argument| matches!(argument, Argument::Value(value) if constant_free(value)),
+                )
+        }
+        _ => false,
+    }
+}
+
+/// The `constructor-impl` of an unsigned class, which takes and returns the underlying value.
+fn construct_unsigned(code: &mut Code<'_>, class_name: &str, underlying: &str) {
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        class_name.to_owned(),
+        "constructor-impl".to_owned(),
+        format!("({underlying}){underlying}"),
+        false,
+    ));
+}
+
+/// How kotlinc expands an inline member of `UInt` or `ULong`, see `unsigned_member`.
+#[derive(Clone, Copy)]
+enum UnsignedShape {
+    /// The operation on the two underlying values (or on the value and an `Int` count), then `constructor-impl`.
+    Operation(i32),
+    /// The JDK's unsigned division or remainder of the underlying values: the value itself, no `constructor-impl`.
+    Division(&'static str),
+    /// The JDK's unsigned compare of the underlying values: an `Int`.
+    Compare,
+    /// `inv`: `xor` with -1, then `constructor-impl`.
+    Invert(i32),
+    /// `toUInt` of `UInt` and `toULong` of `ULong`: the value itself.
+    Identity,
+    /// A conversion to another unsigned class: the `steps` on the value, the `mask` (`and 4294967295`) when set,
+    /// then the `constructor-impl` of `target`, which takes and returns `result`.
+    Convert {
+        steps: &'static [i32],
+        mask: bool,
+        target: &'static str,
+        result: &'static str,
+    },
+}
+
+/// An inline member of `UInt` or `ULong` expanded in place, as kotlinc writes it: the body on the underlying value
+/// (`I` or `J`), then the class's `constructor-impl` (`plus`: `iload; iconst_2; imul; invokestatic
+/// UInt.constructor-impl(I)I`, probe `u1`). Derived from kotlinc output for each member (probes `p1` and `p2`):
+/// `xor`, `and`, `or` are `ixor`, `iand`, `ior`; `inv` is `xor` with -1; `shl` and `shr` are `ishl` and `iushr`
+/// of an `Int` count; `compareTo` is `Integer.compareUnsigned`; `rem` is `Integer.remainderUnsigned`; `toULong`
+/// of `UInt` is `i2l; ldc2_w 4294967295; land`; `toUByte` and `toUShort` are `i2b` and `i2s` (`l2i` first for a
+/// `ULong`); `toUInt` of `UInt` and `toULong` of `ULong` are the value itself. The operands are a local or a
+/// constant: any other operand is stored in a temporary by kotlinc (probe `u5`) and is refused (row 15u36c).
+/// Returns `None` for a member that is not expanded here.
+fn unsigned_member<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    receiver: &Expr<'a>,
+    function: &FunctionSymbol<'a>,
+    args: &[Argument<'a>],
+    call_line: u32,
+    class_name: &str,
+) -> Result<Option<String>, String> {
+    let long = class_name == "kotlin/ULong";
+    // A `UByte` or `UShort` is its byte or short: its operation is an `Int` one, narrowed back (`i2b`, `i2s`).
+    let (underlying, narrow) = match class_name {
+        "kotlin/ULong" => ("J", None),
+        "kotlin/UByte" => ("B", Some(op::I2B)),
+        "kotlin/UShort" => ("S", Some(op::I2S)),
+        _ => ("I", None),
+    };
+    let pick = |int_op: i32, long_op: i32| if long { long_op } else { int_op };
+    let name = function.name.as_str();
+    let parameter = match function.params.as_slice() {
+        [parameter] => Some(&parameter.ty),
+        _ => None,
+    };
+    let of_class = parameter
+        .is_some_and(|ty| matches!(ty, Type::Class { id, .. } if id.internal_name() == class_name));
+    let of_int = parameter.is_some_and(|ty| descriptor(ty).is_ok_and(|found| found == "I"));
+    let operand = args.len() == 1 && of_class;
+    let count = args.len() == 1 && of_int;
+    let is_uint = class_name == "kotlin/UInt";
+    let is_ulong = class_name == "kotlin/ULong";
+    let shape = match (name, args.len()) {
+        ("plus", _) if operand => UnsignedShape::Operation(pick(op::IADD, op::LADD)),
+        ("minus", _) if operand => UnsignedShape::Operation(pick(op::ISUB, op::LSUB)),
+        ("times", _) if operand => UnsignedShape::Operation(pick(op::IMUL, op::LMUL)),
+        ("xor", _) if operand => UnsignedShape::Operation(pick(op::IXOR, op::LXOR)),
+        ("and", _) if operand => UnsignedShape::Operation(pick(op::IAND, op::LAND)),
+        ("or", _) if operand => UnsignedShape::Operation(pick(op::IOR, op::LOR)),
+        ("div", _) if operand => UnsignedShape::Division("divideUnsigned"),
+        ("rem", _) if operand => UnsignedShape::Division("remainderUnsigned"),
+        ("compareTo", _) if operand => UnsignedShape::Compare,
+        ("shl", _) if count => UnsignedShape::Operation(pick(op::ISHL, op::LSHL)),
+        ("shr", _) if count => UnsignedShape::Operation(pick(op::IUSHR, op::LUSHR)),
+        ("inv", 0) => UnsignedShape::Invert(pick(op::IXOR, op::LXOR)),
+        ("toUInt", 0) if is_uint => UnsignedShape::Identity,
+        ("toULong", 0) if is_ulong => UnsignedShape::Identity,
+        ("toUByte", 0) if class_name == "kotlin/UByte" => UnsignedShape::Identity,
+        ("toUShort", 0) if class_name == "kotlin/UShort" => UnsignedShape::Identity,
+        ("toULong", 0) if is_uint => UnsignedShape::Convert {
+            steps: &[op::I2L],
+            mask: true,
+            target: "kotlin/ULong",
+            result: "J",
+        },
+        ("toUByte", 0) if is_uint => UnsignedShape::Convert {
+            steps: &[op::I2B],
+            mask: false,
+            target: "kotlin/UByte",
+            result: "B",
+        },
+        ("toUShort", 0) if is_uint => UnsignedShape::Convert {
+            steps: &[op::I2S],
+            mask: false,
+            target: "kotlin/UShort",
+            result: "S",
+        },
+        ("toUInt", 0) if is_ulong => UnsignedShape::Convert {
+            steps: &[op::L2I],
+            mask: false,
+            target: "kotlin/UInt",
+            result: "I",
+        },
+        ("toUByte", 0) if is_ulong => UnsignedShape::Convert {
+            steps: &[op::L2I, op::I2B],
+            mask: false,
+            target: "kotlin/UByte",
+            result: "B",
+        },
+        ("toUShort", 0) if is_ulong => UnsignedShape::Convert {
+            steps: &[op::L2I, op::I2S],
+            mask: false,
+            target: "kotlin/UShort",
+            result: "S",
+        },
+        _ => return Ok(None),
+    };
+    let argument = match args.first() {
+        None => None,
+        Some(Argument::Value(argument)) => Some(argument),
+        Some(_) => {
+            return Err(format!(
+                "{}: an argument of an inline member of the unsigned class {class_name} is not a value (row 15u36c)",
+                function.name
+            ));
+        }
+    };
+    // The receiver is a local or a constant. The argument is one of those too, or a computed value with no constant in
+    // it (`h xor ch.code.toUInt()`: `iload; <argument>; ixor`, probe `p3`); a constant inside a computed argument is
+    // stored in a temporary by kotlinc (`val k = u xor (v + 1u)`, probe `p6`), which is not written yet.
+    let simple = |expr: &Expr<'_>| matches!(expr, Expr::GetLocal { .. } | Expr::Const { .. });
+    if !simple(receiver)
+        || argument.is_some_and(|argument| !(simple(argument) || constant_free(argument)))
+    {
+        return Err(format!(
+            "{}: an operand of an inline member of the unsigned class {class_name} that is not a local or a constant is not expanded yet (row 15u36c)",
+            function.name
+        ));
+    }
+    // kotlinc stores a constant operand of a stored value in a temporary (`val c = u * 2u`, probe `sa`).
+    if code.store_value
+        && [Some(receiver), argument]
+            .into_iter()
+            .flatten()
+            .any(|operand| matches!(operand, Expr::Const { .. }))
+    {
+        return Err(format!(
+            "{}: a constant operand of an inline member of the unsigned class {class_name} in a stored value is not expanded yet (row 15u36c)",
+            function.name
+        ));
+    }
+    let start = code.insn_count();
+    let pushed = expression(code, facades, receiver)?;
+    // A constant argument (`u * 2u`) moves the statement's line entry, which the receiver's first instruction
+    // has, to the expansion's own line after the receiver (derived from kotlinc output, probe `u1`). A local
+    // argument (`u + v`) keeps the statement's line where it is. A division writes no such line (probe `ud`).
+    if !matches!(shape, UnsignedShape::Division(_) | UnsignedShape::Compare)
+        && matches!(argument, Some(Expr::Const { .. }))
+    {
+        if let Some(&(label, _)) = code.lines.last() {
+            let at = code
+                .insns()
+                .iter()
+                .rposition(|insn| matches!(insn, Insn::Label(found) if *found == label));
+            if at.is_some_and(|at| {
+                at < start
+                    && code.insns()[at..start]
+                        .iter()
+                        .all(|insn| matches!(insn, Insn::Label(_)))
+            }) {
+                code.lines.pop();
+            }
+        }
+        if call_line != 0 {
+            let mapped = code.map_line(call_line);
+            code.line_mark(mapped);
+        }
+    }
+    if pushed.starts_with('L') {
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            class_name.to_owned(),
+            "unbox-impl".to_owned(),
+            format!("(){underlying}"),
+            false,
+        ));
+    }
+    if let Some(argument) = argument {
+        // The argument is the underlying value, unboxed when it is a boxed `UInt`; an `Int` count is not boxed.
+        let pushed = expression(code, facades, argument)?;
+        if pushed.starts_with('L') {
+            code.insn(Insn::Method(
+                op::INVOKEVIRTUAL,
+                class_name.to_owned(),
+                "unbox-impl".to_owned(),
+                format!("(){underlying}"),
+                false,
+            ));
+        }
+    }
+    let result = match shape {
+        UnsignedShape::Operation(operation) => {
+            code.op(operation);
+            if let Some(narrow) = narrow {
+                code.op(narrow);
+            }
+            construct_unsigned(code, class_name, underlying);
+            underlying.to_owned()
+        }
+        UnsignedShape::Division(method) => {
+            let owner = if long {
+                "java/lang/Long"
+            } else {
+                "java/lang/Integer"
+            };
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                owner.to_owned(),
+                method.to_owned(),
+                format!("({underlying}{underlying}){underlying}"),
+                false,
+            ));
+            underlying.to_owned()
+        }
+        UnsignedShape::Compare => {
+            let owner = if long {
+                "java/lang/Long"
+            } else {
+                "java/lang/Integer"
+            };
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                owner.to_owned(),
+                "compareUnsigned".to_owned(),
+                format!("({underlying}{underlying})I"),
+                false,
+            ));
+            "I".to_owned()
+        }
+        UnsignedShape::Invert(operation) => {
+            let minus_one = if long {
+                kt_asm::symbols::Constant::Long(-1)
+            } else {
+                kt_asm::symbols::Constant::Int(-1)
+            };
+            super::template::push_constant(code, &minus_one, underlying);
+            code.op(operation);
+            if let Some(narrow) = narrow {
+                code.op(narrow);
+            }
+            construct_unsigned(code, class_name, underlying);
+            underlying.to_owned()
+        }
+        UnsignedShape::Identity => underlying.to_owned(),
+        UnsignedShape::Convert {
+            steps,
+            mask,
+            target,
+            result,
+        } => {
+            for step in steps {
+                code.op(*step);
+            }
+            if mask {
+                super::template::push_constant(
+                    code,
+                    &kt_asm::symbols::Constant::Long(0xffff_ffff),
+                    "J",
+                );
+                code.op(op::LAND);
+            }
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                target.to_owned(),
+                "constructor-impl".to_owned(),
+                format!("({result}){result}"),
+                false,
+            ));
+            result.to_owned()
+        }
+    };
+    // The expansion resets the last line, so its return writes the line again (`Char.code`, probe `u3`); the
+    // value itself (`toUInt` of `UInt`, probe `p1`) is the same, its return writes the line again. A comparison is
+    // the JDK's static call, which resets no line (probe `p1`: no entry at `println(u.compareTo(v))`'s `getstatic`).
+    if !matches!(shape, UnsignedShape::Compare) {
+        code.line_reset_at = Some(code.line_count());
+    }
+    Ok(Some(result))
+}
+
 pub(super) fn call_value_member<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -219,137 +548,24 @@ pub(super) fn call_value_member<'a>(
         ));
     };
     let class_name = class.internal_name();
-    // `UInt.plus`, `minus` and `times` (and `ULong`'s, over `long`) are `@InlineOnly`: kotlinc expands the body,
-    // which is the int operation on the two underlying values, then `constructor-impl` of the result (derived from
-    // kotlinc output, probes `u1`: `iload; iconst_2; imul; invokestatic UInt.constructor-impl(I)I`, and `ul1`:
-    // `lload; ldc2_w 2; lmul; invokestatic ULong.constructor-impl(J)J`). The other inline members of the unsigned
-    // classes are not expanded yet: their static method is private (sweep `z35`; row 15u36c).
+    // `UInt` and `ULong` members are expanded on the underlying value (`unsigned_member`): the static methods of
+    // their inline members are private, so a call of one is an IllegalAccessError at run time.
     if function.flags.inline
-        && matches!(class_name.as_str(), "kotlin/UInt" | "kotlin/ULong")
         && matches!(
-            function.name.as_str(),
-            "plus" | "minus" | "times" | "div" | "rem"
+            class_name.as_str(),
+            "kotlin/UInt" | "kotlin/ULong" | "kotlin/UByte" | "kotlin/UShort"
         )
-        && let [parameter] = function.params.as_slice()
-        && matches!(&parameter.ty, Type::Class { id, .. } if id.internal_name() == class_name)
-        && args.len() == 1
+        && let Some(result) = unsigned_member(
+            code,
+            facades,
+            receiver,
+            function,
+            args,
+            call_line,
+            &class_name,
+        )?
     {
-        let underlying = if class_name == "kotlin/ULong" {
-            "J"
-        } else {
-            "I"
-        };
-        // `div` and `rem` are the unsigned division of the JDK (derived from kotlinc output, probes `ud` and `ul3`:
-        // `iload; iconst_2; invokestatic Integer.divideUnsigned(II)I`, with no `constructor-impl` after it).
-        let division = match function.name.as_str() {
-            "div" => Some("divideUnsigned"),
-            "rem" => Some("remainderUnsigned"),
-            _ => None,
-        };
-        let operation = match (underlying, function.name.as_str()) {
-            ("J", "plus") => op::LADD,
-            ("J", "minus") => op::LSUB,
-            ("J", "times") => op::LMUL,
-            ("I", "plus") => op::IADD,
-            ("I", "minus") => op::ISUB,
-            ("I", "times") => op::IMUL,
-            _ => 0,
-        };
-        // Only a local or a constant on each side is inlined here: kotlinc stores any other operand in a temporary
-        // of the expansion (probe `u5`: `(u - v) * 3u` stores both), which is not written yet (row 15u36c).
-        let simple = |expr: &Expr<'_>| matches!(expr, Expr::GetLocal { .. } | Expr::Const { .. });
-        let Argument::Value(argument) = args.first().unwrap_or(&Argument::Default) else {
-            return Err(format!(
-                "{}: an argument of an inline member of the unsigned class {class_name} is not a value (row 15u36c)",
-                function.name
-            ));
-        };
-        if !simple(receiver) || !simple(argument) {
-            return Err(format!(
-                "{}: an operand of an inline member of the unsigned class {class_name} that is not a local or a constant is not expanded yet (row 15u36c)",
-                function.name
-            ));
-        }
-        // kotlinc stores a constant operand of a stored value in a temporary (`val c = u * 2u`, probe `sa`).
-        if code.store_value
-            && (matches!(receiver, Expr::Const { .. }) || matches!(argument, Expr::Const { .. }))
-        {
-            return Err(format!(
-                "{}: a constant operand of an inline member of the unsigned class {class_name} in a stored value is not expanded yet (row 15u36c)",
-                function.name
-            ));
-        }
-        let start = code.insn_count();
-        let pushed = expression(code, facades, receiver)?;
-        // A constant argument (`u * 2u`) moves the statement's line entry, which the receiver's first instruction
-        // has, to the expansion's own line after the receiver (derived from kotlinc output, probe `u1`). A local
-        // argument (`u + v`) keeps the statement's line where it is. A division writes no such line (probe `ud`).
-        if division.is_none() && matches!(args.first(), Some(Argument::Value(Expr::Const { .. }))) {
-            if let Some(&(label, _)) = code.lines.last() {
-                let at = code
-                    .insns()
-                    .iter()
-                    .rposition(|insn| matches!(insn, Insn::Label(found) if *found == label));
-                if at.is_some_and(|at| {
-                    at < start
-                        && code.insns()[at..start]
-                            .iter()
-                            .all(|insn| matches!(insn, Insn::Label(_)))
-                }) {
-                    code.lines.pop();
-                }
-            }
-            if call_line != 0 {
-                let mapped = code.map_line(call_line);
-                code.line_mark(mapped);
-            }
-        }
-        if pushed.starts_with('L') {
-            code.insn(Insn::Method(
-                op::INVOKEVIRTUAL,
-                class_name.clone(),
-                "unbox-impl".to_owned(),
-                format!("(){underlying}"),
-                false,
-            ));
-        }
-        // The argument is the underlying value, unboxed when it is a boxed `UInt`.
-        let pushed = expression(code, facades, argument)?;
-        if pushed.starts_with('L') {
-            code.insn(Insn::Method(
-                op::INVOKEVIRTUAL,
-                class_name.clone(),
-                "unbox-impl".to_owned(),
-                format!("(){underlying}"),
-                false,
-            ));
-        }
-        if let Some(method) = division {
-            let owner = if underlying == "J" {
-                "java/lang/Long"
-            } else {
-                "java/lang/Integer"
-            };
-            code.insn(Insn::Method(
-                op::INVOKESTATIC,
-                owner.to_owned(),
-                method.to_owned(),
-                format!("({underlying}{underlying}){underlying}"),
-                false,
-            ));
-        } else {
-            code.op(operation);
-            code.insn(Insn::Method(
-                op::INVOKESTATIC,
-                class_name.clone(),
-                "constructor-impl".to_owned(),
-                format!("({underlying}){underlying}"),
-                false,
-            ));
-        }
-        // The expansion resets the last line, so its return writes the line again (`Char.code`, probe `u3`).
-        code.line_reset_at = Some(code.line_count());
-        return Ok(underlying.to_owned());
+        return Ok(result);
     }
     if function.flags.inline
         && matches!(

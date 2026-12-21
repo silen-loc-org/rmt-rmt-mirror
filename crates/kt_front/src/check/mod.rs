@@ -512,6 +512,8 @@ pub struct LocalClassCaptures<'a> {
     pub function: Option<Rc<FunctionSymbol<'a>>>,
     /// The lambda that declares the class (`Checker.lambda_id`), `0` for the function's body.
     pub lambda_id: u32,
+    /// Whether the class takes locals only for its superclass (its captures end with the superclass's, row 15h258b).
+    pub super_captured: bool,
 }
 
 /// What checking the module found, per file.
@@ -1230,11 +1232,19 @@ impl<'s, 'a> Checker<'s, 'a> {
             (Some(current), Some(declared)) => Rc::ptr_eq(current, declared),
             _ => false,
         };
-        // Constructed in the lambda that declares it (row 15u37d4e1a, derived from kotlinc output, probe `l1`), or
-        // in the function's body; not in another lambda, nor in a member of an anonymous object.
-        if known.lambda_id != self.lambda_id || !same_function {
+        // Constructed in the function's body or in a lambda of it (an inline `map { Square(it) }` is copied into the
+        // body; a non-inline lambda takes the locals as its captures, since the call reads them), not in a member of
+        // an anonymous object (row 15u37d3b). A class with a superclass's captures is not constructed in the body
+        // directly: kotlinc orders its constructor's parameters by the call's place, which is not lowered (row 15h258b).
+        if !same_function {
             return Err(format!(
-                "{}: a local class that captures a local is constructed only in the body of its function or of the lambda that declares it, not in another lambda or a class (row 15u37d3b)",
+                "{}: a local class that captures a local is constructed only in the body of its function or of a lambda of it, not in a class (row 15u37d3b)",
+                id.internal_name()
+            ));
+        }
+        if known.super_captured && self.lambda_id == 0 {
+            return Err(format!(
+                "{}: a local class whose superclass captures a local, constructed in the function's body, is not lowered yet (row 15h258b1)",
                 id.internal_name()
             ));
         }
@@ -1607,8 +1617,17 @@ impl<'s, 'a> Checker<'s, 'a> {
         self.tower = saved_tower;
         self.context = saved_context;
         // A local class's captures: the function's locals that its members read (row 15u37d3).
+        // A local superclass's captures are passed by the superclass call, so the class takes them too, after its
+        // own (row 15h258b, derived from kotlinc output: probes `p3`, `p4`, `q1`, `r2`, `p5`).
+        let super_captures: Vec<Capture> = class
+            .supertypes
+            .iter()
+            .filter_map(|supertype| supertype.class_id())
+            .filter_map(|super_id| self.local_class_captures.get(super_id))
+            .flat_map(|known| known.captures.clone())
+            .collect();
         let captures = if self.session.module.local_simple_names.contains_key(id) {
-            self.local_class_captures_of(id, &checked_functions)?
+            self.local_class_captures_of(id, &checked_functions, super_captures)?
         } else {
             Vec::new()
         };
@@ -1697,6 +1716,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         &mut self,
         id: &ClassId,
         functions: &[CheckedFunction<'a>],
+        super_captures: Vec<Capture>,
     ) -> Result<Vec<(Capture, bool)>, String> {
         let bodies: Vec<&Body<'a>> = functions.iter().map(|f| &f.body).collect();
         let captures = Captures::of_members(
@@ -1722,12 +1742,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                         .locals
                         .get(*local as usize)
                         .is_some_and(|l| l.kind == LocalKind::Var);
-                    if *shared || var {
-                        return Err(format!(
-                            "{}: a `var` captured by a local class is kept in a `Ref` cell, not lowered yet (row 15u37d3c)",
-                            id.internal_name()
-                        ));
-                    }
+                    // A `var` is a `Ref` cell that the class takes (row 15u37d3c, probe `p3`); the body marks it shared.
+                    let _ = (shared, var);
                 }
                 _ => {
                     return Err(format!(
@@ -1743,17 +1759,44 @@ impl<'s, 'a> Checker<'s, 'a> {
                 id.internal_name()
             ));
         }
+        // The superclass's captures that the members do not read are taken without a field (kotlinc's constructor
+        // parameters `$base` only for `f`, probe `p5`: `(bumps, base, m)` with no `$base` field).
+        let has_super_captures = !super_captures.is_empty();
+        let own_count = captures.len();
+        let mut all = captures;
+        for capture in super_captures {
+            let Capture::Local { id: local, .. } = &capture else {
+                return Err(format!(
+                    "{}: a local class whose superclass captures a `this` is not lowered yet (row 15h258b)",
+                    id.internal_name()
+                ));
+            };
+            let local = *local;
+            if !all
+                .iter()
+                .any(|known| matches!(known, Capture::Local { id: other, .. } if *other == local))
+            {
+                all.push(capture);
+            }
+        }
+        // Constructed in the body, kotlinc puts the superclass's captures first (probes `p3`, `p14`), so the call
+        // site decides the order: a class with them is refused in the body (`local_class_captured`).
+        let super_captured = has_super_captures;
         self.local_class_captures.insert(
             id.clone(),
             LocalClassCaptures {
-                captures: captures.clone(),
+                captures: all.clone(),
                 function: self.enclosing.clone(),
                 lambda_id: self.lambda_id,
+                super_captured,
             },
         );
-        Ok(captures
+        // A superclass's capture that the members do not read is a constructor parameter with no field (probe `q3`:
+        // `Square(Ref, int, int)` passes `base` to `Shape.<init>` and stores nothing for it).
+        Ok(all
             .into_iter()
-            .map(|capture| (capture, true))
+            .enumerate()
+            .map(|(index, capture)| (capture, index < own_count))
             .collect())
     }
 

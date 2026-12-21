@@ -1864,6 +1864,9 @@ pub fn class<'a>(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    // A local class whose superclass is another local class of its function: the superclass is a plain local
+    // name in the metadata (`P2Kt$g$O`, derived from kotlinc output, probe `p2`; row 15h258b).
+    let superclass_local = facades.local_superclass(&name).is_some();
     let super_name_metadata = superclass.unwrap_or_else(|| "kotlin/Any".to_owned());
     let superclass_arguments = match superclass_type {
         Some(ty) => code::type_argument_refs(&outer_scope, &class_scope, ty)?,
@@ -2103,7 +2106,7 @@ pub fn class<'a>(
         superclass_outer
             .as_ref()
             .map(|(outer, arguments)| (outer.as_str(), arguments.as_slice())),
-        false,
+        superclass_local,
         &interface_metadata,
         interfaces_before_superclass,
         Some(&ConstructorSignature {

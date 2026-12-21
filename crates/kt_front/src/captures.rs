@@ -853,7 +853,11 @@ impl<'a> SharedWrites<'_, 'a> {
             // The captured locals of a local class's constructor call are reads of the locals (row 15u37d4d1d:
             // the superclass call of an anonymous object passes them, so the object captures them too).
             Expr::New { args, captured, .. } => {
+                // A local class takes a local by its closure: a `var` it takes is a shared cell (row 15u37d3c).
                 for value in captured {
+                    if let Expr::GetLocal { id, .. } = value {
+                        self.captured.insert(*id);
+                    }
                     self.expr(value);
                 }
                 for argument in args {

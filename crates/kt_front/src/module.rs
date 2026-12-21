@@ -545,26 +545,59 @@ impl<'a> SourceModule<'a> {
             block_classes(&site.lambda.body, &mut found);
             classes.extend(found.into_iter().map(|class| (site.key.clone(), class)));
         }
-        // A supertype that is another local class of the function is not lowered: its superclass would be
-        // written as `Object` (probe `open2`), so such a class stays refused (row 15u37d4d1).
+        // A supertype that is another local class of the function is lowered only when that class is lowered
+        // too, in the same body (same key): a superclass that is not registered would be written as `Object`
+        // (probe `open2`). Such a class stays refused (row 15u37d4d1b, row 15h258b).
         let local_names: HashSet<&str> =
             classes.iter().map(|(_, class)| class_name(class)).collect();
-        let mut names: HashSet<String> = HashSet::new();
-        for (key, class) in classes {
-            let simple = class_name(class);
-            let extends_local = class.supertypes.iter().any(|supertype| {
-                matches!(&supertype.ty, TypeRef::Named { parts, .. }
-                    if parts.last().is_some_and(|part| local_names.contains(part.name.as_str())))
-            });
-            if extends_local {
-                continue;
+        let mut lowered: Vec<bool> = classes
+            .iter()
+            .map(|(_, class)| plain_local_class(class))
+            .collect();
+        loop {
+            let mut changed = false;
+            for index in 0..classes.len() {
+                if !lowered[index] {
+                    continue;
+                }
+                let (key, class) = &classes[index];
+                let supertypes_lowered = class.supertypes.iter().all(|supertype| {
+                    let TypeRef::Named { parts, .. } = &supertype.ty else {
+                        return true;
+                    };
+                    let Some(part) = parts.last() else {
+                        return true;
+                    };
+                    if !local_names.contains(part.name.as_str()) {
+                        return true;
+                    }
+                    classes
+                        .iter()
+                        .enumerate()
+                        .any(|(other, (other_key, other_class))| {
+                            lowered[other]
+                                && other_key == key
+                                && class_name(other_class) == part.name
+                        })
+                });
+                if !supertypes_lowered {
+                    lowered[index] = false;
+                    changed = true;
+                }
             }
+            if !changed {
+                break;
+            }
+        }
+        let mut names: HashSet<String> = HashSet::new();
+        for (index, (key, class)) in classes.into_iter().enumerate() {
+            let simple = class_name(class);
             let relative = if key.is_empty() {
                 format!("{scope}${function_name}.{simple}")
             } else {
                 format!("{scope}${function_name}${key}.{simple}")
             };
-            if !plain_local_class(class) || !names.insert(relative.clone()) {
+            if !lowered[index] || !names.insert(relative.clone()) {
                 continue;
             }
             let id = ClassId::new(package.clone(), relative);
@@ -585,6 +618,32 @@ impl<'a> SourceModule<'a> {
             }
             self.add_class(file, class, id, None);
         }
+    }
+
+    /// The local classes declared in the same function body as a local class, by id, in name order (the
+    /// classes of one function share its owner prefix, `P2Kt$g.O` and `P2Kt$g.S`). A local class's
+    /// header names them, so a supertype that is another local class resolves (row 15h258b).
+    pub fn local_siblings(&self, id: &ClassId) -> Vec<ClassId> {
+        if !self.local_simple_names.contains_key(id) {
+            return Vec::new();
+        }
+        let Some((owner, _)) = id.relative.rsplit_once('.') else {
+            return Vec::new();
+        };
+        let mut siblings: Vec<ClassId> = self
+            .local_classes
+            .values()
+            .filter(|sibling| {
+                sibling.package == id.package
+                    && sibling
+                        .relative
+                        .rsplit_once('.')
+                        .is_some_and(|(prefix, _)| prefix == owner)
+            })
+            .cloned()
+            .collect();
+        siblings.sort_by(|a, b| a.relative.cmp(&b.relative));
+        siblings
     }
 
     /// The ids of the local classes declared directly in a function's block body.

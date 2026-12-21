@@ -362,6 +362,11 @@ pub(super) fn set_local<'a>(
     // the branches (`cur = if (n < 2) n + 1` / `else n + 2`: `line 4` at the `istore`). A declaration (`val x = if ..`)
     // is not (derived from kotlinc output, rows 15u39r, probes `r2`, `s4`, `s5`).
     mark_store_line(code, value, line);
+    // The expansion of an unsigned operation resets the last line, which the store of its value writes again
+    // (`h = h xor v`: `line 59` at the `istore`, derived from kotlinc output, probe `p3`).
+    if super::println::unsigned_operation(value) && code.line_reset_at == Some(code.line_count()) {
+        code.line_again(line);
+    }
     code.store(&descriptor, slot);
     Ok(())
 }

@@ -1752,7 +1752,11 @@ pub(super) fn inline_lambda_body<'a>(
                     // A body whose last statement is an inline call without lambdas (`it[k] = v`, the inline
                     // `set`) resets kotlinc's mark, so the lambda's end `nop` is written on its line too
                     // (derived from kotlinc output, probes `p1` `b`, `c`, `g` and fixture `also15u48ba`).
+                    // A body that ends in a loop has its end `nop` already (the loop's own mark), so it writes none
+                    // more: `run { for .. }` as a statement is `nop; nop; return` (derived from kotlinc output, probe
+                    // `lp2`, fixture `loopused15u35f3`; `apply { while .. }`, fixture `loopapply15u35f`, is the same shape).
                     if let Some(end_line) = lambda_end
+                        && !loop_tail
                         && (Some(end_line) != call_line
                             || (lambda_inline_call_value_end(lambda).is_some()
                                 && matches!(following.first(), Some(Insn::Op(op::POP)))
@@ -1828,14 +1832,6 @@ pub(super) fn inline_lambda_body<'a>(
             && is_unit_result(lambda)
             && matches!(following.first(), Some(Insn::Op(op::ARETURN)));
         let popped = popped || discarded_unit;
-        // Only a lambda with a receiver whose value is popped is measured (`buildString { for .. }`, `apply { while .. }`);
-        // `run { for .. }` as a statement and a returned value are not (probes `p6`, `p7`): refused.
-        if loop_tail && (!popped || lambda.receiver.is_none()) {
-            return Err(
-                "a lambda whose last statement is a loop, and whose value is used, is not lowered yet (rows 15u35f2, 15u35f3)"
-                    .to_owned(),
-            );
-        }
         leaves_value = !popped;
         // The body's locals end where the `Unit` value is pushed (`use { it.mark(1) }`), before it.
         if !discarded_unit {

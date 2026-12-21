@@ -1560,6 +1560,50 @@ pub(super) fn remove_redundant_nops(
         .collect()
 }
 
+/// The descriptor of a captured value of a local class's constructor call: the `Ref` cell of a shared local
+/// (row 15u37d3c), else the value's descriptor.
+fn captured_value_descriptor(code: &Code<'_>, value: &Expr<'_>) -> Result<String, String> {
+    match value {
+        Expr::GetLocal { id, ty, .. } if code.shared_locals.contains(id) => {
+            captured_descriptor(ty, true)
+        }
+        _ => descriptor(&value.ty()),
+    }
+}
+
+/// Pushes a captured value of a local class's constructor call and returns its descriptor. A shared local is
+/// passed as its `Ref` cell, not its value: loaded from its slot, or from its captured field (row 15u37d3c).
+pub(crate) fn push_captured_value<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    value: &Expr<'a>,
+) -> Result<String, String> {
+    // A captured local of a constructor is read from its parameter slot (`captured_slots`), not its id's slot.
+    if let Expr::GetLocal { id, .. } = value
+        && let Some((slot, descriptor)) = code.captured_slots.get(id).cloned()
+    {
+        code.load(&descriptor, slot);
+        return Ok(descriptor);
+    }
+    if let Expr::GetLocal { id, ty, .. } = value
+        && code.shared_locals.contains(id)
+    {
+        if let Some(cell) = array_constructor::load_captured_cell(code, *id)? {
+            return Ok(cell);
+        }
+        let (slot, _) = code
+            .slots
+            .get(id)
+            .cloned()
+            .ok_or_else(|| "a shared local passed to a local class has no slot".to_owned())?;
+        let cell = captured_descriptor(ty, true)?;
+        code.load(&cell, slot);
+        return Ok(cell);
+    }
+    expression(code, facades, value)?;
+    descriptor(&value.ty())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn new_instance<'a>(
     code: &mut Code<'a>,
@@ -1662,7 +1706,7 @@ pub(super) fn new_instance<'a>(
         }
         let mut descriptors = String::new();
         for value in captured {
-            descriptors.push_str(&self::descriptor(&value.ty())?);
+            descriptors.push_str(&captured_value_descriptor(code, value)?);
         }
         captured_parameters = format!("({descriptors}{}", &parameters[1..]);
         captured_parameters.as_str()
@@ -1832,7 +1876,7 @@ pub(super) fn new_instance<'a>(
         checkcast_outer_instance(code, outer, &outer_class_name(class)?);
     }
     for value in captured {
-        expression(code, facades, value)?;
+        push_captured_value(code, facades, value)?;
     }
     // The arguments are lowered after `new; dup` on the constructor's line, so an inline argument on that line
     // writes no `nop` (`Box(s.substring(1).toInt(), e)`: derived from kotlinc output, probe c of row 15u41i5c2).

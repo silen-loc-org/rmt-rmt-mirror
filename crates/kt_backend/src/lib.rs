@@ -804,9 +804,15 @@ fn referenced_nested(
         owners.retain(|owner| !owner.starts_with("kotlin/jvm/internal/Ref$"));
     }
     // The local superclass of a referenced anonymous object is listed too (`object : O(2)` lists `MainKt$main$O`,
-    // derived from kotlinc output, probe `openobj`); a nested superclass is not (probe `nestobj`).
+    // derived from kotlinc output, probe `openobj`); a nested superclass is not (probe `nestobj`). The chain of a
+    // referenced local class is listed too, as the facade lists `Mid` and `Shape` for `Leaf : Mid : Base` (probe
+    // `localhier15h258b`), but a class's own chain stops at its direct superclass: `Leaf` lists `Mid`, not `Base`.
     let mut superclasses = Vec::new();
     for owner in &owners {
+        let own = owner == &class.name || Some(owner) == class.super_name.as_ref();
+        if !is_anonymous_class_name(owner) && own {
+            continue;
+        }
         let mut name = owner.clone();
         while let Some(superclass) = shared.local_superclass(&name) {
             superclasses.push(superclass.to_owned());
@@ -1074,14 +1080,19 @@ fn sort_inner_classes(class: &mut kt_asm::tree::ClassNode, shared: &module::Modu
     });
 }
 
+/// Whether a class name is an anonymous object's or a lambda's: its last `$` part is a number (`MainKt$main$1`).
+fn is_anonymous_class_name(name: &str) -> bool {
+    name.rsplit('$')
+        .next()
+        .is_some_and(|last| !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The position, over the instructions of the class's methods in order, of the first instruction that names
 /// each class: `new`, `checkcast`, `getstatic`/`invokestatic` owners, `invokedynamic` handles. Derived from
 /// kotlinc output (`innerorder15u14a9a`: `getstatic MainKt$main$1.INSTANCE` comes before `new MainKt$main$d$1`,
-/// and `InnerClasses` lists `MainKt$main$1` first).
-///
-/// A local superclass of a named anonymous object is noted right after it: kotlinc registers the superclass
-/// when it registers the object (probe `cap2`: `MainKt$main$f$1$d$1$C` follows `o$1`, which the code names,
-/// while `C` is named nowhere in the facade's code).
+/// and `InnerClasses` lists `MainKt$main$1` first). A local superclass of a named anonymous object is noted
+/// right after it: kotlinc registers the superclass when it registers the object (probe `cap2`:
+/// `MainKt$main$f$1$d$1$C` follows `o$1`, which the code names, while `C` is named nowhere in the facade's code).
 fn first_use_positions(
     class: &kt_asm::tree::ClassNode,
     shared: &module::Module<'_>,

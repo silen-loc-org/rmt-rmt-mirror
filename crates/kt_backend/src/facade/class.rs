@@ -546,7 +546,7 @@ pub fn class<'a>(
                     Some(setter) => {
                         custom_property_setter(facade, property, setter, &descriptor, facades)?
                     }
-                    None => property_setter(facade, property, &descriptor),
+                    None => property_setter(facade, property, &descriptor)?,
                 });
             }
             members.push((key, group));
@@ -1283,7 +1283,7 @@ pub(super) fn property_setter<'a>(
     facade: &str,
     property: &CheckedProperty<'a>,
     descriptor: &str,
-) -> MethodNode {
+) -> Result<MethodNode, String> {
     let mut code = Code::default();
     let start = code.new_label();
     code.mark(start);
@@ -1315,11 +1315,16 @@ pub(super) fn property_setter<'a>(
     code.op(op::RETURN);
     let end = code.new_label();
     code.mark(end);
-    MethodNode {
+    // The value's generic form, as the getter's return has it (`([Ljava/util/List<Ljava/lang/String;>;)V`).
+    // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:serializeProperty
+    // (the setter's method signature is written with the property; the value's generic form derived from kotlinc output, row 15h258a)
+    let signature =
+        generic_property_signature(&property.symbol.ty, &[])?.map(|value| format!("({value})V"));
+    Ok(MethodNode {
         access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
         name: code::setter_name(&property.symbol.name),
         descriptor: format!("({descriptor})V"),
-        signature: None,
+        signature,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
@@ -1329,7 +1334,7 @@ pub(super) fn property_setter<'a>(
             .map(|annotation_class| vec![vec![annotation(annotation_class)]])
             .unwrap_or_default(),
         code: Some(code.finish(end)),
-    }
+    })
 }
 
 /// The setter of a top-level `var` written with a block: a static method whose body is the block, with `field`
@@ -1428,7 +1433,13 @@ pub(super) fn custom_property_setter<'a>(
     // The setter's `Signature` names an extension receiver with type arguments, as the getter's does. Derived from
     // kotlinc output (probe `innerextvar15u20j1e1`: a `var` of `Outer<String>.In` has `(LOuter<Ljava/lang/String;>.In;I)V`).
     let (names, scope) = property_scope(&property.symbol)?;
+    let value_sig = generic_property_signature(&property.symbol.ty, &scope)?;
     let signature = match &property.symbol.receiver {
+        // A top-level `var` of a generic type (`Array<List<String>>`, `List<String>`) has the value's `Signature` too
+        // (`([Ljava/util/List<Ljava/lang/String;>;)V`; derived from kotlinc output, probe `p3` of row 15h258a).
+        None if value_sig.is_some() => {
+            Some(format!("({})V", value_sig.as_deref().unwrap_or_default()))
+        }
         Some(receiver) if code::has_type_arguments(receiver) => {
             let mut text = String::new();
             if !names.is_empty() {
@@ -1444,7 +1455,6 @@ pub(super) fn custom_property_setter<'a>(
                 text.push('>');
             }
             let recv_sig = code::parameter_generic_descriptor(receiver, &scope, facades)?;
-            let value_sig = generic_property_signature(&property.symbol.ty, &scope)?;
             text.push_str(&format!(
                 "({recv_sig}{})V",
                 value_sig.as_deref().unwrap_or(descriptor)
@@ -1657,7 +1667,9 @@ pub(super) fn property_getter<'a>(
             signature,
             exceptions: Vec::new(),
             visible_annotations: Vec::new(),
+            // A private getter has no nullability annotation (derived from kotlinc output, probe `p5` of row 15h258a).
             invisible_annotations: nullability(&property.symbol.ty)
+                .filter(|_| !private)
                 .map(annotation)
                 .into_iter()
                 .collect(),
@@ -1691,9 +1703,11 @@ pub(super) fn generic_property_signature(
         {
             Ok(None)
         }
-        kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Array" => Err(
-            "a top-level property of an array of generic elements is not lowered yet (row 15u35m2a)".to_owned(),
-        ),
+        // An array of generic elements is written with its element's generic form (`[Lkotlin/Pair<Ljava/lang/Integer;Ljava/lang/Integer;>;`),
+        // on the field and on the getter (derived from kotlinc output, row 15h258a).
+        kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Array" => {
+            code::generic_descriptor(ty, scope).map(Some)
+        }
         kt_front::types::Type::Class { args, .. } if !args.is_empty() => {
             code::supertype_generic(ty, scope, None).map(Some)
         }

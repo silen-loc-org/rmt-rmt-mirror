@@ -231,8 +231,7 @@ pub(super) fn super_constructor_call<'a>(
                 ));
             }
             for value in captured {
-                captured_descriptors.push_str(&code::descriptor(&value.ty())?);
-                crate::code::expression(code, facades, value)?;
+                captured_descriptors.push_str(&code::push_captured_value(code, facades, value)?);
             }
             // A lambda among the arguments of the superclass call is named after the constructor.
             code.set_names(super_locals);

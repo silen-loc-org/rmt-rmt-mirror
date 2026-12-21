@@ -616,6 +616,11 @@ pub fn encode_class(
         strings.nested_class_index(internal_name)
     };
     class.int32(FIELD_CLASS_FQ_NAME, fq_name);
+    // A local class names itself in the string table's local names first, before its supertypes name theirs
+    // (`[0, 1]` for `P2Kt$g$S : P2Kt$g$O`, derived from kotlinc output, probe `p2`; row 15h258b).
+    if local && !strings.local_names.contains(&fq_name) {
+        strings.local_names.push(fq_name);
+    }
     for (id, (name, variance, bounds)) in type_parameters.iter().enumerate() {
         let mut parameter = Message::new();
         parameter.int32(FIELD_TYPE_PARAMETER_ID, type_parameter_base + id as i32);
@@ -844,13 +849,6 @@ pub fn encode_class(
             FIELD_CLASS_ANNOTATION,
             annotation_message(&mut strings, annotation),
         );
-    }
-    if local {
-        // A local class (an anonymous object) names itself in the string table's local names.
-        let name = strings.class_name_index(internal_name);
-        if !strings.local_names.contains(&name) {
-            strings.local_names.push(name);
-        }
     }
     let mut data = strings.serialize_records();
     data.extend(class.into_bytes());

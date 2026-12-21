@@ -749,22 +749,35 @@ pub(super) fn local_captures(
         .captures
         .iter()
         .map(|(capture, field)| match capture {
+            // A `var` is taken as its `Ref` cell, typed and signed as the anonymous object's (row 15u37d3c).
             Capture::Local {
                 id,
                 name: local,
                 ty,
-                shared: false,
-            } => Ok(LocalCapture {
-                id: *id,
-                name: format!("${local}"),
-                ty: ty.clone(),
-                descriptor: code::descriptor(ty)?,
-                generic: parameter_generic_signature(ty, facades)?,
-                field: *field,
-                field_signature: generic_property_signature(ty, class_scope, facades)?,
-            }),
+                shared,
+            } => {
+                let generic = parameter_generic_signature(ty, facades)?;
+                let field_generic = generic_property_signature(ty, class_scope, facades)?;
+                Ok(LocalCapture {
+                    id: *id,
+                    name: format!("${local}"),
+                    ty: ty.clone(),
+                    descriptor: code::captured_descriptor(ty, *shared)?,
+                    generic: if *shared {
+                        code::shared_signature(ty, generic)?
+                    } else {
+                        generic
+                    },
+                    field: *field,
+                    field_signature: if *shared {
+                        code::shared_signature(ty, field_generic)?
+                    } else {
+                        field_generic
+                    },
+                })
+            }
             _ => Err(format!(
-                "{name}: a local class that captures a `this`, a receiver or a shared local is not lowered yet (row 15u37d3b)"
+                "{name}: a local class that captures a `this` or a receiver is not lowered yet (row 15u37d3b)"
             )),
         })
         .collect()
@@ -811,6 +824,12 @@ pub(super) fn constructor_method<'a>(
         .collect();
     for (capture, slot) in captured.iter().zip(&captured_slots) {
         code.alias(capture.id, *slot, &capture.descriptor);
+        code.captured_slots
+            .insert(capture.id, (*slot, capture.descriptor.clone()));
+        // A `var` the class takes is its `Ref` cell, read and written through `element` (row 15u37d3c).
+        if code::is_cell(&capture.descriptor) {
+            code.shared_locals.insert(capture.id);
+        }
     }
     // The outer instance comes first, in its own slot, after `this` (`Outer$In.<init>(LOuter;)V`).
     let outer_slot =

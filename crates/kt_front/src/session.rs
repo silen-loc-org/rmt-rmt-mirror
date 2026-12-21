@@ -1963,6 +1963,7 @@ impl<'a> Session<'a> {
             }
             None => TypeContext {
                 file: source.file,
+                classes: self.module.local_siblings(id),
                 ..TypeContext::default()
             },
         };

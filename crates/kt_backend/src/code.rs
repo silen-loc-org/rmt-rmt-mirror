@@ -1026,6 +1026,10 @@ pub struct Code<'a> {
     /// The declared types of the captured locals of an anonymous object, by id: a shared local's
     /// `ObjectRef` cell is read as its declared type (row 15r44g3).
     pub(crate) captured_types: HashMap<LocalId, Type>,
+    /// The parameter slots of the captured locals of a local class's constructor, by their function ids, with
+    /// their descriptors: a superclass call reads them there, as the constructor's parameters take the ids
+    /// `0..` too (`index_id`), which collide with a captured local's id (row 15h258b).
+    pub(crate) captured_slots: HashMap<LocalId, (u16, String)>,
     /// The name of the function whose extension receiver this is (`$this_name` for a capture).
     pub(crate) receiver_name: Option<String>,
     /// In a member of an anonymous object, the extension receivers it reads from fields, by key.
