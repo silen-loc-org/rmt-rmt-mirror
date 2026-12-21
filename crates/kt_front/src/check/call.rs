@@ -400,11 +400,20 @@ impl<'s, 'a> Checker<'s, 'a> {
             return Ok(None);
         };
         let outer_id = ClassId::new(class.package.clone(), outer_relative);
-        let receiver = self
-            .implicit_receivers()
-            .into_iter()
-            .map(|(_, receiver)| receiver)
-            .find(|receiver| receiver.ty.class_id() == Some(&outer_id));
+        // The innermost implicit receiver that is the outer class or a subclass of it (`In(7)` in
+        // `class Base : Outer<String>`: `Base` is the receiver, and the backend casts it to `Outer`).
+        // Rule derived from kotlinc output (probes `sup`, `newsub`; kotlinc source not consulted for this row).
+        let mut receiver = None;
+        for (_, candidate_receiver) in self.implicit_receivers() {
+            if self
+                .session
+                .supertype_of_class(&candidate_receiver.ty, &outer_id)?
+                .is_some()
+            {
+                receiver = Some(candidate_receiver);
+                break;
+            }
+        }
         match receiver {
             Some(receiver) => Ok(Some(Box::new(self.receiver_expr(&receiver, line)))),
             None => Err(format!(
@@ -3053,11 +3062,21 @@ impl<'s, 'a> Checker<'s, 'a> {
         };
         // An inner class built through its outer instance takes the outer instance's type arguments (`In` built
         // in `Outer<U>` is `Outer<U>.In`), which its `Signature` and metadata write (row 15u20c1).
+        // Through the outer's supertype when the outer is a subclass of the outer class (`Base` of
+        // `Outer<String>` gives `Outer<String>.In`, probe `newsub`).
         let return_type = match outer.as_ref().map(|outer| outer.ty()) {
-            Some(Type::Class { args, .. })
-                if !args.is_empty() && return_type.outer_args().is_empty() =>
-            {
-                return_type.with_outer_args(args.clone())
+            Some(outer_ty) if return_type.outer_args().is_empty() => {
+                match return_type.class_id().and_then(outer_class_of) {
+                    Some(outer_id) => {
+                        match self.session.supertype_of_class(&outer_ty, &outer_id)? {
+                            Some(Type::Class { args, .. }) if !args.is_empty() => {
+                                return_type.with_outer_args(args)
+                            }
+                            _ => return_type,
+                        }
+                    }
+                    None => return_type,
+                }
             }
             _ => return_type,
         };
@@ -4110,4 +4129,10 @@ fn is_simple_builder_argument(expr: &ast::Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// The outer class of an inner class id (`Outer` for `Outer.In`), `None` for a top-level class.
+fn outer_class_of(class: &ClassId) -> Option<ClassId> {
+    let (outer, _) = class.relative.rsplit_once('.')?;
+    Some(ClassId::new(class.package.clone(), outer))
 }

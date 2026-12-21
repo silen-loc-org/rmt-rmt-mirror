@@ -571,8 +571,12 @@ pub fn class<'a>(
             // A `@JvmField` property writes its accessors' flags even when they are `0` (derived from kotlinc output, probes `p9`, `p10`).
             explicit_accessor_flags: code::property_published_api(property)
                 || code::is_jvm_field(property),
+            // A `private set` of a delegated `var` writes its setter's visibility, not the property's (derived from
+            // kotlinc output, probes `v4`, `v11`, `v20`: setter flags `0x42` for `private set`; row 15r44a1a2d2a1a).
             setter_flags: if user_delegate(checked, &property.name).is_some() && property.is_var {
-                0x40 | (visibility_bits(property.visibility) << 1)
+                0x40 | (visibility_bits(
+                    code::setter_visibility(property).unwrap_or(property.visibility),
+                ) << 1)
                     | if overriding { OPEN_BITS } else { 0 }
             } else if code::is_jvm_field(property) && property.is_var {
                 // A `@JvmField` property has no setter: its default accessor flags are its visibility (`6`, public).
@@ -1841,7 +1845,13 @@ pub fn class<'a>(
     };
     // The outer class of an inner superclass, written as the supertype's outer type.
     let superclass_outer = match superclass_type {
-        Some(ty) => code::metadata_outer(facades, ty)?,
+        Some(ty) => match code::metadata_outer(facades, ty)? {
+            Some(outer) => Some((
+                outer,
+                code::outer_argument_refs(&outer_scope, &class_scope, ty)?,
+            )),
+            None => None,
+        },
         None => None,
     };
     let (mut interfaces, interface_metadata) =
@@ -2054,7 +2064,9 @@ pub fn class<'a>(
         &super_name_metadata,
         &superclass_arguments,
         superclass_alias.as_ref(),
-        superclass_outer.as_deref(),
+        superclass_outer
+            .as_ref()
+            .map(|(outer, arguments)| (outer.as_str(), arguments.as_slice())),
         false,
         &interface_metadata,
         interfaces_before_superclass,

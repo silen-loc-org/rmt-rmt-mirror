@@ -184,6 +184,7 @@ pub(super) fn super_constructor_call<'a>(
             constructor,
             args,
             captured,
+            outer: front_outer,
             ..
         }) => {
             let owner_class = match &constructor.owner {
@@ -195,8 +196,15 @@ pub(super) fn super_constructor_call<'a>(
             let inner_super = facades.is_inner(&owner_class.internal_name());
             let outer_argument = if inner_super {
                 let outer = code::outer_class_name(&owner_class)?;
-                let (slot, _) = super_outer
-                    .filter(|(_, own)| *own == outer)
+                // The outer instance is this class's own outer slot: the front end's outer class, or a subclass of
+                // it (`class Base : Outer<String> { inner class Sub : In(7) }`, row 15u20j1e1a), which is cast to
+                // the outer class. Derived from kotlinc output, probe `sup`: `aload_0; aload_1; checkcast Outer;
+                // bipush 7; invokespecial Outer$In.<init>(LOuter;I)V`. Another receiver is refused (row 15u20e1).
+                let front = front_outer
+                    .as_ref()
+                    .and_then(|value| value.ty().class_id().map(|id| id.internal_name()));
+                let (slot, own) = super_outer
+                    .filter(|(_, own)| *own == outer || front.as_deref() == Some(*own))
                     .ok_or_else(|| {
                         format!(
                             "a superclass {} that is an inner class of another class is not lowered yet (row 15u20e1)",
@@ -204,6 +212,9 @@ pub(super) fn super_constructor_call<'a>(
                         )
                     })?;
                 code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+                if own != outer.as_str() {
+                    code.insn(Insn::Type(op::CHECKCAST, outer.clone()));
+                }
                 Some(outer)
             } else {
                 None

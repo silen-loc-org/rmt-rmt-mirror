@@ -519,6 +519,21 @@ impl<'a> Session<'a> {
         if let Some(args) = written {
             return Ok(args);
         }
+        // Named without arguments inside a subclass of the outer class: the arguments that the subclass's supertype gives
+        // (`In` in `class Base : Outer<String>` is `Outer<String>.In`; kotlinc writes `LOuter<Ljava/lang/String;>.In;`,
+        // probe `sup`). Derived from kotlinc output; the innermost enclosing subclass wins.
+        for class in context
+            .classes
+            .iter()
+            .rev()
+            .filter(|class| *class != outer_id)
+        {
+            if let Some(Type::Class { args, .. }) =
+                self.supertype_of_class(&Type::class(class.clone(), Vec::new()), outer_id)?
+            {
+                return Ok(args);
+            }
+        }
         // Named without arguments inside the outer class: its own type parameters, when the scope has them all.
         let mut args = Vec::new();
         for parameter in &outer.declaration.type_parameters {

@@ -358,7 +358,13 @@ pub(super) fn delegated_interface_setter(
     let end = code.new_label();
     code.mark(end);
     Ok(MethodNode {
-        access: getter_access(property),
+        // A `private set` is a `private final` setter, not the property's visibility (derived from kotlinc output,
+        // probes `v4`, `v11`; row 15r44a1a2d2a1a).
+        access: if code::private_setter(property) {
+            op::ACC_PRIVATE | op::ACC_FINAL
+        } else {
+            getter_access(property)
+        },
         name: crate::code::setter_name(&property.name),
         descriptor: format!("({descriptor})V"),
         signature: None,
@@ -744,7 +750,12 @@ pub(super) fn delegated_map_setter(
     let end = code.new_label();
     code.mark(end);
     Ok(MethodNode {
-        access: getter_access(property),
+        // A `private set` is a `private final` setter, as in `delegated_interface_setter` (row 15r44a1a2d2a1a).
+        access: if code::private_setter(property) {
+            op::ACC_PRIVATE | op::ACC_FINAL
+        } else {
+            getter_access(property)
+        },
         name: crate::code::setter_name(&property.name),
         descriptor: format!("({descriptor})V"),
         signature: None,

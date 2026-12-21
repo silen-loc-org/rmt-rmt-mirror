@@ -1382,6 +1382,17 @@ pub fn supertype_generic(
     module: Option<&Module<'_>>,
 ) -> Result<String, String> {
     match ty {
+        // An inner class named with its outer type's arguments and none of its own (`Outer<String>.In` as a
+        // supertype of `class Base : Outer<String>`): `LOuter<Ljava/lang/String;>.In;` (derived from kotlinc output,
+        // probe `sup`; the same form as a member's result, `generic_text`).
+        Type::Class { args, .. } if args.is_empty() && !ty.outer_args().is_empty() => {
+            let mode = if module.is_some() {
+                MappingMode::Generic
+            } else {
+                MappingMode::Plain
+            };
+            generic_text(ty, module, scope, mode)
+        }
         Type::Class { id, args, .. } if !args.is_empty() => {
             let mode = if module.is_some() {
                 MappingMode::Generic
@@ -1473,6 +1484,16 @@ pub fn type_argument_refs(
         return Ok(Vec::new());
     };
     type_args_refs(class_scope, scope, args)
+}
+
+/// The arguments of the outer type of an inner class type (`Outer<String>` of `Outer<String>.In`), as the metadata
+/// writes them in the supertype's `outer_type` (row 15u20j1e1a, probe `sup`).
+pub fn outer_argument_refs(
+    class_scope: &[(TypeParamId, String)],
+    scope: &[(TypeParamId, String)],
+    ty: &Type,
+) -> Result<Vec<kt_metadata::TypeArgRef>, String> {
+    type_args_refs(class_scope, scope, ty.outer_args())
 }
 
 /// A platform type of a declaration (`ThreadLocal<MessageDigest!>!`) as the metadata writes it whole,

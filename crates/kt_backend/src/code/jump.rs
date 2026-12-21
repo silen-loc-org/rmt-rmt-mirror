@@ -985,8 +985,8 @@ pub(super) fn if_statement<'a>(
     // A discarded `if` with `else` whose branches are inline calls of a lambda ending in an increment (`run { x++ }`): lowered
     // as a discarded `when` branch is (`when_inline_increment`), and the then-branch's call is on the compare's line
     // (`when_then_increment`). Derived from kotlinc output, probe `ifrun15r44c5` (row 15r44c5).
-    code.when_inline_increment = otherwise.is_some() && inline_lambda_increment(then);
-    code.when_then_increment = otherwise.is_some() && inline_lambda_increment(then);
+    code.when_inline_increment = inline_lambda_increment(then);
+    code.when_then_increment = inline_lambda_increment(then);
     branch(code, facades, then)?;
     code.when_then_increment = false;
     code.if_branch = false;

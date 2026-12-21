@@ -556,8 +556,9 @@ pub fn encode_class(
     superclass: &str,
     superclass_arguments: &[TypeArgRef],
     superclass_alias: Option<&AliasRef>,
-    // The outer class of an inner superclass, written as the supertype's outer type (`open inner class A` of `Outer`).
-    superclass_outer: Option<&str>,
+    // The outer class of an inner superclass, written as the supertype's outer type (`open inner class A` of `Outer`),
+    // with the outer type's arguments first (`Outer<String>.In`, probe `sup`).
+    superclass_outer: Option<(&str, &[TypeArgRef])>,
     // The superclass is a local class of a function (the superclass of an anonymous object of a local class):
     // its name is a plain local name (`StringTable::local_superclass_name_index`).
     superclass_local: bool,
@@ -655,10 +656,16 @@ pub fn encode_class(
             supertype.message(FIELD_TYPE_ARGUMENT, type_argument);
         }
         supertype.int32(FIELD_TYPE_CLASS_NAME, superclass_index);
-        if let Some(outer) = superclass_outer {
+        if let Some((outer, outer_arguments)) = superclass_outer {
             // Derived from kotlinc output (probe `e1`, `inner class B : A(5)`: the supertype's `outer_type` is `Outer`).
+            // The outer class is numbered before its arguments' strings, as `outer_type_message` does (probe `sup`).
             let mut outer_type = Message::new();
-            outer_type.int32(FIELD_TYPE_CLASS_NAME, strings.class_name_index(outer));
+            let outer_index = strings.class_name_index(outer);
+            for argument in outer_arguments {
+                let type_argument = type_argument_message(&mut strings, argument);
+                outer_type.message(FIELD_TYPE_ARGUMENT, type_argument);
+            }
+            outer_type.int32(FIELD_TYPE_CLASS_NAME, outer_index);
             supertype.message(FIELD_TYPE_OUTER_TYPE, outer_type);
         }
         if let Some(alias) = superclass_alias {

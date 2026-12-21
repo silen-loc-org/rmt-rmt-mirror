@@ -520,7 +520,14 @@ pub(super) fn increment_element<'a>(
         }
         _ => return None,
     };
-    if tail {
+    // A prefix element increment as the tail of an inlined lambda (`run { ++a[0] }`) writes a `nop` that kotlinc does not
+    // (probe `t36b`, `f3`), so it stays refused. A `J` or `D` element in a `Unit` lambda (`also { it[0]++ }` on a `LongArray`)
+    // differs too (probe `t36c`, `g2`). The other postfix forms match kotlinc in a branch, a statement and `also`
+    // (probes `t36a`, `p8`, `t36b`; row 15u36a3).
+    if tail
+        && (prefix
+            || (code.inline_tail_unit && matches!(element.stack_descriptor().as_str(), "J" | "D")))
+    {
         return refused("15u36a3");
     }
     let array_descriptor = element.array_descriptor();

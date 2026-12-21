@@ -820,11 +820,13 @@ pub(super) fn supertype_signature(
     // A generic superclass (`Factory<String>`) is written in the signature as well. A supertype with `Nothing`
     // in an `out` position (`Box<Nothing>` of `Box<out T>`) is written as its class, without arguments.
     // Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/mapping/IrTypeMapper.kt:writeGenericType
+    // A superclass that is an inner class named with its outer type's arguments is generic too (`Outer<String>.In`,
+    // probe `sup`).
     let generic_superclass = supertypes.iter().find(|ty| {
         matches!(ty, Type::Class { id, args, .. }
             if !facades.is_interface(&id.internal_name())
                 && id.internal_name() != "kotlin/Any"
-                && !args.is_empty())
+                && (!args.is_empty() || !ty.outer_args().is_empty()))
             && !has_nothing_out(ty, facades)
     });
     if generic_superclass.is_none()
@@ -1181,7 +1183,13 @@ pub(super) fn anonymous_class<'a>(
     };
     // The outer class of an inner superclass, written as the supertype's outer type.
     let superclass_outer = match superclass_type {
-        Some(ty) => code::metadata_outer(facades, ty)?,
+        Some(ty) => match code::metadata_outer(facades, ty)? {
+            Some(outer) => Some((
+                outer,
+                code::outer_argument_refs(&enclosing_scope, &enclosing_scope, ty)?,
+            )),
+            None => None,
+        },
         None => None,
     };
     let mut signature =
@@ -1867,7 +1875,9 @@ pub(super) fn anonymous_class<'a>(
         &super_name_metadata,
         &superclass_arguments,
         superclass_alias.as_ref(),
-        superclass_outer.as_deref(),
+        superclass_outer
+            .as_ref()
+            .map(|(outer, arguments)| (outer.as_str(), arguments.as_slice())),
         // A superclass that is a local class of a function is written as a plain local name (probe `openobj`).
         facades.is_declared_local(&superclass),
         &interface_metadata,

@@ -2598,26 +2598,6 @@ fn generic_inner_signature_classes(
     if generic_inner.is_empty() {
         return found;
     }
-    fn visit(ty: &Type, generic_inner: &HashSet<&String>, found: &mut HashSet<String>) {
-        match ty {
-            Type::Class { id, args, .. } => {
-                let name = id.internal_name();
-                if generic_inner.contains(&name) {
-                    found.insert(name);
-                }
-                for arg in args {
-                    if let kt_front::types::TypeArg::Type(_, inner) = arg {
-                        visit(inner, generic_inner, found);
-                    }
-                }
-            }
-            Type::Flexible(lower, upper) => {
-                visit(lower, generic_inner, found);
-                visit(upper, generic_inner, found);
-            }
-            Type::Param { .. } | Type::Error => {}
-        }
-    }
     // A type that the metadata and the signatures write with its outer type's arguments (a property's type, a parameter,
     // a receiver, a result, and the type arguments of those): such an inner class with its outer arguments is not
     // named, and its own arguments are visited the same way. The outer arguments are written by the metadata
@@ -2667,8 +2647,10 @@ fn generic_inner_signature_classes(
         };
     for class in check.classes.iter().flatten() {
         let symbol = &class.symbol;
+        // A supertype named with its outer type's arguments (`Outer<String>.In`, probe `sup`) is written
+        // (row 15u20j1e1a); one without them is not.
         for supertype in &symbol.supertypes {
-            visit(supertype, &generic_inner, &mut found);
+            visit_written(supertype, &generic_inner, &mut found);
         }
         for constructor in &symbol.constructors {
             visit_function(constructor, &mut found, false);

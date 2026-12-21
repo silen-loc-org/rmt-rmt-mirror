@@ -1779,6 +1779,7 @@ pub(super) fn new_instance<'a>(
     code.op(op::DUP);
     if let Some(outer) = outer {
         expression(code, facades, outer)?;
+        checkcast_outer_instance(code, outer, &outer_class_name(class)?);
     }
     for value in captured {
         expression(code, facades, value)?;
@@ -1874,6 +1875,19 @@ pub fn metadata_outer(facades: &Module<'_>, ty: &Type) -> Result<Option<String>,
             outer_class_name(id).map(Some)
         }
         _ => Ok(None),
+    }
+}
+
+/// An outer instance whose class is a subclass of the inner class's outer class is cast to that class first. Derived
+/// from kotlinc output, probe `newsub`: `new Outer$In; dup; aload_0; checkcast Outer; iconst_3;
+/// invokespecial Outer$In.<init>(LOuter;I)V` (the outer is `Base : Outer<String>`, its receiver of type `Base`).
+pub(crate) fn checkcast_outer_instance(code: &mut Code<'_>, outer: &Expr<'_>, outer_class: &str) {
+    if outer
+        .ty()
+        .class_id()
+        .is_some_and(|id| id.internal_name() != outer_class)
+    {
+        code.insn(Insn::Type(op::CHECKCAST, outer_class.to_owned()));
     }
 }
 
