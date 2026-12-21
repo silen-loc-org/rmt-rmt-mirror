@@ -389,6 +389,144 @@ fn interface_companion_jvm_field_must_be_public_final_val() {
 }
 
 #[test]
+fn jvm_field_problems_follow_upstream_when() {
+    let Some(classpath) = classpath() else {
+        eprintln!("skipped: no standard library or JDK found");
+        return;
+    };
+    // kotlinc 2.4.21 on each probe (`main.kt:LINE: error: MESSAGE`, the first letter lowercased and the period
+    // dropped): the line is the `@JvmField` annotation's. Each case is a source and its expected (line, message)s.
+    let cases: Vec<(&str, Vec<(u32, &str)>)> = vec![
+        // NOT_FINAL: an `open` property (probe `r`), an `override` in an open class (probe `u`), an anonymous
+        // object's `override` (probe `w2`).
+        (
+            "open class C {\n    @JvmField open val x: Int = 1\n}\nfun main() {\n    println(1)\n}\n",
+            vec![(2, "jvmField can only be applied to final property")],
+        ),
+        (
+            "open class B {\n    open val x: Int = 1\n}\nopen class C : B() {\n    @JvmField override val x: Int = 2\n}\nfun main() {\n    println(1)\n}\n",
+            vec![(5, "jvmField can only be applied to final property")],
+        ),
+        (
+            "open class B {\n    open val x: Int = 1\n}\nfun main() {\n    val o = object : B() {\n        @JvmField override val x: Int = 2\n    }\n    println(o.x)\n}\n",
+            vec![(6, "jvmField can only be applied to final property")],
+        ),
+        // OVERRIDES: an `override` in a final class (probes `b`, `w5`).
+        (
+            "open class B {\n    open val x: Int = 1\n}\nclass C : B() {\n    @JvmField override val x: Int = 2\n}\nfun main() {\n    println(1)\n}\n",
+            vec![(
+                5,
+                "jvmField cannot be applied to a property that overrides some other property",
+            )],
+        ),
+        // PRIVATE: a class member (probe `d`), a top-level one (probe `e`), a primary constructor one (probe `v4`).
+        (
+            "class C {\n    @JvmField private val x: Int = 1\n    fun get() = x\n}\nfun main() {\n    println(C().get())\n}\n",
+            vec![(2, "jvmField has no effect on a private property")],
+        ),
+        (
+            "@JvmField private val x: Int = 1\nfun main() {\n    println(x)\n}\n",
+            vec![(1, "jvmField has no effect on a private property")],
+        ),
+        (
+            "class C(@JvmField private val x: Int) {\n    fun get() = x\n}\nfun main() {\n    println(C(1).get())\n}\n",
+            vec![(1, "jvmField has no effect on a private property")],
+        ),
+        // CUSTOM_ACCESSOR: a setter (probe `f`), a getter (probes `g`, `w4`), a `private set` (probe `v1`).
+        (
+            "class C {\n    @JvmField var x: Int = 1\n        set(v) { field = v + 1 }\n}\nfun main() {\n    println(C().x)\n}\n",
+            vec![(
+                2,
+                "jvmField cannot be applied to a property with a custom accessor",
+            )],
+        ),
+        (
+            "class C {\n    @JvmField var x: Int = 1\n        private set\n}\nfun main() {\n    println(C().x)\n}\n",
+            vec![(
+                2,
+                "jvmField cannot be applied to a property with a custom accessor",
+            )],
+        ),
+        // LATEINIT (probe `i`), CONST in an object (probe `j`) and at the top level (probe `k`).
+        (
+            "class C {\n    @JvmField lateinit var s: String\n}\nfun main() {\n    println(C().s)\n}\n",
+            vec![(2, "jvmField cannot be applied to lateinit property")],
+        ),
+        (
+            "object O {\n    @JvmField const val X = 1\n}\nfun main() {\n    println(O.X)\n}\n",
+            vec![(2, "jvmField cannot be applied to const property")],
+        ),
+        (
+            "@JvmField const val X = 1\nfun main() {\n    println(X)\n}\n",
+            vec![(1, "jvmField cannot be applied to const property")],
+        ),
+        // CONST (probe `l`) and LATEINIT (probe `t`) come before the interface companion branch.
+        (
+            "interface I {\n    companion object {\n        @JvmField const val X = 1\n    }\n}\nfun main() {\n    println(I.X)\n}\n",
+            vec![(3, "jvmField cannot be applied to const property")],
+        ),
+        (
+            "interface I {\n    companion object {\n        @JvmField lateinit var s: String\n    }\n}\nfun main() {\n    println(1)\n}\n",
+            vec![(3, "jvmField cannot be applied to lateinit property")],
+        ),
+        // DELEGATE (probe `m`).
+        (
+            "class C {\n    @JvmField val x: Int by lazy { 1 }\n}\nfun main() {\n    println(C().x)\n}\n",
+            vec![(2, "jvmField cannot be applied to delegated property")],
+        ),
+        // TOP_LEVEL_PROPERTY_OF_MULTIFILE_FACADE (probe `n`).
+        (
+            "@file:JvmMultifileClass\n@file:JvmName(\"F\")\n@JvmField val x: Int = 1\nfun main() {\n    println(x)\n}\n",
+            vec![(
+                3,
+                "jvmField cannot be applied to top level property of a file annotated with JvmMultifileClass",
+            )],
+        ),
+        // RETURN_TYPE_IS_VALUE_CLASS: a value class (probe `o`), a nullable one (probe `v2`), one over a String (probe `w1`).
+        (
+            "@JvmInline value class V(val v: Int)\nclass C {\n    @JvmField val x: V = V(1)\n}\nfun main() {\n    println(C().x)\n}\n",
+            vec![(
+                3,
+                "jvmField cannot be applied to a property of a value class type",
+            )],
+        ),
+        (
+            "@JvmInline value class V(val v: Int)\nclass C {\n    @JvmField val x: V? = V(1)\n}\nfun main() {\n    println(C().x)\n}\n",
+            vec![(
+                3,
+                "jvmField cannot be applied to a property of a value class type",
+            )],
+        ),
+        (
+            "@JvmInline value class S(val s: String)\nclass C {\n    @JvmField val x: S = S(\"a\")\n}\nfun main() {\n    println(C().x)\n}\n",
+            vec![(
+                3,
+                "jvmField cannot be applied to a property of a value class type",
+            )],
+        ),
+        // Accepted (kotlinc: no error): a final property of a final class (probe `a`'s final property), a
+        // primary constructor `val` of an open class (probe `v3`), and a top-level property (probe `v5`).
+        (
+            "open class C(@JvmField val x: Int) {\n    @JvmField val y: Int = 2\n}\n@JvmField val top: Int = 1\nfun main() {\n    println(C(1).x + top)\n}\n",
+            vec![],
+        ),
+    ];
+    for (source, expected) in cases {
+        let sources = files(&[source]);
+        let module = SourceModule::new(&sources);
+        let session = crate::Session::new(&module, &classpath);
+        let result = crate::check::check_module(&session).expect("checks");
+        let errors: Vec<(u32, &str)> = result
+            .errors
+            .iter()
+            .flatten()
+            .map(|e| (e.line, e.message.as_str()))
+            .collect();
+        assert_eq!(errors, expected, "{source}");
+    }
+}
+
+#[test]
 fn function_reference_must_fit_the_expected_return_type() {
     let Some(classpath) = classpath() else {
         eprintln!("skipped: no standard library or JDK found");

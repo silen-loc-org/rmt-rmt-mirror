@@ -5870,7 +5870,9 @@ fn yields_non_null_literal(value: &Expr<'_>) -> bool {
 }
 
 /// Whether `value` is `leaf` on every path: the leaf itself, a block ending in such, an inline `run` or `let`
-/// (not a safe call) whose lambda ends in such, or an `if` whose branches both are.
+/// (not a safe call) whose lambda ends in such, an `if` whose branches both are, or a `when` whose branches all are
+/// (`run { when (c) { true -> "a"; else -> "b" } }`, probe `w` of row 15u35a5bbaa: kotlinc folds `h ?: "n"` to
+/// `aload_1; println`, as for the `if`).
 fn yields_on_every_path(value: &Expr<'_>, leaf: fn(&Expr<'_>) -> bool) -> bool {
     if leaf(value) {
         return true;
@@ -5895,6 +5897,12 @@ fn yields_on_every_path(value: &Expr<'_>, leaf: fn(&Expr<'_>) -> bool) -> bool {
             otherwise: Some(otherwise),
             ..
         } => yields_on_every_path(then, leaf) && yields_on_every_path(otherwise, leaf),
+        Expr::When { branches, .. } => {
+            !branches.is_empty()
+                && branches
+                    .iter()
+                    .all(|branch| yields_on_every_path(&branch.body, leaf))
+        }
         _ => false,
     }
 }

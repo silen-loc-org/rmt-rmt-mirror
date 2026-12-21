@@ -1623,10 +1623,19 @@ pub(super) fn statement_after<'a>(
             then,
             otherwise,
             line,
-            ..
+            ty,
         }) => {
             code.line(*line);
-            if_statement(code, facades, condition, then, otherwise.as_deref(), *line)
+            let discards = otherwise.is_none() || !super::jump::primitive_result(ty);
+            if_statement(
+                code,
+                facades,
+                condition,
+                then,
+                otherwise.as_deref(),
+                *line,
+                discards,
+            )
         }
         // The getter of a local delegated property is a method of the facade, written before the lambdas
         // (kotlinc's method order: `main$lambda$1` before `main$lambda$0`, derived from kotlinc output, row 15u35a).
@@ -1777,9 +1786,12 @@ pub(super) fn statement_after<'a>(
                 // The discarded result of a function value's `invoke` is popped as its erased `Object`:
                 // kotlinc does not unbox it (`f()` with `val f = { 5 }`, `g()` with `g: () -> Int`,
                 // `h(1)`, `prop()`, `f.invoke()`; derived from kotlinc output, row 15r19q4).
+                // A call that returns its wrapper (`it.next()` of an `Iterator<Int>` class, `Integer` returned) is popped
+                // without its `intValue` (fixture `discard15u35d2ea`, derived from kotlinc output).
                 let unboxed = !pushed.starts_with(['L', '['])
-                    && (is_function_invoke(expr) || is_generic_discard(expr))
-                    && code.drop_unbox();
+                    && ((is_function_invoke(expr) || is_generic_discard(expr))
+                        && code.drop_unbox()
+                        || code.drop_wrapper_unbox());
                 code.drop_discarded_result_cast();
                 if unboxed {
                     "Ljava/lang/Object;".to_owned()
@@ -2716,6 +2728,9 @@ pub(super) fn statement_after<'a>(
                 if matches!(body, Expr::IncDec { .. }) {
                     code.line(body.line());
                 }
+                // A `while` body is `Unit`: its discarded call that returns a wrapper is popped without `intValue` (fixture
+                // `discard15u35d2eb`, `while (it.hasNext()) it.next()`).
+                code.discard_wrapper_branch = true;
                 branch(code, facades, body)?;
                 code.insn(Insn::Jump(op::GOTO, head));
             }

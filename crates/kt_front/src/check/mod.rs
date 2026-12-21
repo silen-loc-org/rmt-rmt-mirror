@@ -1082,6 +1082,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                         .cloned();
                     if let Some(symbol) = symbol {
                         bodies += 1;
+                        let owner = self.top_level_jvm_field_owner();
+                        self.check_jvm_fields(owner, std::slice::from_ref(&symbol))?;
                         // A top-level property's initializer is scoped by the file facade and the property, as its
                         // objects and lambdas are named (`MainKt$lam$1$1`); derived from kotlinc output (probe `p11`).
                         let saved_prop = self.property_scope.replace({
@@ -1273,7 +1275,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let Some(class) = self.session.class(id)? else {
             return Ok(0);
         };
-        self.check_interface_companion_jvm_fields(id, &class)?;
+        self.check_class_jvm_fields(id, &class)?;
         let declaration: &'a ClassDeclaration = self.session.module.classes[id].declaration;
         let saved_tower = self.tower.clone();
         let saved_context = self.context.clone();
@@ -1961,6 +1963,10 @@ impl<'s, 'a> Checker<'s, 'a> {
                             .property_scope
                             .replace((id.clone(), symbol.name.clone()));
                         let delegate_index = self.class_user_delegates;
+                        self.check_jvm_fields(
+                            Self::anonymous_jvm_field_owner(),
+                            std::slice::from_ref(&symbol),
+                        )?;
                         self.check_property(&symbol)?;
                         self.property_scope = saved_prop;
                         let delegate_accessors = self.last_delegate_accessors.take();

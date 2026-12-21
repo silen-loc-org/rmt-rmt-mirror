@@ -1717,6 +1717,31 @@ impl<'a> Code<'a> {
         false
     }
 
+    /// Removes a trailing unboxing of a call that already returns its wrapper (`invokevirtual
+    /// Countdown.next()Ljava/lang/Integer;; invokevirtual java/lang/Integer.intValue()I`), leaving the boxed
+    /// value; whether there was one. Derived from kotlinc output (fixture `discard15u35d2ea`): a discarded
+    /// call's value is popped as it is returned, with no unboxing.
+    pub fn drop_wrapper_unbox(&mut self) -> bool {
+        let mut real = self
+            .insns
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, insn)| !matches!(insn, Insn::Label(_)));
+        let (
+            Some((index, Insn::Method(op::INVOKEVIRTUAL, owner, name, _, _))),
+            Some((_, Insn::Method(_, _, _, called, _))),
+        ) = (real.next(), real.next())
+        else {
+            return false;
+        };
+        if name.ends_with("Value") && called.ends_with(&format!(")L{owner};")) {
+            self.insns.remove(index);
+            return true;
+        }
+        false
+    }
+
     /// A `nop` that ends a discarded inline lambda's expansion: the variables of the expansion that end at the
     /// current position stay in scope over it (derived from kotlinc output, `showDiscard` and `twice` of fixture
     /// `discardlet15u43j1`: the table's length covers the `nop`).

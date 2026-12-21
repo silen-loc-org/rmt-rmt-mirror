@@ -245,6 +245,8 @@ pub(super) fn element_loop<'a>(
             // (derived from kotlinc output, probe `a1`: `aaload; astore_3; aload_3; invokevirtual component1`).
             destructure_element(code, facades, variable, &element_descriptor, destructured)?;
         }
+        // A loop body is `Unit`: its discarded call that returns a wrapper is popped without `intValue` (fixture `discard15u35d2eb`).
+        code.discard_wrapper_branch = true;
         branch(code, facades, body)?;
         let end = code.new_label();
         code.mark(end);
@@ -515,6 +517,7 @@ pub(super) fn element_loop<'a>(
         let back = match tail_if(body) {
             Some(tail) => loop_tail_if(code, facades, tail, head)?,
             None => {
+                code.discard_wrapper_branch = true;
                 branch(code, facades, body)?;
                 true
             }
@@ -729,7 +732,10 @@ pub(super) fn char_sequence_loop<'a>(
         Some(tail) => {
             loop_tail_if(code, facades, tail, increment)?;
         }
-        None => branch(code, facades, body)?,
+        None => {
+            code.discard_wrapper_branch = true;
+            branch(code, facades, body)?;
+        }
     }
     let end = code.new_label();
     code.mark(end);

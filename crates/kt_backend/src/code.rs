@@ -622,6 +622,8 @@ pub struct Code<'a> {
     /// Whether the call being lowered is a branch's value of an `if` statement that is a wide inline result
     /// (`use { it.available().toLong() }`): kotlinc boxes it and stores the box, with nothing loaded.
     pub(crate) boxed_branch: bool,
+    /// Whether the block lowered next is a `try` part whose value is discarded (its last call is popped).
+    pub(crate) discarded_block: bool,
     /// Whether the expression lowered next is an elvis that is a statement (its value is discarded).
     pub(crate) elvis_statement: bool,
     /// Whether the expression lowered next is a cast that is a statement (its value is discarded).
@@ -779,6 +781,13 @@ pub struct Code<'a> {
     /// Set by `if_statement` for a postfix increment that is the `else` branch of an `if` statement: kotlinc keeps its
     /// old value (`iload; pop`) instead of discarding it, read by `branch` (derived from kotlinc output, probe `p1`, row 15u41jabba).
     pub(crate) kept_branch_value: bool,
+    /// Set by `if_statement` for each branch of an `if` whose value is discarded (no `else`, or a `Unit` `if`): a call that
+    /// returns its wrapper is popped without its `intValue`, read by `branch`. An `Int`-typed `if` with `else` keeps the unboxing
+    /// (derived from kotlinc output, probe `b1` of row 15u35d2eb: `if (c) it.next() else it.next()` is `intValue; pop`).
+    pub(crate) discard_wrapper_branch: bool,
+    /// Set by `expression_inner` for the `when` being lowered when its type is `Unit` or it has no `else`: its discarded
+    /// branches are popped without the `intValue` of a wrapper result, read by the `None` arm of `when_branch`.
+    pub(crate) when_unit_branches: bool,
     /// Set by `when_expression` for the `else` branch, or the last check that falls into the end: a bare safe inline
     /// call there keeps its null-path `nop`, as no `goto` follows it (derived from kotlinc output, probe `p1`, row 15u41jabb).
     pub(crate) branch_last: bool,

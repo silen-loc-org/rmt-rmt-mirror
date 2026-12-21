@@ -1,5 +1,16 @@
 use super::*;
 
+/// Whether an `if` or `when` of this type leaves a primitive value in its branches (`Int`, `Boolean`, ...). Its branches
+/// are coerced to that type, so a call's wrapper is unboxed; a `Unit` or reference type pops the wrapper as it is
+/// (derived from kotlinc output, probes `b1`, `b5` of row 15u35d2eb: `if (c) it.next() else it.next()` of `Int` is
+/// `intValue; pop` in each branch).
+pub(super) fn primitive_result(ty: &Type) -> bool {
+    matches!(
+        descriptor(ty).as_deref(),
+        Ok("I" | "J" | "D" | "F" | "Z" | "C" | "B" | "S")
+    )
+}
+
 /// The arity `N` of a standard function type `FunctionN` (`(Double, Double) -> Double` is `2`).
 pub(super) fn function_type_arity(ty: &Type) -> Option<i32> {
     if !crate::lambda::is_function_type(ty) {
@@ -832,6 +843,9 @@ pub(super) fn if_statement<'a>(
     then: &Expr<'a>,
     otherwise: Option<&Expr<'a>>,
     line: u32,
+    // Whether the `if`'s value is discarded: it is a `Unit` `if`, or a statement without `else`. An `Int`-typed `if` keeps its
+    // branches' unboxing.
+    discards_value: bool,
 ) -> Result<(), String> {
     // An `if` without `else` whose condition is `local == constant` `||` chains on one `Int` or `Char` local, with two
     // or more constants, is a `when` with one branch: kotlinc switches on the local (`Kotlin: SwitchGenerator.generate`,
@@ -916,6 +930,7 @@ pub(super) fn if_statement<'a>(
     // (derived from kotlinc output, probes `p1`, `p2` of row 15u41jabbaa: `if (c) n++ else m++` has no `pop`).
     code.kept_branch_value =
         otherwise.is_some_and(|o| increment_branch(then) && if_branch_types_differ(then, o));
+    code.discard_wrapper_branch = discards_value;
     branch(code, facades, then)?;
     code.if_branch = false;
     lateinit_then_done(code, &mut split, then);
@@ -930,6 +945,7 @@ pub(super) fn if_statement<'a>(
             code.if_branch = matches!(otherwise, Expr::Block { .. });
             code.kept_branch_value =
                 increment_branch(otherwise) && if_branch_types_differ(then, otherwise);
+            code.discard_wrapper_branch = discards_value;
             branch(code, facades, otherwise)?;
             code.if_branch = false;
             lateinit_join(code, split, is_nothing(&otherwise.ty()));
@@ -1226,6 +1242,7 @@ pub(super) fn branch<'a>(
     expr: &Expr<'a>,
 ) -> Result<(), String> {
     let kept_value = std::mem::take(&mut code.kept_branch_value);
+    let discard_wrapper = std::mem::take(&mut code.discard_wrapper_branch);
     match expr {
         Expr::Block { statements, .. } => {
             // Only a primitive value (`out.add(v)`: `Z`, `c + 1`: `I`) discarded in an `if` with `else` ends the scope before its
@@ -1328,10 +1345,13 @@ pub(super) fn branch<'a>(
             // The discarded result of a function value's `invoke` in a branch is popped as its erased `Object`, as a
             // statement's is (`if (c) bump()` with `bump = { hits++ }`: kotlinc writes `pop` only; derived from kotlinc
             // output, probe `p2` of row 15u41jdaaa).
+            // A call that returns its wrapper (`it.next()` of an `Iterator<Int>` class, `Integer` returned) is popped without
+            // its `intValue`, as a statement's is (`if (c) it.next()`; derived from kotlinc output, fixture `discard15u35d2eb`,
+            // row 15u35d2ea at the branch site).
             let pushed = if matches!(other, Expr::Call { function, .. } if !function.flags.inline)
-                && is_function_invoke(other)
                 && !pushed.starts_with(['L', '['])
-                && code.drop_unbox()
+                && ((is_function_invoke(other) && code.drop_unbox())
+                    || (discard_wrapper && code.drop_wrapper_unbox()))
             {
                 code.drop_discarded_result_cast();
                 "Ljava/lang/Object;".to_owned()

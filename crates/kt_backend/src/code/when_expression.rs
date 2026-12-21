@@ -81,7 +81,21 @@ pub(super) fn part_value<'a>(
         ));
         return Ok("Lkotlin/Unit;".to_owned());
     }
-    expression(code, facades, part)
+    let discarded = result == "V";
+    code.discarded_block = discarded && matches!(part, Expr::Block { .. });
+    let pushed = expression(code, facades, part);
+    code.discarded_block = false;
+    let pushed = pushed?;
+    // The discarded value of a call that returns its wrapper is popped as returned, without its `intValue`
+    // (`try { it.next() } catch ..` of an `Iterator<Int>` class, fixture `discard15u35d2ea`).
+    if discarded
+        && !pushed.starts_with(['L', '['])
+        && matches!(part, Expr::Call { function, .. } if !function.flags.inline)
+        && code.drop_wrapper_unbox()
+    {
+        return Ok("Ljava/lang/Object;".to_owned());
+    }
+    Ok(pushed)
 }
 
 /// The value of a `try` part that ends with a call of a function returning `Nothing` (a non-inline one, as
@@ -495,6 +509,15 @@ pub(crate) fn when_branch<'a>(
             code.object_branch = 0;
             code.branch_block = false;
             let mut pushed = pushed?;
+            // A discarded `when` whose branches join as `Object` (`when { c -> it.next(); else -> println() }`) pops a call's
+            // wrapper without its `intValue`, as a `Unit` `when` does (fixture `discard15u35d2eb`, derived from kotlinc output).
+            if code.when_unit_branches
+                && matches!(body, Expr::Call { function, .. } if !function.flags.inline)
+                && !pushed.starts_with(['L', '['])
+                && code.drop_wrapper_unbox()
+            {
+                pushed = OBJECT_DESCRIPTOR.to_owned();
+            }
             // A non-null `kotlin.Result` branch of a `when` of another type is boxed by its `box-impl`, as kotlinc coerces
             // each branch to the `when`'s type (derived from kotlinc output, row 15u39c2: `when (k) { 0 -> r; else -> k }`
             // of `Any` is `aload_0; box-impl; goto`).
@@ -583,6 +606,9 @@ pub(crate) fn when_branch<'a>(
                 && (matches!(body, Expr::Block { .. })
                     || (!last_branch
                         && matches!(body, Expr::Call { safe: true, function, .. } if function.flags.inline)));
+            // A discarded `when` branch that is a call returning its wrapper is popped without its `intValue`, as an `if`
+            // branch is (fixture `discard15u35d2eb`, `when { k -> it.next(); else -> println() }`; derived from kotlinc output).
+            code.discard_wrapper_branch = code.when_unit_branches;
             let lowered = branch(code, facades, body);
             code.if_branch = false;
             code.branch_quiet = false;
@@ -692,6 +718,173 @@ pub(super) fn conditional_when<'a>(
         }
         code.mark(next);
     }
+    when_fallback(
+        code, facades, branches, else_index, result, exhaustive, line,
+    )?;
+    code.mark(end);
+    Ok(())
+}
+
+/// The `or` leaves of a branch's conditions (`true, false ->` is two leaves).
+fn branch_leaves<'b, 'a>(branch: &'b kt_front::fir::WhenBranch<'a>) -> Vec<&'b Expr<'a>> {
+    branch.conditions.iter().flat_map(or_leaves).collect()
+}
+
+/// The number of constant checks of a `when` (its `or` leaves over all branches).
+fn boolean_check_count(branches: &[kt_front::fir::WhenBranch<'_>]) -> usize {
+    branches
+        .iter()
+        .map(|branch| branch_leaves(branch).len())
+        .sum()
+}
+
+/// The value of one `Boolean` condition over the subject: `temporary == true|false`.
+fn boolean_constant(condition: &Expr<'_>, temporary: LocalId) -> Result<bool, String> {
+    match condition {
+        Expr::Equality {
+            operator: kt_front::fir::EqualityOperator::Equals,
+            left,
+            right,
+            ..
+        } => match (&**left, &**right) {
+            (
+                Expr::GetLocal { id, .. },
+                Expr::Const {
+                    value: kt_front::fir::Constant::Boolean(value),
+                    ..
+                },
+            ) if *id == temporary => Ok(*value),
+            _ => Err("a when condition other than a constant is not lowered yet".to_owned()),
+        },
+        _ => Err("a when condition other than a constant is not lowered yet".to_owned()),
+    }
+}
+
+/// One `Boolean` check against the subject, jumping to `target` when the subject equals the constant
+/// (`jump_when_equal`) or when it does not. `true` compares with `iconst_1` (`if_icmpne`), `false` with
+/// `ifne`/`ifeq`. Derived from kotlinc output (probes `st`, `q2`, `q3`, `q4`, `q6`, row 15u22b3b).
+fn boolean_jump(code: &mut Code<'_>, value: bool, target: usize, jump_when_equal: bool) {
+    if value {
+        code.push_int(1);
+        let opcode = if jump_when_equal {
+            op::IF_ICMPEQ
+        } else {
+            op::IF_ICMPNE
+        };
+        code.insn(Insn::Jump(opcode, target));
+    } else {
+        let opcode = if jump_when_equal { op::IFEQ } else { op::IFNE };
+        code.insn(Insn::Jump(opcode, target));
+    }
+}
+
+/// A `when` over a `Boolean` subject. kotlinc has no switch over a `Boolean`: each constant is a check
+/// (`boolean_jump`). A subject read by one check is loaded (a local in its slot, a value already on the stack)
+/// right after the `when` line, and the check's branch line follows it; two or more checks copy a local to a
+/// temporary first (`iload; istore`), and a stored value is read in its slot, at each branch line. Without
+/// `else` the last failed check falls to `NoWhenBranchMatchedException` when exhaustive. Derived from kotlinc
+/// output (probes `st`, `st2`, `q2`, `q3`, `q4`, `q6`, `vl`, `ex`, `g1`, `g2`, `g3`, row 15u22b3b).
+// Kotlin: no upstream path cited (rule derived from kotlinc 2.4.21 output, not from the source).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn boolean_when<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    temporary: LocalId,
+    slot: u16,
+    local: bool,
+    branches: &[kt_front::fir::WhenBranch<'a>],
+    result: Option<&str>,
+    exhaustive: bool,
+    line: u32,
+) -> Result<(), String> {
+    let mut checks = 0;
+    for branch in branches {
+        for leaf in branch_leaves(branch) {
+            boolean_constant(leaf, temporary)?;
+            checks += 1;
+        }
+    }
+    if checks == 0 {
+        return Err(
+            "a `when` over a `Boolean` without a constant condition is not lowered yet".to_owned(),
+        );
+    }
+    let end = code.new_label();
+    code.line(line);
+    // Two or more checks read the subject at each check: a local is copied to a temporary first, a value
+    // already stored (`when (p > 1)`) is read in its slot. One check reads a local at the `when` line, a
+    // value on the stack (`slot == u16::MAX`, see `when_expression`) is not read again.
+    let checked = checks >= 2;
+    let read_slot = if checked && local {
+        code.load("Z", slot);
+        let copy = code.temporary("Z");
+        code.store("Z", copy);
+        copy
+    } else {
+        if !checked && slot != u16::MAX {
+            code.load("Z", slot);
+        }
+        slot
+    };
+    let else_index = branches
+        .iter()
+        .position(|branch| branch.conditions.is_empty());
+    let last_check = branches
+        .iter()
+        .rposition(|branch| !branch.conditions.is_empty());
+    for (index, branch) in branches.iter().enumerate() {
+        let leaves = branch_leaves(branch);
+        let Some((last, init)) = leaves.split_last() else {
+            continue;
+        };
+        let body = code.new_label();
+        let next = code.new_label();
+        code.line(branch.line);
+        for leaf in init {
+            if checked {
+                code.load("Z", read_slot);
+            }
+            boolean_jump(code, boolean_constant(leaf, temporary)?, body, true);
+        }
+        if checked {
+            code.load("Z", read_slot);
+        }
+        boolean_jump(code, boolean_constant(last, temporary)?, next, false);
+        code.mark(body);
+        if let Some(start) = reads_local_first(&branch.body) {
+            code.line(start);
+        }
+        let falls_into_end = else_index.is_none() && Some(index) == last_check && !exhaustive;
+        code.branch_last = falls_into_end;
+        when_branch(code, facades, &branch.body, result)?;
+        code.branch_last = false;
+        if !ends_with_return(&branch.body)
+            && !ends_with_nothing_exception(&branch.body)
+            && !falls_into_end
+        {
+            drop_branch_call_line(code, &branch.body);
+            code.insn(Insn::Jump(op::GOTO, end));
+        }
+        code.mark(next);
+    }
+    when_fallback(
+        code, facades, branches, else_index, result, exhaustive, line,
+    )?;
+    code.mark(end);
+    Ok(())
+}
+
+/// The `else` branch of a chain of checks, or the `NoWhenBranchMatchedException` after the last failed
+/// check of an exhaustive `when` without one (shared by `conditional_when` and `boolean_when`).
+fn when_fallback<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    branches: &[kt_front::fir::WhenBranch<'a>],
+    else_index: Option<usize>,
+    result: Option<&str>,
+    exhaustive: bool,
+    line: u32,
+) -> Result<(), String> {
     match else_index {
         Some(index) => {
             if !matches!(branches[index].body, Expr::Block { .. }) {
@@ -717,7 +910,6 @@ pub(super) fn conditional_when<'a>(
         }
         None => {}
     }
-    code.mark(end);
     Ok(())
 }
 
@@ -927,6 +1119,18 @@ pub(super) fn when_expression<'a>(
             let descriptor = unbox_erased_operand(code, other, pushed)?;
             (u16::MAX, descriptor)
         }
+        // A `Boolean` expression read by one check stays on the stack (`when (p > 1) { true -> .. }`): kotlinc
+        // materializes it and compares it with the constant, no temporary (derived from kotlinc output, probe
+        // `p4`, `g2`: `iload_0; iconst_1; if_icmple; iconst_1; goto; iconst_0; iconst_1; if_icmpne`). Two or more
+        // checks store it (see `boolean_when`).
+        other
+            if named_subject.is_none()
+                && boolean_check_count(branches) == 1
+                && crate::code::descriptor(&other.ty()).is_ok_and(|d| d == "Z") =>
+        {
+            expression(code, facades, other)?;
+            (u16::MAX, "Z".to_owned())
+        }
         other => {
             let mut descriptor = expression(code, facades, other)?;
             // A named subject (`when (val p = lens(r))`) is a variable of the value's type: an
@@ -1057,7 +1261,7 @@ pub(super) fn when_expression<'a>(
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/common/Util.kt:removeUnusedLocalVariables
     let condition_count: usize = branches.iter().map(|branch| branch.conditions.len()).sum();
     if named_subject.is_none()
-        && (slot == u16::MAX
+        && ((slot == u16::MAX && descriptor != "Z")
             || (local
                 && (descriptor == "I"
                     || descriptor == "C"
@@ -1073,6 +1277,14 @@ pub(super) fn when_expression<'a>(
         };
         let phantom = phantom.to_owned();
         code.temporary(&phantom);
+    }
+    // A `Boolean` subject is tested by `if`s (see `boolean_when`).
+    if descriptor == "Z" && named_subject.is_none() {
+        boolean_when(
+            code, facades, *temporary, slot, local, branches, result, exhaustive, line,
+        )?;
+        code.free_temporaries(saved);
+        return Ok(result.unwrap_or("V").to_owned());
     }
     // A `Char` subject is switched on as an `int` (`lookupswitch` over the char codes, fixture whenchar15u34).
     if descriptor == "I" || descriptor == "C" {

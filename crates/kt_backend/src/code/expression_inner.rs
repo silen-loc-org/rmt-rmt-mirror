@@ -4505,10 +4505,20 @@ pub(super) fn expression_inner<'a>(
             // The locals of an `if` branch's block end where its value is computed, before the branch's end
             // (kotlinc's scope of a `val` in an `if` branch: the instruction before the merge's return).
             let scoped = std::mem::take(&mut code.branch_block);
+            // The value of a `try` part that is discarded: a call that returns its wrapper is popped as returned
+            // (`try { it.next() }`, fixture `discard15u35d2ea`), as `part_value` does for a call part.
+            let discarded = std::mem::take(&mut code.discarded_block);
             let scope = code.open_scope();
             block_statements(code, facades, rest)?;
             code.line(value.line());
-            let pushed = expression(code, facades, value)?;
+            let mut pushed = expression(code, facades, value)?;
+            if discarded
+                && !pushed.starts_with(['L', '['])
+                && matches!(value, Expr::Call { function, .. } if !function.flags.inline)
+                && code.drop_wrapper_unbox()
+            {
+                pushed = "Ljava/lang/Object;".to_owned();
+            }
             if scoped {
                 let end = code.here();
                 code.close_scope(scope, end);
@@ -5800,6 +5810,11 @@ pub(super) fn expression_inner<'a>(
                 &mut code.quiet_when,
                 result.is_none() && (has_else || sealed_subject),
             );
+            let saved_unit_branches = std::mem::replace(
+                &mut code.when_unit_branches,
+                (discarded || is_unit(ty) || is_nothing(ty))
+                    && (!has_else || !super::jump::primitive_result(ty)),
+            );
             let lowered = when_expression(
                 code,
                 facades,
@@ -5809,6 +5824,7 @@ pub(super) fn expression_inner<'a>(
                 *exhaustive,
                 *line,
             );
+            code.when_unit_branches = saved_unit_branches;
             code.quiet_when = saved_quiet;
             code.when_result_type = saved_when_type;
             code.value_popped_bodies.truncate(popped_start);
@@ -5840,7 +5856,7 @@ pub(super) fn expression_inner<'a>(
             line,
             ..
         } if if_switch_variable(code, condition, then, *line).is_some() => {
-            if_statement(code, facades, condition, then, None, *line)?;
+            if_statement(code, facades, condition, then, None, *line, true)?;
             Ok("V".to_owned())
         }
         Expr::If {
@@ -5850,7 +5866,7 @@ pub(super) fn expression_inner<'a>(
             ty,
             line,
         } if is_unit(ty) => {
-            if_statement(code, facades, condition, then, otherwise.as_deref(), *line)?;
+            if_statement(code, facades, condition, then, otherwise.as_deref(), *line, true)?;
             Ok("V".to_owned())
         }
         Expr::Throw { value, line } => {
