@@ -68,6 +68,7 @@ const FIELD_PROPERTY_SIGNATURE_FIELD: u32 = 1;
 const FIELD_PROPERTY_SIGNATURE_GETTER: u32 = 3;
 const FIELD_PROPERTY_SIGNATURE_SETTER: u32 = 4;
 const FIELD_PROPERTY_SIGNATURE_SYNTHETIC: u32 = 2;
+const FIELD_PROPERTY_SIGNATURE_DELEGATE_METHOD: u32 = 5;
 const FIELD_PROPERTY_ANNOTATION: u32 = 14;
 const FIELD_TYPE_CLASS_NAME: u32 = 6;
 const FIELD_TYPE_OUTER_TYPE: u32 = 10;
@@ -143,6 +144,9 @@ pub struct PropertySignature {
     pub has_field: bool,
     /// The name of the backing field, when it is not the property's (`payload$delegate`).
     pub field_name: Option<String>,
+    /// The synthetic `getX$delegate` method's name and descriptor, for a delegate that is another property's field
+    /// (`by data`), which has no field of its own (row 15r44a1a3a).
+    pub delegate_method: Option<(String, String)>,
     /// The getter's flags when the getter is written (not the default), such as `70` for a public
     /// getter that is not the default; 0 for the default getter.
     pub getter_flags: i32,
@@ -321,6 +325,12 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
         .synthetic_method
         .as_ref()
         .map(|name| method_signature(strings, name, "()V"));
+    // A delegate that is another property's field (`by data`) has a synthetic `getX$delegate(C)` instead of a field of its
+    // own, numbered before the getter's names (derived from kotlinc output, probe `m1`; `package.rs` numbers it the same way).
+    let delegate_method = property
+        .delegate_method
+        .as_ref()
+        .map(|(name, descriptor)| method_signature(strings, name, descriptor));
     let getter = (!property.getter_name.is_empty())
         .then(|| method_signature(strings, &property.getter_name, &property.getter_descriptor));
     // The setter's names are numbered after the getter's, before the field's.
@@ -370,6 +380,9 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
     }
     if let Some(synthetic) = synthetic {
         jvm.message(FIELD_PROPERTY_SIGNATURE_SYNTHETIC, synthetic);
+    }
+    if let Some(method) = delegate_method {
+        jvm.message(FIELD_PROPERTY_SIGNATURE_DELEGATE_METHOD, method);
     }
     message.message(FIELD_PROPERTY_SIGNATURE, jvm);
     if property.jvm_flags != 0 {

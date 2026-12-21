@@ -376,9 +376,18 @@ pub(super) fn initialize_properties_and_inits<'a>(
         // The line of the code after this step: the next step's, or `after` for the last one.
         let next_line = steps.get(index + 1).map(|(_, line, _)| *line).or(after);
         match &steps[index].2 {
-            Step::Prop(prop) => {
-                initialize_properties(code, class, facades, std::slice::from_ref(prop), statics)?;
-            }
+            Step::Prop(prop) => match &prop.delegate {
+                Some(delegate) if member_holder(initializers, delegate).is_some() => {
+                    read_holder_delegate(code, facades, prop, delegate)?;
+                }
+                _ => initialize_properties(
+                    code,
+                    class,
+                    facades,
+                    std::slice::from_ref(prop),
+                    statics,
+                )?,
+            },
             Step::Init(body) => initialize_block(code, facades, body, next_line)?,
         }
     }
@@ -506,6 +515,32 @@ pub(super) fn is_default_constant(value: &kt_front::fir::Constant) -> bool {
         Constant::Null => true,
         Constant::String(_) => false,
     }
+}
+
+/// Reads a class member's delegate that is another property of the class (`by data`, `member_holder`) and pops it: the
+/// constructor (or an object's `<clinit>`) reads the property in declaration order and stores nothing (derived from
+/// kotlinc output, probe `m1`: `aload_0; getfield data; pop`; probe `m3`, an object: `getstatic INSTANCE; pop` then
+/// `getstatic data; pop`).
+fn read_holder_delegate<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    initialized: &kt_front::check::CheckedProperty<'a>,
+    delegate: &Expr<'a>,
+) -> Result<(), String> {
+    code.set_names(&initialized.locals);
+    code.lambda_count = 0;
+    code.line(initialized.line);
+    let saved = code.save_slots();
+    let pushed = code::expression(code, facades, delegate)?;
+    if !pushed.starts_with('L') {
+        return Err(format!(
+            "{}: a delegate that is a property does not hold a reference",
+            initialized.symbol.name
+        ));
+    }
+    code.op(op::POP);
+    code.free_temporaries(saved);
+    Ok(())
 }
 
 pub(super) fn initialize_properties<'a>(
@@ -1968,13 +2003,77 @@ pub(super) fn delegate_of<'c, 'a>(
 /// The descriptor of the field that holds a delegate: a `Lazy` for `lazy`, else the delegate's own
 /// class (a user class whose member `getValue` and `setValue` the checker resolved).
 pub(super) fn delegate_descriptor(name: &str, delegate: &Expr<'_>) -> Result<String, String> {
-    // A delegate that is a property of the class (`by data`, a member `val`) is kotlinc's
-    // `getX$delegate` accessor over that property's field, not a field of its own (row 15r44a1a3a).
+    // A delegate that is a property of the class (`by data`) has no field of its own: it is read through
+    // the property's field (`member_holder`, `delegate_field_descriptor`). Any other property is refused.
     if matches!(delegate, Expr::GetProperty { .. }) {
         return Err(format!(
-            "{name}: a delegate that is a property of the class is not lowered yet (row 15r44a1a3a)"
+            "{name}: a delegate that is a property of another class, or a property with a custom getter or a `Lazy` type, is not lowered yet (row 15r44a1a3a)"
         ));
     }
+    holder_descriptor(name, delegate)
+}
+
+/// The member property a class member's `by` expression reads (`by data`, a property of the same class): its name,
+/// when it is a plain property of the class, with a backing field, no custom getter, no delegate, no receiver and
+/// not `const`, and not a `Lazy` (`delegated_getter` holds those). `None` for any other delegate.
+/// Derived from kotlinc output (probes `m1`, `m2`): the delegate is the property's own field, so no `name$delegate`
+/// field is written, the constructor reads the property and pops it, and a `private static getX$delegate(C)` returns it
+/// (row 15r44a1a3a).
+pub(super) fn member_holder(
+    initializers: &[kt_front::check::CheckedProperty<'_>],
+    delegate: &Expr<'_>,
+) -> Option<String> {
+    let Expr::GetProperty {
+        property: kt_front::fir::PropertyTarget::Property(target),
+        dispatch: Some(_),
+        extension: None,
+        ..
+    } = delegate
+    else {
+        return None;
+    };
+    // A constructor parameter's property has no initializer entry: it is plain, with its own declaration checked.
+    let declared = initializers
+        .iter()
+        .find(|candidate| candidate.symbol.name == target.name);
+    let plain = target.receiver.is_none()
+        && !code::has_custom_getter(target)
+        && !code::is_const_property(target)
+        && target.modality != Modality::Abstract
+        && declared
+            .is_none_or(|candidate| candidate.getter.is_none() && candidate.delegate.is_none())
+        && !matches!(delegate.ty().class_id(), Some(id) if id.internal_name() == "kotlin/Lazy");
+    plain.then(|| target.name.clone())
+}
+
+/// The descriptor of a class member's delegate read through a property's field (`member_holder`): the type of the
+/// property, as `holder_descriptor` maps it.
+pub(super) fn delegate_field_descriptor(
+    initializers: &[kt_front::check::CheckedProperty<'_>],
+    name: &str,
+    delegate: &Expr<'_>,
+) -> Result<String, String> {
+    if member_holder(initializers, delegate).is_some() {
+        holder_descriptor(name, delegate)
+    } else {
+        delegate_descriptor(name, delegate)
+    }
+}
+
+/// The member property a class property's delegate is read through (`member_holder` of its `by` expression), by name.
+pub(super) fn holder_of(checked: &CheckedClass<'_>, name: &str) -> Option<String> {
+    delegate_of(checked, name)
+        .and_then(|delegate| member_holder(&checked.property_initializers, delegate))
+}
+
+/// The field a property's delegate is read from: the holder property's field (`holder_of`), else the property's own
+/// `name$delegate`.
+pub(super) fn delegate_read_field(checked: &CheckedClass<'_>, name: &str) -> String {
+    holder_of(checked, name).unwrap_or_else(|| format!("{name}$delegate"))
+}
+
+/// The field descriptor of a delegate's type (`Map` as `java.util.Map`, a user class by its name).
+fn holder_descriptor(name: &str, delegate: &Expr<'_>) -> Result<String, String> {
     match delegate.ty() {
         Type::Class { id, .. } if id.internal_name() == "kotlin/Lazy" => Ok(LAZY.to_owned()),
         // A `Map` or `MutableMap` delegate is held as `java.util.Map` (its erasure).
@@ -2184,7 +2283,7 @@ pub(crate) fn delegate_owner(descriptor: &str) -> String {
 pub(super) fn load_delegate(
     code: &mut Code,
     class: &str,
-    name: &str,
+    field: &str,
     delegate: &str,
     object: bool,
 ) {
@@ -2192,7 +2291,7 @@ pub(super) fn load_delegate(
         code.insn(Insn::Field(
             op::GETSTATIC,
             class.to_owned(),
-            format!("{name}$delegate"),
+            field.to_owned(),
             delegate.to_owned(),
         ));
     } else {
@@ -2200,7 +2299,7 @@ pub(super) fn load_delegate(
         code.insn(Insn::Field(
             op::GETFIELD,
             class.to_owned(),
-            format!("{name}$delegate"),
+            field.to_owned(),
             delegate.to_owned(),
         ));
     }
@@ -2215,6 +2314,7 @@ pub(super) fn load_user_delegate(
     class: &str,
     outer: Option<&str>,
     name: &str,
+    field: &str,
     delegate: &str,
     object: bool,
 ) {
@@ -2226,6 +2326,6 @@ pub(super) fn load_user_delegate(
             format!("(){delegate}"),
             false,
         )),
-        None => load_delegate(code, class, name, delegate, object),
+        None => load_delegate(code, class, field, delegate, object),
     }
 }

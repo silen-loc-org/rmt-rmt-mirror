@@ -1470,6 +1470,7 @@ pub(super) fn anonymous_class<'a>(
             generic_getter_descriptor(checked, property, descriptor.clone())
         };
         property_signatures.push(PropertySignature {
+            delegate_method: None,
             type_parameter_offset: 0,
             type_parameters: Vec::new(),
             enum_constructor: false,

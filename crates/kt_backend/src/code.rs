@@ -474,6 +474,9 @@ pub struct Code<'a> {
     /// count moved is written by its switch, which leaves each branch's value on the stack; otherwise its branches are
     /// statements and the `Unit` object is pushed once after the join (see the `When` arm of `expression_inner.rs`).
     pub(crate) switch_lowered: u32,
+    /// Set by `when_expression` for the switch emitter it calls, for a `Unit` `when` value: the emitter takes it and
+    /// pushes the `Unit` object at the end of each branch (row 15r19q5a1a1a). Taken at once, so no nested `when` sees it.
+    pub(crate) unit_when: bool,
     /// The address of the `!!` that initializes a local, and the local's descriptor (row 15u49aabbaaaa).
     pub(crate) not_null_store: Option<(usize, String)>,
     /// The number of line entries when a statement's inline call with a value that is discarded was popped; the

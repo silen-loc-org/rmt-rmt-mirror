@@ -1501,6 +1501,7 @@ pub(super) fn companion_class<'a>(
                         });
                     }
                     property_signatures.push(PropertySignature {
+                        delegate_method: None,
                         type_parameter_offset: 0,
                         type_parameters: Vec::new(),
                         enum_constructor: false,
@@ -1551,11 +1552,6 @@ pub(super) fn companion_class<'a>(
                         .transpose()?;
                     let receiver_parameter = match &property.receiver {
                         Some(recv) => {
-                            if !code::type_argument_refs(&[], &[], recv)?.is_empty() {
-                                return Err(format!(
-                                    "companion {name}: a property with a receiver of a type with arguments is not lowered yet (row 15r44a5f1)"
-                                ));
-                            }
                             if !property.type_params.is_empty() {
                                 return Err(format!(
                                     "companion {name}: a generic property with a receiver is not lowered yet (row 15r44a5f3)"
@@ -1567,8 +1563,8 @@ pub(super) fn companion_class<'a>(
                                 name: "<this>".to_owned(),
                                 class_name: code::metadata_class(recv)?,
                                 nullable: code::is_marked_nullable(recv),
-                                type_parameter: None,
-                                arguments: Vec::new(),
+                                type_parameter: code::type_parameter_reference(&[], &[], recv),
+                                arguments: code::type_argument_refs(&[], &[], recv)?,
                                 declares_default: false,
                                 alias: code::type_alias_ref(&[], &[], recv)?,
                                 extension: recv.is_extension_function(),
@@ -1602,13 +1598,25 @@ pub(super) fn companion_class<'a>(
                         None,
                         facades,
                     )?;
-                    getter_method.signature =
-                        generic_property_signature(&property.ty, &[], facades)?.map(|signature| {
-                            format!(
-                                "({}){signature}",
-                                receiver_descriptor.as_deref().unwrap_or("")
-                            )
-                        });
+                    // A receiver with type arguments is written in its generic form (`(Ljava/util/List<Ljava/lang/String;>;)`),
+                    // then the value's signature or descriptor. Derived from kotlinc output (probes `h1`, `h3` of row 15r44a5f1;
+                    // upstream not fetched), the same shape as `class/member_extension.rs:member_extension_getter_signature`.
+                    getter_method.signature = match &property.receiver {
+                        Some(recv) if code::has_type_arguments(recv) => Some(format!(
+                            "({}){}",
+                            code::parameter_generic_descriptor(recv, &[], facades)?,
+                            generic_property_signature(&property.ty, &[], facades)?
+                                .unwrap_or_else(|| descriptor.clone())
+                        )),
+                        _ => generic_property_signature(&property.ty, &[], facades)?.map(
+                            |signature| {
+                                format!(
+                                    "({}){signature}",
+                                    receiver_descriptor.as_deref().unwrap_or("")
+                                )
+                            },
+                        ),
+                    };
                     let mut group = vec![getter_method];
                     if jvm_static_property(property) {
                         group.push(property_annotations_method(
@@ -1621,6 +1629,7 @@ pub(super) fn companion_class<'a>(
                         group,
                     ));
                     property_signatures.push(PropertySignature {
+                        delegate_method: None,
                         type_parameter_offset: 0,
                         type_parameters: Vec::new(),
                         enum_constructor: false,
@@ -1737,6 +1746,7 @@ pub(super) fn companion_class<'a>(
                             &getter,
                             &descriptor,
                             field,
+                            &format!("{}$delegate", property.name),
                             index,
                             true,
                             (!interface_outer).then_some(outer.as_str()),
@@ -1763,6 +1773,7 @@ pub(super) fn companion_class<'a>(
                                     &getter,
                                     &descriptor,
                                     (field, get),
+                                    &format!("{}$delegate", property.name),
                                     index,
                                     true,
                                     (!interface_outer).then_some(outer.as_str()),
@@ -1803,6 +1814,7 @@ pub(super) fn companion_class<'a>(
                                     property,
                                     &descriptor,
                                     field,
+                                    &format!("{}$delegate", property.name),
                                     index,
                                     true,
                                     (!interface_outer).then_some(outer.as_str()),
@@ -1833,6 +1845,7 @@ pub(super) fn companion_class<'a>(
                                     &descriptor,
                                     field,
                                     set,
+                                    &format!("{}$delegate", property.name),
                                     index,
                                     true,
                                     (!interface_outer).then_some(outer.as_str()),
@@ -1863,6 +1876,7 @@ pub(super) fn companion_class<'a>(
                         group,
                     ));
                     property_signatures.push(PropertySignature {
+                        delegate_method: None,
                         type_parameter_offset: 0,
                         type_parameters: Vec::new(),
                         enum_constructor: false,
@@ -1972,6 +1986,7 @@ pub(super) fn companion_class<'a>(
                         group,
                     ));
                     property_signatures.push(PropertySignature {
+                        delegate_method: None,
                         type_parameter_offset: 0,
                         type_parameters: Vec::new(),
                         enum_constructor: false,
@@ -2245,6 +2260,7 @@ pub(super) fn companion_class<'a>(
                 let synthetic_method = (jvm_static || code::property_published_api(property))
                     .then(|| format!("{getter}$annotations"));
                 property_signatures.push(PropertySignature {
+                    delegate_method: None,
                     type_parameter_offset: 0,
                     type_parameters: Vec::new(),
                     enum_constructor: false,

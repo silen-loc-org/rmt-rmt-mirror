@@ -387,8 +387,15 @@ pub fn enum_when<'a>(
     owner: &str,
     enum_class: &str,
     nullable: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     code.switch_lowered += 1;
+    let unit_switch = std::mem::take(&mut code.unit_when);
+    // A switched `Unit` value: each branch leaves its own `Unit` on the stack (`when_branch` pushes it).
+    let result = if unit_switch {
+        Some("Lkotlin/Unit;")
+    } else {
+        result
+    };
     number_nested(facades, owner, branches);
     let mut cases: Vec<(i32, usize)> = Vec::new();
     let mut else_index = None;
@@ -541,7 +548,9 @@ pub fn enum_when<'a>(
     code.mark(default_label);
     match else_index {
         Some(index) => {
-            if !matches!(branches[index].body, Expr::Block { .. }) {
+            if unit_switch {
+                code.line_again(branches[index].line);
+            } else if !matches!(branches[index].body, Expr::Block { .. }) {
                 code.line(branches[index].line);
             }
             code::when_branch(code, facades, &branches[index].body, result)?;
@@ -565,5 +574,5 @@ pub fn enum_when<'a>(
         None => {}
     }
     code.mark(end);
-    Ok(())
+    Ok(unit_switch)
 }

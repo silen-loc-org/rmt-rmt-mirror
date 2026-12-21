@@ -10,6 +10,7 @@ pub(super) fn delegated_user_getter(
     getter: &str,
     descriptor: &str,
     (delegate, get): (&str, &str),
+    field: &str,
     index: usize,
     object: bool,
     outer: Option<&str>,
@@ -19,7 +20,15 @@ pub(super) fn delegated_user_getter(
     code.mark(start);
     code.this_local(class, start);
     code.line(line);
-    load_user_delegate(&mut code, class, outer, &property.name, delegate, object);
+    load_user_delegate(
+        &mut code,
+        class,
+        outer,
+        &property.name,
+        field,
+        delegate,
+        object,
+    );
     code.insn(Insn::Var(op::ALOAD, 0));
     code.insn(Insn::Field(
         op::GETSTATIC,
@@ -99,6 +108,7 @@ pub(super) fn delegated_user_setter(
     descriptor: &str,
     delegate: &str,
     set: &str,
+    field: &str,
     index: usize,
     object: bool,
     outer: Option<&str>,
@@ -125,7 +135,15 @@ pub(super) fn delegated_user_setter(
         ));
     }
     code.line(line);
-    load_user_delegate(&mut code, class, outer, &property.name, delegate, object);
+    load_user_delegate(
+        &mut code,
+        class,
+        outer,
+        &property.name,
+        field,
+        delegate,
+        object,
+    );
     code.insn(Insn::Var(op::ALOAD, 0));
     code.insn(Insn::Field(
         op::GETSTATIC,
@@ -222,7 +240,13 @@ pub(super) fn delegated_interface_getter(
     code.mark(start);
     code.this_local(class, start);
     code.line(line);
-    load_delegate(&mut code, class, &property.name, delegate, object);
+    load_delegate(
+        &mut code,
+        class,
+        &format!("{}$delegate", property.name),
+        delegate,
+        object,
+    );
     code.insn(Insn::Var(op::ALOAD, 0));
     code.insn(Insn::Field(
         op::GETSTATIC,
@@ -296,7 +320,13 @@ pub(super) fn delegated_interface_setter(
         ));
     }
     code.line(line);
-    load_delegate(&mut code, class, &property.name, delegate, object);
+    load_delegate(
+        &mut code,
+        class,
+        &format!("{}$delegate", property.name),
+        delegate,
+        object,
+    );
     code.insn(Insn::Var(op::ALOAD, 0));
     code.insn(Insn::Field(
         op::GETSTATIC,
@@ -416,6 +446,58 @@ pub(crate) fn map_getter_body(
     Ok(())
 }
 
+/// The private static `getX$delegate(C)` of a class member delegated to another property of the class (`by data`): it
+/// returns that property's field, `aload_0; getfield data; areturn`, on the member's line. Its receiver is the parameter
+/// `<this>` (derived from kotlinc output, probe `m1`: `private static Object getLabel$delegate(C)`, written after the
+/// property's setter; row 15r44a1a3a).
+pub(super) fn delegated_holder_accessor(
+    class: &str,
+    line: u32,
+    getter: &str,
+    field: &str,
+    descriptor: &str,
+    object: bool,
+) -> MethodNode {
+    let mut code = Code::default();
+    let start = code.new_label();
+    code.mark(start);
+    code.anonymous_parameter("<this>", &format!("L{class};"), start);
+    code.line(line);
+    // An object's field is static, read without the receiver (probe `m3`: `getstatic data; areturn`).
+    if object {
+        code.insn(Insn::Field(
+            op::GETSTATIC,
+            class.to_owned(),
+            field.to_owned(),
+            descriptor.to_owned(),
+        ));
+    } else {
+        code.insn(Insn::Var(op::ALOAD, 0));
+        code.insn(Insn::Field(
+            op::GETFIELD,
+            class.to_owned(),
+            field.to_owned(),
+            descriptor.to_owned(),
+        ));
+    }
+    code.return_value("Ljava/lang/Object;");
+    let end = code.new_label();
+    code.mark(end);
+    MethodNode {
+        access: op::ACC_PRIVATE | op::ACC_STATIC,
+        name: format!("{getter}$delegate"),
+        descriptor: format!("(L{class};)Ljava/lang/Object;"),
+        signature: None,
+        exceptions: Vec::new(),
+        visible_annotations: Vec::new(),
+        invisible_annotations: Vec::new(),
+        visible_parameter_annotations: Vec::new(),
+        annotable_parameters: None,
+        invisible_parameter_annotations: Vec::new(),
+        code: Some(code.finish(end)),
+    }
+}
+
 /// The getter of a property delegated to a `Map`: `MapsKt.getOrImplicitDefaultNullable(this.x$delegate,
 /// property.name)`, cast to the property's type (derived from kotlinc output, fixture `delegprop15r44a1a3`).
 #[allow(clippy::too_many_arguments)]
@@ -426,6 +508,7 @@ pub(super) fn delegated_map_getter(
     getter: &str,
     descriptor: &str,
     delegate: &str,
+    field: &str,
     index: usize,
     object: bool,
     outer: Option<&str>,
@@ -441,7 +524,7 @@ pub(super) fn delegated_map_getter(
         descriptor,
         class,
         index,
-        |code| load_user_delegate(code, class, outer, &property.name, delegate, object),
+        |code| load_user_delegate(code, class, outer, &property.name, field, delegate, object),
     )?;
     let end = code.new_label();
     code.mark(end);
@@ -566,6 +649,7 @@ pub(super) fn delegated_map_setter(
     property: &kt_front::symbols::PropertySymbol<'_>,
     descriptor: &str,
     delegate: &str,
+    field: &str,
     index: usize,
     object: bool,
     outer: Option<&str>,
@@ -575,7 +659,11 @@ pub(super) fn delegated_map_setter(
     code.mark(start);
     code.this_local(class, start);
     let slot = code.anonymous_parameter("<set-?>", descriptor, start);
-    if nullability(&property.ty) == Some(NOT_NULL)
+    // A `private` property's setter (or one with a `private set`) has no parameter null check, as in `delegated_user_setter`
+    // (derived from kotlinc output, probe `p1`).
+    let checked = property.visibility != Visibility::Private && !code::private_setter(property);
+    if checked
+        && nullability(&property.ty) == Some(NOT_NULL)
         && (descriptor.starts_with('L') || descriptor.starts_with('['))
     {
         code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
@@ -596,7 +684,7 @@ pub(super) fn delegated_map_setter(
         slot,
         class,
         index,
-        |code| load_user_delegate(code, class, outer, &property.name, delegate, object),
+        |code| load_user_delegate(code, class, outer, &property.name, field, delegate, object),
     )?;
     let end = code.new_label();
     code.mark(end);
@@ -611,7 +699,9 @@ pub(super) fn delegated_map_setter(
         visible_parameter_annotations: Vec::new(),
         annotable_parameters: None,
         invisible_parameter_annotations: match nullability(&property.ty) {
-            Some(nullability) if descriptor.starts_with('L') || descriptor.starts_with('[') => {
+            Some(nullability)
+                if checked && (descriptor.starts_with('L') || descriptor.starts_with('[')) =>
+            {
                 vec![vec![annotation(nullability)]]
             }
             _ => Vec::new(),
@@ -1184,6 +1274,7 @@ pub(super) fn interface_class<'a>(
         // An abstract `var` is a `var` with a setter (`IS_VAR`, `HAS_SETTER`).
         let abstract_var = property.is_var && !default_getter;
         property_signatures.push(PropertySignature {
+            delegate_method: None,
             type_parameter_offset: 0,
             type_parameters: Vec::new(),
             enum_constructor: false,
@@ -1827,6 +1918,7 @@ pub(super) fn enum_class<'a>(
         let private_prop = property.visibility == Visibility::Private;
         let jvm_field = code::is_jvm_field(property);
         enum_property_signatures.push(PropertySignature {
+            delegate_method: None,
             type_parameter_offset: 0,
             type_parameters: Vec::new(),
             enum_constructor: true,
@@ -2145,6 +2237,7 @@ pub(super) fn enum_body_property_signature(
         0
     };
     Ok(PropertySignature {
+        delegate_method: None,
         type_parameter_offset: 0,
         type_parameters: Vec::new(),
         enum_constructor: false,

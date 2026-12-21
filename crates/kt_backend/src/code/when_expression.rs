@@ -202,6 +202,19 @@ pub(super) fn print_parameter(descriptor: &str, ty: &Type) -> Result<String, Str
     })
 }
 
+/// The descriptor of the `Unit` object (`kotlin/Unit.INSTANCE`).
+pub(super) const UNIT_DESCRIPTOR: &str = "Lkotlin/Unit;";
+
+/// The value of a `when` lowered by a switch: the `Unit` object when the switch took a `Unit` value (its branches each
+/// push their own `Unit`), else its `result` (`V` for a statement).
+fn switch_value(unit_switch: bool, result: Option<&str>) -> String {
+    if unit_switch {
+        UNIT_DESCRIPTOR.to_owned()
+    } else {
+        result.unwrap_or("V").to_owned()
+    }
+}
+
 pub(super) fn is_unit(ty: &Type) -> bool {
     matches!(ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Unit")
 }
@@ -509,6 +522,18 @@ pub(crate) fn when_branch<'a>(
             code.object_branch = 0;
             code.branch_block = false;
             let mut pushed = pushed?;
+            // A statement branch of a switched `Unit` value (`{ println(2) }`) pushes the `Unit` object after it, as
+            // kotlinc does at the end of each branch (derived from kotlinc output, probe w3: `invokevirtual println;
+            // getstatic kotlin/Unit.INSTANCE; goto`; row 15r19q5a1a1a).
+            if descriptor == UNIT_DESCRIPTOR && pushed == "V" {
+                code.insn(Insn::Field(
+                    op::GETSTATIC,
+                    "kotlin/Unit".to_owned(),
+                    "INSTANCE".to_owned(),
+                    "Lkotlin/Unit;".to_owned(),
+                ));
+                pushed = UNIT_DESCRIPTOR.to_owned();
+            }
             // An erased read of a type parameter as the primitive `when` (`1 -> w.v` of a `W<Int>`) is unboxed in its
             // branch (derived from kotlinc output, row 15u37l2ma).
             pushed = unbox_erased_checked(code, body, pushed, descriptor, false)?;
@@ -984,17 +1009,21 @@ pub(super) fn when_expression<'a>(
     exhaustive: bool,
     line: u32,
 ) -> Result<String, String> {
+    // A `Unit` value whose switch lowers pushes its `Unit` per branch (`unit_when`, taken by the switch emitter).
+    let unit_when = std::mem::take(&mut code.unit_when);
     let Some((temporary, value)) = subject else {
         // A subject-less `when` whose conditions compare one `Int` local with constants is switched on that local,
         // as a `when` over it would be (`Kotlin: SwitchGenerator.generate`).
         if let Some((variable, slot)) = switch_variable(code, branches) {
-            int_when(code, facades, variable, slot, branches, result, None)?;
-            return Ok(result.unwrap_or("V").to_owned());
+            code.unit_when = unit_when;
+            let unit_switch = int_when(code, facades, variable, slot, branches, result, None)?;
+            return Ok(switch_value(unit_switch, result));
         }
         // The same over a non-null `String` local: `string_when` switches on its `hashCode()` and reads the local
         // in each `equals`, no copy (the subject's temporary is the local itself).
         if let Some((variable, slot, cases)) = string_switch_variable(code, branches) {
-            string_when(
+            code.unit_when = unit_when;
+            let unit_switch = string_when(
                 code,
                 facades,
                 variable,
@@ -1003,7 +1032,7 @@ pub(super) fn when_expression<'a>(
                 &cases,
                 result,
             )?;
-            return Ok(result.unwrap_or("V").to_owned());
+            return Ok(switch_value(unit_switch, result));
         }
         conditional_when(code, facades, branches, result, exhaustive, line, true)?;
         return Ok(result.unwrap_or("V").to_owned());
@@ -1128,7 +1157,8 @@ pub(super) fn when_expression<'a>(
     {
         let descriptor = expression(code, facades, value)?;
         let owner = code.owner.clone();
-        crate::enum_when::enum_when(
+        code.unit_when = unit_when;
+        let unit_switch = crate::enum_when::enum_when(
             code,
             facades,
             *temporary,
@@ -1143,7 +1173,7 @@ pub(super) fn when_expression<'a>(
             is_nullable(&value.ty()),
         )?;
         code.free_temporaries(saved);
-        return Ok(result.unwrap_or("V").to_owned());
+        return Ok(switch_value(unit_switch, result));
     }
     let subject_scope = named_subject.as_ref().map(|_| code.open_scope());
     // An `Int` subject that is not a local and is read by a range condition (`in 0..50`) is stored to a temporary
@@ -1389,13 +1419,16 @@ pub(super) fn when_expression<'a>(
         code.free_temporaries(saved);
         return Ok(result.unwrap_or("V").to_owned());
     }
+    // Set when a switch took a `Unit` value (its branches each push their `Unit`).
+    let mut unit_switch = false;
     // A `Char` subject is switched on as an `int` (`lookupswitch` over the char codes, fixture whenchar15u34).
     if descriptor == "I" || descriptor == "C" {
         // An `Int` subject that expanded inline (`when (c.code)`) leaves kotlinc's last line reset:
         // the `when`'s line is marked after the subject, and a single case's `nop` keeps that entry.
         // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitWhen
         let subject_mark = (slot == u16::MAX && expands_inline(value) && line != 0).then_some(line);
-        int_when(
+        code.unit_when = unit_when;
+        unit_switch = int_when(
             code,
             facades,
             *temporary,
@@ -1406,7 +1439,8 @@ pub(super) fn when_expression<'a>(
         )?;
     } else if let Some(enum_class) = enum_class {
         let owner = code.owner.clone();
-        crate::enum_when::enum_when(
+        code.unit_when = unit_when;
+        unit_switch = crate::enum_when::enum_when(
             code,
             facades,
             *temporary,
@@ -1432,7 +1466,8 @@ pub(super) fn when_expression<'a>(
             *temporary,
         )
     {
-        string_when(
+        code.unit_when = unit_when;
+        unit_switch = string_when(
             code,
             facades,
             *temporary,
@@ -1461,7 +1496,7 @@ pub(super) fn when_expression<'a>(
         code.close_scope(scope, end);
     }
     code.free_temporaries(saved);
-    Ok(result.unwrap_or("V").to_owned())
+    Ok(switch_value(unit_switch, result))
 }
 
 /// A `when` over a platform `Int!`/`Long!` call with constant conditions (`when (ai(n)) { 1 -> .. }`).
@@ -1717,7 +1752,9 @@ pub(super) fn int_when<'a>(
     branches: &[kt_front::fir::WhenBranch<'a>],
     result: Option<&str>,
     subject_mark: Option<u32>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let unit_wanted = std::mem::take(&mut code.unit_when);
+    let mut unit_switched = false;
     // A `Char` local switched on as an `int` keeps its `Char` descriptor: the switch reads the local's slot, and the
     // local is still read as a `char` (a template appends `append(C)`, row 15u39e2a). Derived from kotlinc output, probe `e2a`.
     let descriptor = match code.slots.get(&temporary) {
@@ -1763,6 +1800,13 @@ pub(super) fn int_when<'a>(
     let stacked = slot == u16::MAX;
     if cases.len() > 1 {
         code.switch_lowered += 1;
+        // A switched `Unit` value: each branch leaves its own `Unit` on the stack (`when_branch` pushes it).
+        let result = if unit_wanted {
+            Some(UNIT_DESCRIPTOR)
+        } else {
+            result
+        };
+        unit_switched = unit_wanted;
         if !stacked {
             code.load("I", slot);
         }
@@ -1816,7 +1860,11 @@ pub(super) fn int_when<'a>(
         }
         code.mark(else_label);
         if let Some(index) = else_index {
-            if !matches!(branches[index].body, Expr::Block { .. }) {
+            // The `else` of a switched `Unit` value has an entry even as a block, and on the line of the branch before it
+            // (derived from kotlinc output, probes w3, w6: `line 2: 45` after `line 2: 0`).
+            if unit_switched {
+                code.line_again(branches[index].line);
+            } else if !matches!(branches[index].body, Expr::Block { .. }) {
                 when_entry_line(code, result, &branches[index], index > 0);
             }
             when_branch(code, facades, &branches[index].body, result)?;
@@ -1861,7 +1909,7 @@ pub(super) fn int_when<'a>(
         when_branch(code, facades, &branches[index].body, result)?;
         code.branch_last = false;
     }
-    Ok(())
+    Ok(unit_switched)
 }
 
 /// The cases of a `when` over a non-null `String` subject that kotlinc lowers as a switch on the
@@ -1944,8 +1992,15 @@ pub(super) fn string_when<'a>(
     branches: &[kt_front::fir::WhenBranch<'a>],
     cases: &[(String, usize)],
     result: Option<&str>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     code.switch_lowered += 1;
+    let unit_switch = std::mem::take(&mut code.unit_when);
+    // A switched `Unit` value: each branch leaves its own `Unit` on the stack (`when_branch` pushes it).
+    let result = if unit_switch {
+        Some(UNIT_DESCRIPTOR)
+    } else {
+        result
+    };
     const STRING: &str = "Ljava/lang/String;";
     if local {
         code.load(STRING, slot);
@@ -2046,13 +2101,15 @@ pub(super) fn string_when<'a>(
     }
     code.mark(default);
     if let Some(index) = else_index {
-        if !matches!(branches[index].body, Expr::Block { .. }) {
+        if unit_switch {
+            code.line_again(branches[index].line);
+        } else if !matches!(branches[index].body, Expr::Block { .. }) {
             code.line(branches[index].line);
         }
         when_branch(code, facades, &branches[index].body, result)?;
     }
     code.mark(end);
-    Ok(())
+    Ok(unit_switch)
 }
 
 /// `when` over a class subject: one `instanceof` check per branch, in order. The subject is copied

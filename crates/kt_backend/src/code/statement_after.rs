@@ -1225,7 +1225,11 @@ pub(super) fn operands<'a>(
     }
     let first = match descriptor(&left.ty()) {
         Ok(kind) if matches!(kind.as_str(), "I" | "J") => {
-            platform_receiver(code, facades, left, &kind)?
+            if keeps_wrapper(left, right) {
+                push_compared_wrapper(code, facades, left, right)?
+            } else {
+                platform_receiver(code, facades, left, &kind)?
+            }
         }
         _ => expression(code, facades, left)?,
     };
@@ -1249,16 +1253,34 @@ pub(super) fn operands_after<'a>(
     first: String,
     right: &Expr<'a>,
 ) -> Result<String, String> {
-    // A platform `Int!` compared with another kind (`p < 3L`): kotlinc reads the wrapper through a null-tested
-    // `Long` conversion (`dup; ifnull; intValue; i2l; Long.valueOf; ...; longValue`), not the plain unboxing rmt
-    // writes (probe `r44f2`, `p3b`). Refused until that shape is lowered (row 15r44f2b).
-    if (matches!(left.ty(), Type::Flexible(..)) || matches!(right.ty(), Type::Flexible(..)))
-        && let (Ok(left_desc), Ok(right_desc)) = (descriptor(&left.ty()), descriptor(&right.ty()))
-        && left_desc != right_desc
-    {
-        return Err("a comparison of a platform boxed operand with another kind is not lowered yet (row 15r44f2b)".to_owned());
+    // A platform `Int!` (or `Long!`) compared with another kind (`p < 3L`): kotlinc reads the wrapper through a
+    // null-tested conversion, `dup; ifnull; intValue; i2l; Long.valueOf; goto; pop; aconst_null; Long.longValue`,
+    // not the plain unboxing (derived from kotlinc output, fixture `platcmp15r44f2b`). The left wrapper is converted
+    // here, before the right operand is pushed (row 15r44f2b).
+    let target = match (descriptor(&left.ty()), descriptor(&right.ty())) {
+        (Ok(left), Ok(right)) => promoted_kind(&left, &right),
+        _ => None,
+    };
+    let flexible_left = matches!(left.ty(), Type::Flexible(..));
+    let flexible_right = matches!(right.ty(), Type::Flexible(..));
+    let mixed = (flexible_left || flexible_right)
+        && descriptor(&left.ty()).ok() != descriptor(&right.ty()).ok();
+    let refused = || {
+        "a comparison of a platform boxed operand with another kind is not lowered yet (row 15r44f2b1)".to_owned()
+    };
+    if mixed && flexible_left && flexible_right {
+        return Err(refused());
     }
-    let first = unbox_erased_operand(code, left, first)?;
+    let left_null =
+        target.and_then(|kind| null_tested_wrapper(left, &first, kind).map(|own| (own, kind)));
+    // A platform wrapper left pushed boxed (`keeps_wrapper`) is converted by the null-tested conversion only.
+    if mixed && flexible_left && left_null.is_none() && first.starts_with('L') {
+        return Err(refused());
+    }
+    let first = match left_null {
+        Some((own, kind)) => null_tested_conversion(code, own, kind),
+        None => unbox_erased_operand(code, left, first)?,
+    };
     // A `Long`, `Float` or `Double` compared with an `Int` literal (`seconds >= 0`, `x < 2`): kotlinc makes the
     // literal that kind's constant (`lconst_0`, `lcmp`; `ldc2_w 2.0d`, `dcmpg`), derived from kotlinc output.
     // An `Int` constant read (`Int.MAX_VALUE`, `Int.MIN_VALUE`) is folded the same way (`s > Int.MAX_VALUE` is
@@ -1305,8 +1327,14 @@ pub(super) fn operands_after<'a>(
     {
         code.line_mark(*line);
     }
-    let second = expression(code, facades, right)?;
-    let second = unbox_erased_operand(code, right, second)?;
+    let second = push_compared_wrapper(code, facades, right, left)?;
+    let second = match target
+        .and_then(|kind| null_tested_wrapper(right, &second, kind).map(|own| (own, kind)))
+    {
+        Some((own, kind)) => null_tested_conversion(code, own, kind),
+        None if mixed && flexible_right && second.starts_with('L') => return Err(refused()),
+        None => unbox_erased_operand(code, right, second)?,
+    };
     let second = match target {
         Some(kind) if numeric_pushed(&second) => convert_to_kind(code, &second, kind),
         _ => second,
@@ -1315,6 +1343,90 @@ pub(super) fn operands_after<'a>(
         return Err("a comparison of other types is not lowered yet (row 15r44f)".to_owned());
     }
     Ok(first)
+}
+
+/// Whether `expr`, a platform `Int!`/`Long!` local or Java call (not `valueOf`), is compared with `other` of a kind it
+/// is converted to (`p < 3L`): it is pushed as its wrapper, for `null_tested_wrapper`.
+fn keeps_wrapper(expr: &Expr<'_>, other: &Expr<'_>) -> bool {
+    let Some(own) = platform_wrapper_primitive(expr) else {
+        return false;
+    };
+    let is_local = matches!(expr, Expr::GetLocal { .. });
+    let is_java_call = matches!(expr, Expr::Call { function, .. }
+        if matches!(function.origin, Origin::Java) && function.name != "valueOf");
+    let Ok(other) = descriptor(&other.ty()) else {
+        return false;
+    };
+    (is_local || is_java_call) && promoted_kind(own, &other).is_some_and(|kind| kind != own)
+}
+
+/// Pushes a comparison operand; a platform wrapper that `keeps_wrapper` is pushed as its wrapper (a local is read
+/// without its unboxing, a Java call without `platform_receiver`'s unboxing), so `null_tested_wrapper` converts it.
+fn push_compared_wrapper<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    expr: &Expr<'a>,
+    other: &Expr<'a>,
+) -> Result<String, String> {
+    if !keeps_wrapper(expr, other) {
+        return expression(code, facades, expr);
+    }
+    code.keep_platform_wrapper = matches!(expr, Expr::GetLocal { .. });
+    code.boxed_store = matches!(expr, Expr::Call { .. });
+    let pushed = expression(code, facades, expr);
+    code.keep_platform_wrapper = false;
+    code.boxed_store = false;
+    pushed
+}
+
+/// The primitive (`I` or `J`) of a platform operand pushed as its wrapper, when a comparison converts it to a
+/// different kind `target` (`J`, `F` or `D`): that conversion is null-tested (`null_tested_conversion`).
+fn null_tested_wrapper(expr: &Expr<'_>, pushed: &str, target: &str) -> Option<&'static str> {
+    let own = platform_wrapper_primitive(expr)?;
+    (pushed == crate::lambda::boxed(own) && own != target && matches!(target, "J" | "F" | "D"))
+        .then_some(own)
+}
+
+/// Converts the platform wrapper `own` on the stack to the compared kind `kind` as kotlinc does (derived from
+/// kotlinc output, fixture `platcmp15r44f2b`):`dup; ifnull L; intValue; i2l; Long.valueOf; goto E; L: pop; aconst_null;
+/// E: longValue`. The wrapper is read without a `checkcast`, as a call's wrapper is. A `null` throws at the
+/// accessor of `kind`, as kotlinc's does.
+fn null_tested_conversion<'a>(
+    code: &mut Code<'a>,
+    own: &'static str,
+    kind: &'static str,
+) -> String {
+    let null = code.new_label();
+    let end = code.new_label();
+    code.op(op::DUP);
+    code.insn(Insn::Jump(op::IFNULL, null));
+    wrapper_value(code, own);
+    convert_to_kind(code, own, kind);
+    crate::lambda::box_value(code, kind);
+    code.insn(Insn::Jump(op::GOTO, end));
+    code.mark(null);
+    code.op(op::POP);
+    code.op(op::ACONST_NULL);
+    code.mark(end);
+    wrapper_value(code, kind);
+    kind.to_owned()
+}
+
+/// `intValue`, `longValue`, `floatValue` or `doubleValue` of the wrapper of the primitive `prim`, on the stack.
+fn wrapper_value<'a>(code: &mut Code<'a>, prim: &str) {
+    let (owner, method, descriptor) = match prim {
+        "I" => ("java/lang/Integer", "intValue", "()I"),
+        "J" => ("java/lang/Long", "longValue", "()J"),
+        "F" => ("java/lang/Float", "floatValue", "()F"),
+        _ => ("java/lang/Double", "doubleValue", "()D"),
+    };
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        owner.to_owned(),
+        method.to_owned(),
+        descriptor.to_owned(),
+        false,
+    ));
 }
 
 /// An operand of a comparison read from an erased generic (`p.first` of a `Pair<Int, String?>`,

@@ -387,6 +387,9 @@ pub fn class<'a>(
         // A property with a getter expression and no initializer has no backing field. A delegated
         // property's field holds its delegate, `name$delegate`, which is a `Lazy`.
         let delegate = delegate_of(checked, &property.name);
+        // A delegate that is another property of the class (`by data`) has no field of its own: the property's
+        // getter and setter read that property's field (row 15r44a1a3a). An object's and a private one are not lowered yet.
+        let holder = holder_of(checked, &property.name);
         // An `override` or `open` property has the open modality in its flags.
         let overriding = overrides(property) || property.modality == Modality::Open;
         // A user-delegated private, public or open property is lowered (fixture `delegprop15r44a1a6`), and a
@@ -403,13 +406,20 @@ pub fn class<'a>(
             ));
         }
         let delegate_field = delegate
-            .map(|delegate| delegate_descriptor(&property.name, delegate))
+            .map(|delegate| {
+                delegate_field_descriptor(&checked.property_initializers, &property.name, delegate)
+            })
             .transpose()?;
+        let own_delegate_field = if holder.is_some() {
+            None
+        } else {
+            delegate_field.clone()
+        };
         let is_abstract = property.modality == Modality::Abstract;
         // A `lateinit` property always has its field, public for a non-private one (fixture `lateinit15r19m`).
         let has_field = !is_abstract
             && (property.is_lateinit
-                || delegate.is_some()
+                || (delegate.is_some() && holder.is_none())
                 || property.constructor_parameter.is_some()
                 || checked.property_initializers.iter().any(|initialized| {
                     initialized.symbol.name == property.name && initialized.initializer.is_some()
@@ -545,9 +555,16 @@ pub fn class<'a>(
                 .map_or(0, |declaration| declaration.order),
             has_field,
             receiver: member_extension_receiver(property, &class_scope, &property_scope)?,
-            field_name: delegate_field
+            field_name: own_delegate_field
                 .as_ref()
                 .map(|_| format!("{}$delegate", property.name)),
+            // A holder's delegate has no field: its synthetic `getX$delegate(C)` is written instead (row 15r44a1a3a).
+            delegate_method: holder.as_ref().map(|_| {
+                (
+                    format!("{getter}$delegate"),
+                    format!("(L{name};)Ljava/lang/Object;"),
+                )
+            }),
             // A `private set` of a wider property is not the default setter: its flags are the not-default
             // bit and the setter's visibility, and its `value` parameter is written (kotlinc
             // `DescriptorSerializer.propertyProto`: `accessorFlags != defaultAccessorFlags`, `!setter.isDefault`).
@@ -591,7 +608,7 @@ pub fn class<'a>(
             arguments: code::type_argument_refs(&class_scope, &property_scope, &property.ty)?,
             // The field's descriptor is written when the class id does not map to it (a type parameter,
             // a nullable primitive, an `Array`) or for an anonymous class (`field_descriptor_written`).
-            field_descriptor: delegate_field.clone().or_else(|| {
+            field_descriptor: own_delegate_field.clone().or_else(|| {
                 (has_field
                     && (field_descriptor_written(&property.ty, &descriptor)
                         || (anonymous_class_type(&property.ty)
@@ -1058,6 +1075,8 @@ pub fn class<'a>(
     let mut groups: Vec<((u32, u32), Vec<MethodNode>)> = Vec::new();
     let mut property_groups: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
+    // The synthetic `getX$delegate` of a delegate that is another property's field, written after its setter.
+    let mut holder_accessors: Vec<(String, MethodNode)> = Vec::new();
     for (property, getter, descriptor) in &getters {
         // A getter is on the line of its property, or of its constructor parameter.
         let line = property_line(property, checked);
@@ -1097,7 +1116,11 @@ pub fn class<'a>(
             }
         } else if user_delegate(checked, &property.name).is_some_and(|a| a.map) {
             let delegate_field = match delegate_of(checked, &property.name) {
-                Some(delegate) => delegate_descriptor(&property.name, delegate)?,
+                Some(delegate) => delegate_field_descriptor(
+                    &checked.property_initializers,
+                    &property.name,
+                    delegate,
+                )?,
                 None => return Err(format!("{}: a delegate is missing", property.name)),
             };
             delegated_map_getter(
@@ -1107,13 +1130,18 @@ pub fn class<'a>(
                 getter,
                 descriptor,
                 &delegate_field,
+                &delegate_read_field(checked, &property.name),
                 user_delegate_index(checked, &property.name),
                 object,
                 None,
             )?
         } else if user_delegate(checked, &property.name).is_some_and(|a| a.interface) {
             let delegate_field = match delegate_of(checked, &property.name) {
-                Some(delegate) => delegate_descriptor(&property.name, delegate)?,
+                Some(delegate) => delegate_field_descriptor(
+                    &checked.property_initializers,
+                    &property.name,
+                    delegate,
+                )?,
                 None => return Err(format!("{}: a delegate is missing", property.name)),
             };
             delegated_interface_getter(
@@ -1129,7 +1157,11 @@ pub fn class<'a>(
         } else if let Some(accessors) = user_delegate(checked, &property.name) {
             let (get, _) = accessor_descriptors(accessors, &property.name, descriptor)?;
             let delegate_field = match delegate_of(checked, &property.name) {
-                Some(delegate) => delegate_descriptor(&property.name, delegate)?,
+                Some(delegate) => delegate_field_descriptor(
+                    &checked.property_initializers,
+                    &property.name,
+                    delegate,
+                )?,
                 None => return Err(format!("{}: a delegate is missing", property.name)),
             };
             delegated_user_getter(
@@ -1139,6 +1171,7 @@ pub fn class<'a>(
                 getter,
                 descriptor,
                 (&delegate_field, &get),
+                &delegate_read_field(checked, &property.name),
                 user_delegate_index(checked, &property.name),
                 object,
                 None,
@@ -1183,6 +1216,19 @@ pub fn class<'a>(
             member_key(line, property_order(checked, &property.name)),
             vec![method],
         ));
+        if let Some(holder) = holder_of(checked, &property.name)
+            && let Some(delegate) = delegate_of(checked, &property.name)
+        {
+            let holder_descriptor = delegate_field_descriptor(
+                &checked.property_initializers,
+                &property.name,
+                delegate,
+            )?;
+            holder_accessors.push((
+                property.name.clone(),
+                delegated_holder_accessor(&name, line, getter, &holder, &holder_descriptor, object),
+            ));
+        }
     }
     // A private property has no setter method, unless it has a custom setter: then the setter is
     // written, private (kotlinc, fixture `privset15r19k`).
@@ -1214,7 +1260,11 @@ pub fn class<'a>(
             None => match user_delegate(checked, &property.name) {
                 Some(accessors) if accessors.map => {
                     let delegate_field = match delegate_of(checked, &property.name) {
-                        Some(delegate) => delegate_descriptor(&property.name, delegate)?,
+                        Some(delegate) => delegate_field_descriptor(
+                            &checked.property_initializers,
+                            &property.name,
+                            delegate,
+                        )?,
                         None => return Err(format!("{}: a delegate is missing", property.name)),
                     };
                     delegated_map_setter(
@@ -1223,6 +1273,7 @@ pub fn class<'a>(
                         property,
                         &descriptor,
                         &delegate_field,
+                        &delegate_read_field(checked, &property.name),
                         user_delegate_index(checked, &property.name),
                         object,
                         None,
@@ -1230,7 +1281,11 @@ pub fn class<'a>(
                 }
                 Some(accessors) if accessors.interface => {
                     let delegate_field = match delegate_of(checked, &property.name) {
-                        Some(delegate) => delegate_descriptor(&property.name, delegate)?,
+                        Some(delegate) => delegate_field_descriptor(
+                            &checked.property_initializers,
+                            &property.name,
+                            delegate,
+                        )?,
                         None => return Err(format!("{}: a delegate is missing", property.name)),
                     };
                     delegated_interface_setter(
@@ -1249,7 +1304,11 @@ pub fn class<'a>(
                         return Err(format!("{}: a `var` has no setValue", property.name));
                     };
                     let delegate_field = match delegate_of(checked, &property.name) {
-                        Some(delegate) => delegate_descriptor(&property.name, delegate)?,
+                        Some(delegate) => delegate_field_descriptor(
+                            &checked.property_initializers,
+                            &property.name,
+                            delegate,
+                        )?,
                         None => return Err(format!("{}: a delegate is missing", property.name)),
                     };
                     delegated_user_setter(
@@ -1259,6 +1318,7 @@ pub fn class<'a>(
                         &descriptor,
                         &delegate_field,
                         &set,
+                        &delegate_read_field(checked, &property.name),
                         user_delegate_index(checked, &property.name),
                         object,
                         None,
@@ -1285,6 +1345,11 @@ pub fn class<'a>(
                 member_key(line, property_order(checked, &property.name)),
                 vec![method],
             )),
+        }
+    }
+    for (property, accessor) in holder_accessors {
+        if let Some(&index) = property_groups.get(&property) {
+            groups[index].1.push(accessor);
         }
     }
     // A `@PublishedApi` property's `getX$annotations` follows its accessors (kotlinc: `getListeners`, `setCount`,

@@ -6010,6 +6010,7 @@ pub(super) fn expression_inner<'a>(
                 (discarded || is_unit(ty) || is_nothing(ty))
                     && (!has_else || !super::jump::primitive_result(ty)),
             );
+            code.unit_when = unit_value;
             let lowered = when_expression(
                 code,
                 facades,
@@ -6024,6 +6025,12 @@ pub(super) fn expression_inner<'a>(
             code.when_result_type = saved_when_type;
             code.value_popped_bodies.truncate(popped_start);
             let pushed = lowered?;
+            // A switch that took a `Unit` value returns its `Unit`: each branch pushed one, and the join has a line entry
+            // (derived from kotlinc output, probes w3, w6: an entry at the `astore_1` of the join).
+            if unit_value && pushed == "Lkotlin/Unit;" {
+                code.line_again(*line);
+                return Ok(pushed);
+            }
             if unit_value && pushed == "V" && code.switch_lowered == switches_before {
                 // The join writes a line unless every branch writes no code (`unit_if_branches`).
                 if !branches
