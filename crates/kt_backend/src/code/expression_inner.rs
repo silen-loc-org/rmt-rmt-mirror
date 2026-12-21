@@ -3901,7 +3901,9 @@ pub(super) fn expression_inner<'a>(
             ty,
             line,
         } if is_unit_if_shape(ty, then, otherwise) => {
-            unit_if_branches(code, facades, condition, then, otherwise, *line, true)?;
+            // The discarded last statement of an inlined lambda writes no join line (`code.discarded_if_at`).
+            let discarded = std::ptr::from_ref::<Expr<'_>>(expr) as usize == code.discarded_if_at;
+            unit_if_branches(code, facades, condition, then, otherwise, *line, !discarded)?;
             code.insn(Insn::Field(
                 op::GETSTATIC,
                 "kotlin/Unit".to_owned(),

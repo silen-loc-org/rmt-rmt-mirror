@@ -86,6 +86,28 @@ pub(crate) fn listed_delegate(property: &CheckedProperty<'_>) -> bool {
     interface_delegate(property) || user_delegate(property) || map_delegate(property)
 }
 
+/// The name of a top-level delegated property's field: `name$delegate`. A second delegated property of the same name (an
+/// extension on another receiver: `val String.tag by` and `val Int.tag by`) gets `name$delegate$1`, a third `$2`, numbered
+/// in declaration order (derived from kotlinc output, probes `dup2`, `dup3`, `mix`, `mixvar`; the upstream files
+/// `JvmPropertiesLowering.kt` and `PropertyReferenceDelegationLowering.kt` at the pinned commit hold no such rule).
+pub(crate) fn delegate_field_name(
+    property: &CheckedProperty<'_>,
+    properties: &[CheckedProperty<'_>],
+) -> String {
+    let base = format!("{}$delegate", property.symbol.name);
+    let same: Vec<&CheckedProperty<'_>> = properties
+        .iter()
+        .filter(|other| other.delegate.is_some() && other.symbol.name == property.symbol.name)
+        .collect();
+    match same
+        .iter()
+        .position(|other| std::rc::Rc::ptr_eq(&other.symbol, &property.symbol))
+    {
+        Some(position) if position > 0 => format!("{base}${position}"),
+        _ => base,
+    }
+}
+
 /// The descriptor of a user delegate's field: the delegate's class, the type of the `by` expression (derived from
 /// kotlinc output, probe `pval`: `private static final Plain top$delegate`). `None` for any other delegate.
 pub(crate) fn user_delegate_descriptor(

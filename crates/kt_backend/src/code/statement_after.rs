@@ -1822,6 +1822,13 @@ pub(super) fn statement_after<'a>(
                     .contains(&(std::ptr::from_ref(expr) as usize));
             // A safe inline call is nullable, so a wide value of its lambda is boxed (`body?.use { it.copyTo(o) }`).
             // A discarded safe inline call is not boxed: its value is popped where it is (see `safe_call_with`).
+            // A discarded safe link after a `String.plus` link (`p?.plus("b")?.length`) boxes its value before the `pop`:
+            // refused until lowered (row 15u36ah4c).
+            if string_plus_chain_statement(expr) {
+                return Err(
+                    "a discarded safe call on a `String.plus` link is not lowered yet (row 15u36ah4c)".to_owned(),
+                );
+            }
             code.safe_statement =
                 matches!(expr, Expr::Call { safe: true, function, .. } if function.flags.inline);
             code.boxed_branch |= !code.safe_statement

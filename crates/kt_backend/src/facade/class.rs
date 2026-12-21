@@ -160,17 +160,32 @@ pub fn class<'a>(
     local_delegates: &[kt_front::check::LocalDelegate],
 ) -> Result<ClassNode, String> {
     let mut fields = Vec::new();
-    // Two delegated top-level properties of one name are extensions on different receivers (`val String.tag by ..`,
-    // `val Int.tag by ..`): kotlinc names the second field `tag$delegate$1`, which is not lowered yet, so such a file is
-    // refused rather than written with two `tag$delegate` fields (row 15r44a1a7a1a).
-    let mut delegate_names = std::collections::HashSet::new();
+    // Delegated top-level properties of one name (`val String.tag by ..`, `val Int.tag by ..`) get numbered fields
+    // (`facade.rs`, `delegate_field_name`). Only user delegates that own their field are lowered together (row
+    // 15r44a1a7a1a); a `Lazy`, `Delegates` or `Map` one among them, or a `by` a property of the file, is refused.
     for property in properties
         .iter()
         .filter(|property| property.delegate.is_some())
     {
-        if !delegate_names.insert(property.symbol.name.as_str()) {
+        let same = properties
+            .iter()
+            .filter(|other| other.delegate.is_some() && other.symbol.name == property.symbol.name)
+            .count();
+        if same < 2 {
+            continue;
+        }
+        if !user_delegate(property) {
             return Err(format!(
-                "{}: two delegated top-level extensions of one name are not lowered yet (row 15r44a1a7a1a)",
+                "{}: delegated top-level properties of one name with a `Delegates`, `lazy` or `Map` delegate are not lowered yet (row 15r44a1a7a1a2)",
+                property.symbol.name
+            ));
+        }
+        if matches!(
+            user_holder(property, properties),
+            DelegateHolder::Property(_)
+        ) {
+            return Err(format!(
+                "{}: delegated top-level properties of one name, one `by` a property of the file, are not lowered yet (row 15r44a1a7a1a1)",
                 property.symbol.name
             ));
         }
@@ -358,10 +373,11 @@ pub fn class<'a>(
             // A `by` a plain top-level property of this file has no field of its own: the accessors read that
             // property's field, and a private `getX$delegate()` returns it (derived from kotlinc output, probe `pvar`).
             let holder = user_holder(property, properties);
+            let delegate_name = delegate_field_name(property, properties);
             if matches!(holder, DelegateHolder::Field) {
                 fields.push(FieldNode {
                     access: op::ACC_PRIVATE | op::ACC_STATIC | op::ACC_FINAL,
-                    name: format!("{}$delegate", property.symbol.name),
+                    name: delegate_name.clone(),
                     descriptor: field.clone(),
                     signature: None,
                     constant: None,
@@ -371,7 +387,10 @@ pub fn class<'a>(
                 });
             }
             let index = property.delegate_index;
-            let owner_field = holder.field(&property.symbol.name);
+            let owner_field = match &holder {
+                DelegateHolder::Field => delegate_name.clone(),
+                DelegateHolder::Property(name) => name.clone(),
+            };
             let user = Some((owner_field.as_str(), field.as_str(), accessors));
             let mut group = vec![delegated_accessor(
                 facade,
@@ -719,6 +738,7 @@ pub fn class<'a>(
                 },
                 jvm_field: code::is_jvm_field(&property.symbol),
                 delegated: property.delegate.is_some(),
+                delegate_name: delegate_field_name(property, properties),
                 delegate_descriptor: if interface_delegate(property) {
                     Some(READ_WRITE.to_owned())
                 } else if map_delegate(property) {
@@ -1745,7 +1765,7 @@ pub(super) fn property_initializer<'a>(
                 code.insn(Insn::Field(
                     op::PUTSTATIC,
                     facade.to_owned(),
-                    format!("{}$delegate", property.symbol.name),
+                    delegate_field_name(property, properties),
                     pushed,
                 ));
             }

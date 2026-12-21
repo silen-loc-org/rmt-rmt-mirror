@@ -467,6 +467,9 @@ pub struct Code<'a> {
     pub(crate) char_code_reset_at: Option<usize>,
     /// The address of the value of the `return` being lowered (`Char.code` of an inline call there gets a `nop`).
     pub(crate) return_value_at: usize,
+    /// The address of the `Unit` `if` that is the discarded last statement of an inlined lambda body: it writes no
+    /// line at its join (derived from kotlinc output, probe x7: `routes.forEach { if (c) println(1) else println(2) }`).
+    pub(crate) discarded_if_at: usize,
     /// The address of the `!!` that initializes a local, and the local's descriptor (row 15u49aabbaaaa).
     pub(crate) not_null_store: Option<(usize, String)>,
     /// The number of line entries when a statement's inline call with a value that is discarded was popped; the

@@ -1307,6 +1307,11 @@ pub(super) fn increment_companion<'a>(
                 false,
             ));
         }
+        // A private `lateinit` field is checked at each read (probe `priv2`: `access$getN$cp; dup; ifnonnull`). A public
+        // one is read through its getter, which checks it.
+        if symbol.is_lateinit && private {
+            lateinit_read_check(code, &name);
+        }
         Ok(())
     };
     // A `private set` has no setter method: the companion stores through the outer class's `access$setX$cp`
@@ -2621,17 +2626,22 @@ pub(super) fn get_property<'a>(
         .flatten();
     // The outer class reads a companion property with a custom getter through the getter (`Companion.getBase()`,
     // probe of fixture `compgetinit15r44a5c`); a plain one is read from its field. A `lateinit` one is read through its
-    // getter, which checks it (probe `i1` extended, row 15r44a5i1).
-    if let Some(outer) = companion_outer
-        .as_ref()
-        .filter(|outer| code.owner == **outer && !has_custom_getter(symbol) && !symbol.is_lateinit)
-    {
+    // getter, which checks it (probe `i1` extended, row 15r44a5i1). A private `lateinit` one is read directly from the
+    // outer class's own code and checked where it is read (probe `priv2`, row 15r44a5i1a).
+    if let Some(outer) = companion_outer.as_ref().filter(|outer| {
+        code.owner == **outer
+            && !has_custom_getter(symbol)
+            && (!symbol.is_lateinit || private_lateinit)
+    }) {
         code.insn(Insn::Field(
             op::GETSTATIC,
             outer.clone(),
             symbol.name.clone(),
             descriptor.clone(),
         ));
+        if private_lateinit {
+            lateinit_read_check(code, &symbol.name);
+        }
         return Ok(descriptor);
     }
     // A private companion property with a custom getter is read through that getter (`invokespecial`), as kotlinc does
@@ -2674,6 +2684,9 @@ pub(super) fn get_property<'a>(
             format!("(){descriptor}"),
             false,
         ));
+        if private_lateinit {
+            lateinit_read_check(code, &symbol.name);
+        }
         return Ok(descriptor);
     }
     let private_field = has_field

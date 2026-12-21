@@ -887,6 +887,9 @@ pub struct PackagePropertySignature {
     pub getter_flags: i32,
     /// Whether the property is delegated (`IS_DELEGATED`): its field is `<name>$delegate`, a `Lazy`.
     pub delegated: bool,
+    /// The name of a delegated property's field: `<name>$delegate`, or `<name>$delegate$1` for a second delegated
+    /// property of the same name (`facade.rs`, `delegate_field_name`).
+    pub delegate_name: String,
     /// The descriptor of the delegate field when it is not a `Lazy` (`ReadWriteProperty` of `Delegates.observable`).
     pub delegate_descriptor: Option<String>,
     /// The synthetic `getX$delegate` of a delegate that has no field (a `by` a top-level map property), with its
@@ -1116,7 +1119,7 @@ fn facade_property_message(
                 FIELD_PROPERTY_JVM_FIELD,
                 crate::class::method_signature(
                     strings,
-                    &format!("{}$delegate", property.name),
+                    &property.delegate_name,
                     property
                         .delegate_descriptor
                         .as_deref()

@@ -304,6 +304,18 @@ pub(super) fn lambda_body_value<'a>(
                 }
                 _ => 0,
             };
+            // A `Unit` `if` that ends a `Unit` lambda is discarded: it writes no join line (`code.discarded_if_at`;
+            // derived from kotlinc output, probe x7: `routes.forEach { if (c) println(1) else println(2) }` has no
+            // line entry at its join).
+            code.discarded_if_at = match value {
+                Expr::If { .. }
+                    if is_unit_result(lambda)
+                        && matches!(value.ty(), kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Unit") =>
+                {
+                    std::ptr::from_ref(value) as usize
+                }
+                _ => 0,
+            };
             // An empty vararg call as the value takes its line at its invoke, as a declaration's does (derived from
             // kotlinc output, sweep `c27`: `line 3: 94` at the `invokestatic` of `getOrPut(person) { sortedSetOf() }`).
             let saved_declaring = std::mem::replace(
@@ -319,6 +331,7 @@ pub(super) fn lambda_body_value<'a>(
             code.declaring_local = saved_declaring;
             code.statement_call = false;
             code.discarded_java_call = 0;
+            code.discarded_if_at = 0;
             // A function value's call that ends a `Unit` lambda is coerced to `Unit` and discarded: its erased
             // `Object` is popped, not unboxed (`repeat(2) { step() }` with `val step = { tick(2) }`; derived from
             // kotlinc output, probe `Pc` of row 15u36w; the statement form is row 15r19q4).

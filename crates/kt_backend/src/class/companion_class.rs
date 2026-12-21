@@ -882,18 +882,22 @@ pub(super) fn companion_statics<'a>(
             ));
             continue;
         }
-        // A public `lateinit var` of a companion has no initializer: its field is a public static field of the outer
-        // class, with no nullability annotation and no store in the static initializer, and the companion's accessors
-        // read and write it directly (derived from kotlinc output, probe `i1`, row 15r44a5i1). A private one and a
-        // `lateinit val` keep the refusal below.
+        // A `lateinit var` of a companion has no initializer: its field is a static field of the outer class, public
+        // or, when the property is private, private (derived from kotlinc output, probes `i1` (public, row 15r44a5i1)
+        // and `priv` (private, row 15r44a5i1a)), with no nullability annotation and no store in the static initializer.
+        // A public one's accessors read and write it directly; a private one's go through the outer class's
+        // `access$getX$cp` and `access$setX$cp`. A `lateinit val` keeps the refusal below.
         if initialized.initializer.is_none()
             && property.is_lateinit
             && property.is_var
-            && property.visibility != Visibility::Private
             && !facades.is_interface(&name)
         {
             statics.push(FieldNode {
-                access: op::ACC_PUBLIC | op::ACC_STATIC,
+                access: if property.visibility == Visibility::Private {
+                    op::ACC_PRIVATE | op::ACC_STATIC
+                } else {
+                    op::ACC_PUBLIC | op::ACC_STATIC
+                },
                 name: property.name.clone(),
                 descriptor: code::descriptor(&property.ty)?,
                 signature: generic_property_signature(&property.ty, &[], facades)?,

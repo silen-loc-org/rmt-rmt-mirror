@@ -796,28 +796,22 @@ pub(super) fn check_branch(pushed: &str, result: &str) -> Result<(), String> {
     }
 }
 
-/// A branch of a `Unit` `if` that is a plain expression, or a block whose only statement is the `Unit` object
+/// A branch that writes no code of its own: the `Unit` object, or a block whose only statement is the `Unit` object
 /// (`{ Unit }`). Derived from kotlinc output, probe `u1`: `if (c) { Unit } else { Unit }` as a value is
 /// `ifeq 4; 4: getstatic kotlin/Unit.INSTANCE; astore_1`, the same as the plain form.
-pub(super) fn is_plain_unit_branch(expr: &Expr<'_>) -> bool {
+pub(super) fn is_unit_value_branch(expr: &Expr<'_>) -> bool {
     match expr {
         Expr::Block { statements, .. } => {
             matches!(statements.as_slice(), [Statement::Expr(tail)] if is_unit_object(tail))
         }
-        _ => true,
+        _ => is_unit_object(expr),
     }
 }
 
-/// A branch that writes no code of its own: the `Unit` object, or a block of only `Unit` (see `is_plain_unit_branch`).
-pub(super) fn is_unit_value_branch(expr: &Expr<'_>) -> bool {
-    is_unit_object(expr) || (matches!(expr, Expr::Block { .. }) && is_plain_unit_branch(expr))
-}
-
-/// An `if` of type `Unit` whose branches are plain expressions (not blocks, but `{ Unit }`), lowered by `unit_if_branches`.
+/// An `if` of type `Unit` lowered by `unit_if_branches`: its branches are written as statements, and a value
+/// branch that is a block (`{ println(1) }`, `{ Unit }`) is written as its statements (probes `x2`, `x3`).
 pub(super) fn is_unit_if_shape(ty: &Type, then: &Expr<'_>, otherwise: &Expr<'_>) -> bool {
     is_unit(ty)
-        && is_plain_unit_branch(then)
-        && is_plain_unit_branch(otherwise)
         // A branch that jumps (`continue`, `break`, `return`) is lowered by its `if`'s own path.
         && !is_nothing(&then.ty())
         && !is_nothing(&otherwise.ty())

@@ -132,6 +132,43 @@ pub(super) fn is_chain_link(receiver: &Expr<'_>) -> bool {
     )
 }
 
+/// Whether a statement is a safe call on a `String.plus` link (`p?.plus("b")?.length`).
+pub(super) fn string_plus_chain_statement(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Call {
+            safe: true,
+            dispatch,
+            extension,
+            ..
+        }
+        | Expr::GetProperty {
+            safe: true,
+            dispatch,
+            extension,
+            ..
+        } => {
+            let receiver = extension.as_deref().or(dispatch.as_deref());
+            receiver.is_some_and(string_plus_link)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a safe-call receiver is a safe `String.plus` (`p?.plus("a")` of `p?.plus("a")?.uppercase()`), through smart casts.
+pub(super) fn string_plus_link(receiver: &Expr<'_>) -> bool {
+    let mut link = receiver;
+    while let Expr::TypeOp {
+        operator: kt_front::fir::TypeOperator::SmartCast,
+        operand,
+        ..
+    } = link
+    {
+        link = operand;
+    }
+    matches!(link, Expr::Call { safe: true, function, extension, args, .. }
+        if on_dispatch_string_plus(function, args, extension.is_some()))
+}
+
 /// Whether a safe read is the underlying property of a value class over a primitive, of a chain link (`e?.id?.seq`):
 /// the link before it leaves its value raw. Derived from kotlinc output (`s15u39e10a2b1n`).
 pub(super) fn raw_underlying_read(
@@ -246,7 +283,23 @@ pub(super) fn safe_access_link<'a>(
     // A value that is never null needs no temporary of the elvis.
     // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/nullCheck/RedundantNullCheckMethodTransformer.kt
     let fused = std::mem::take(&mut code.safe_fused);
-    let elvis_temporary = multiline && !local_receiver && fallback.is_some() && !fused;
+    // A `String.plus` with an elvis keeps its value in the elvis's temporary, tested and read again
+    // (derived from kotlinc output, probes `e1`, `e2`, `e4`: `astore_1; aload_1; ifnull; aload_1; goto`).
+    let builder_elvis = builder_access && fallback.is_some();
+    // A link after a `String.plus` link keeps its value in the elvis's temporary too (`p?.plus("a")?.uppercase() ?: "none"`:
+    // `astore_1` for the link's value, `astore_2` for the elvis's; derived from kotlinc output, probe `e12`).
+    let plus_chain_elvis = fallback.is_some() && !discarding && string_plus_link(receiver);
+    let plus_elvis = builder_elvis || plus_chain_elvis;
+    // A `String.plus` elvis on lines of its own is not byte-identical yet (probe `e8`: kotlinc's `line 2: 0` for the
+    // receiver's line at offset 0 is missing): refused until lowered (row 15u36ah4a).
+    if plus_elvis && multiline {
+        return Err(
+            "a `String.plus` elvis on lines of its own is not lowered yet (row 15u36ah4a)"
+                .to_owned(),
+        );
+    }
+    let elvis_temporary =
+        (multiline && !local_receiver && fallback.is_some() && !fused) || (plus_elvis && !fused);
     // The receiver is a link of a chain (`a()?.b\n?.let { }`), whose temporaries all stay.
     let chain_receiver = {
         let mut link = receiver;
@@ -338,8 +391,7 @@ pub(super) fn safe_access_link<'a>(
     // A `String.plus` receiver that is a `val` or a parameter is read in place; any other receiver (a `var`, a call's
     // value) gets a temporary, which the builder keeps (derived from kotlinc output: `var t = p; t = t?.plus("y")`
     // stores `t` in a temporary, `val a = p; a?.plus("y")` and `p?.plus("y")` do not, `k1` stores a call's value).
-    let builder_in_place =
-        builder_access && !discarding && fallback.is_none() && val_local_receiver(code, receiver);
+    let builder_in_place = builder_access && val_local_receiver(code, receiver);
     // A `String.plus` link inside a safe-call chain whose receiver is not a `val` is a link with a temporary of its
     // own, which is not lowered yet (`p?.trim()?.plus("a")?.uppercase()` is a VerifyError at the base commit; row 15u36ah3).
     if builder_access && chain_null.is_some() && !builder_in_place {
@@ -349,13 +401,16 @@ pub(super) fn safe_access_link<'a>(
         );
     }
     let temporary_receiver = chain_null.is_none()
-        && !discarding
+        && (!discarding || builder_access)
         && ((fallback.is_none()
             && matches!(link, Expr::Call { function, .. }
                 if function.flags.inline && !crate::library::is_inline_only(facades, function)))
             || (multiline && !local_receiver)
             || (builder_access && chained)
             || (builder_access && !builder_in_place)
+            // A `String.plus` link is a `when` of its own in kotlinc's IR, so the next link of the chain stores its value
+            // (derived from kotlinc output, probe `e4`: `astore_1; aload_1; ifnull; aload_1; getstatic Locale.ROOT; toUpperCase`).
+            || (chained && string_plus_link(receiver))
             // Derived from kotlinc output (probes of row 15u47a: `if (n < 0) return 0L; memo[n]?.let { return it }`
             // stores the receiver; without the jump or without the `return`, it is `dup`ed).
             || (let_return && has_earlier_jump(code)));
@@ -1142,15 +1197,49 @@ pub(super) fn safe_access_link<'a>(
         let start_mapped = code.map_line(receiver_start);
         // The access's line is written again only when kotlinc forgot it (after an inline call's
         // expansion); after a plain call it is the current line already.
+        // A `String.plus` elvis on one line is not marked again after an inline receiver's expansion (derived from
+        // kotlinc output, probes `e13`, `e9`: no entry at its `astore`).
         if !code.line_is_at_end()
             && (code.line_reset_at == Some(code.line_count())
                 || code.last_line() != Some(access_mapped))
+            && (!plus_elvis || multiline)
         {
             code.raw_line(access_mapped);
         }
-        code.raw_line(start_mapped);
+        // A `String.plus` elvis on one line writes no entry for its start (derived from kotlinc output, probes `e1`, `e13`);
+        // on lines of its own, the start is marked where the last line entry is not the start's.
+        if plus_elvis {
+            if multiline {
+                code.line_mark(start_mapped);
+            }
+        } else {
+            code.raw_line(start_mapped);
+        }
         code.line_after_expansion = false;
         code.store(&result, slot);
+        if discarding && builder_access {
+            // A `String.plus` elvis statement: the value is tested and dropped, kotlinc's optimized shape is
+            // `load t; ifnonnull end; <right, dropped>; end`. A constant right side has no code, so the test is
+            // `load t; ifnull end` (derived from kotlinc output, probes `e3`, `e5`).
+            code.load(&result, slot);
+            if matches!(fallback, Expr::Const { .. }) {
+                code.insn(Insn::Jump(op::IFNULL, end));
+                code.mark(null);
+                code.mark(end);
+                return Ok("V".to_owned());
+            }
+            code.insn(Insn::Jump(op::IFNONNULL, end));
+            code.mark(null);
+            if fallback.line() != 0 {
+                code.line(fallback.line());
+            }
+            let saved = code.save_slots();
+            let right = elvis_right_expression(code, facades, fallback);
+            code.free_temporaries(saved);
+            discard(code, &right?);
+            code.mark(end);
+            return Ok("V".to_owned());
+        }
         code.load(&result, slot);
         code.insn(Insn::Jump(op::IFNULL, null));
         code.load(&result, slot);
@@ -1571,6 +1660,14 @@ pub(super) fn safe_call_with<'a>(
         .as_deref()
         .or(dispatch.as_deref())
         .ok_or_else(|| format!("a safe call of `{}` has no receiver", function.name))?;
+    // A `String.plus` link under a discarded safe call (`p?.plus("b")?.length` as a statement) keeps its value in a
+    // temporary and boxes the `length` before the `pop`; kotlinc pops the `int` (row 15u36ah4c, refused until lowered).
+    if statement && fallback.is_none() && string_plus_link(receiver) {
+        return Err(
+            "a discarded safe call on a `String.plus` link is not lowered yet (row 15u36ah4c)"
+                .to_owned(),
+        );
+    }
     // The receiver is tested for `null` as it is: a smart cast to its non-null type comes after the test.
     let mut smart = None;
     while let Expr::TypeOp {
