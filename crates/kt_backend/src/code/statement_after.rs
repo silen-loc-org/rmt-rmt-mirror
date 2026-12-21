@@ -1962,17 +1962,6 @@ pub(super) fn statement_after<'a>(
             value: Some(value),
             line: declaration_line,
         } => {
-            // A local of a nullable `kotlin.Result` that an inline call returns is not lowered (its reads are not
-            // boxed yet; sweep `s15u39c8a`, `d04`, row 15u39c8a1).
-            if let Expr::Call { function, .. } = value
-                && function.flags.inline
-                && matches!(value.ty(), kt_front::types::Type::Class { id, nullable: true, .. } if id.internal_name() == "kotlin/Result")
-            {
-                return Err(format!(
-                    "line {}: a local of a nullable `kotlin.Result` from an inline call is not lowered yet (row 15u39c8a1)",
-                    value.line()
-                ));
-            }
             // Only a call's value: a constant initializer makes the `val` a smart cast to its type, so the cast is no
             // check (`val s: Any = "str"; s as String`, sweep `s75`).
             if code.val_locals.contains(id) && matches!(value, Expr::Call { .. }) {

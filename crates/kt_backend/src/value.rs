@@ -26,6 +26,7 @@ const STRING: &str = "Ljava/lang/String;";
 const STRING_BUILDER: &str = "java/lang/StringBuilder";
 const INTRINSICS: &str = "kotlin/jvm/internal/Intrinsics";
 const OBJECT: &str = "Ljava/lang/Object;";
+const MARKER: &str = "Lkotlin/jvm/internal/DefaultConstructorMarker;";
 /// The class flag of an annotated class (`hasAnnotations`).
 const HAS_ANNOTATIONS: i32 = 1;
 
@@ -697,6 +698,58 @@ pub fn value_class<'a>(
         parameter_annotations,
     ));
 
+    // `constructor-impl$default(value, mask, marker)`: the primary constructor's default of the value, when the
+    // mask's bit is set, then `constructor-impl`. Public, static and synthetic, with the line of the class and no
+    // local variable table (derived from kotlinc output, probe 15u40j3 `W(val x: Int = 5)`: `iload_1; iconst_1;
+    // iand; ifeq; iconst_5; istore_0; iload_0; invokestatic constructor-impl; ireturn`).
+    if let Some(Some(default)) = checked.constructor_defaults.first() {
+        let mut c = Code::default();
+        c.owner = name.clone();
+        c.set_names(&checked.super_locals);
+        let start = c.new_label();
+        c.mark(start);
+        c.line(line);
+        let value = c.temporary(descriptor);
+        let mask = c.temporary("I");
+        c.temporary(MARKER);
+        c.end_parameters();
+        let unchanged = c.new_label();
+        c.load("I", mask);
+        c.push_int(1);
+        c.op(op::IAND);
+        c.insn(Insn::Jump(op::IFEQ, unchanged));
+        c.line(default.line());
+        let pushed = code::default_value(&mut c, facades, default, descriptor, true)?;
+        if pushed != descriptor {
+            return Err(format!(
+                "value class {name}: the default of the value does not have its type"
+            ));
+        }
+        c.store(descriptor, value);
+        c.mark(unchanged);
+        c.line_mark(line);
+        c.load(descriptor, value);
+        c.insn(Insn::Method(
+            op::INVOKESTATIC,
+            name.clone(),
+            "constructor-impl".to_owned(),
+            format!("({descriptor}){descriptor}"),
+            false,
+        ));
+        c.return_value(descriptor);
+        let end = c.new_label();
+        c.mark(end);
+        methods.push(method(
+            op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_SYNTHETIC,
+            "constructor-impl$default",
+            format!("({descriptor}I{MARKER}){descriptor}"),
+            c,
+            end,
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
+
     // `box-impl(v)`: the class over the value.
     let mut c = Code::default();
     let start = c.new_label();
@@ -891,7 +944,12 @@ pub fn value_class<'a>(
         nullable: false,
         type_parameter: None,
         arguments: Vec::new(),
-        declares_default: false,
+        // The primary constructor's parameter declares its default value, when it has one (derived from kotlinc
+        // output, probe 15u40j3: the metadata's value parameter has flag `2`, declares-default).
+        declares_default: checked
+            .constructor_defaults
+            .first()
+            .is_some_and(Option::is_some),
     };
     let constructor = ConstructorSignature {
         parameters: vec![parameter],
@@ -901,6 +959,7 @@ pub fn value_class<'a>(
         annotations: Vec::new(),
     };
     let property_signature = PropertySignature {
+        type_parameter_offset: 0,
         type_parameters: Vec::new(),
         enum_constructor: false,
         enhanced: false,
@@ -1156,6 +1215,7 @@ fn property_signature_of(
     getter_descriptor: &str,
 ) -> Result<PropertySignature, String> {
     Ok(PropertySignature {
+        type_parameter_offset: 0,
         type_parameters: Vec::new(),
         enum_constructor: false,
         enhanced: false,

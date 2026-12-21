@@ -1490,6 +1490,7 @@ pub(super) fn companion_class<'a>(
                         });
                     }
                     property_signatures.push(PropertySignature {
+                        type_parameter_offset: 0,
                         type_parameters: Vec::new(),
                         enum_constructor: false,
                         enhanced: false,
@@ -1609,6 +1610,7 @@ pub(super) fn companion_class<'a>(
                         group,
                     ));
                     property_signatures.push(PropertySignature {
+                        type_parameter_offset: 0,
                         type_parameters: Vec::new(),
                         enum_constructor: false,
                         enhanced: false,
@@ -1850,6 +1852,7 @@ pub(super) fn companion_class<'a>(
                         group,
                     ));
                     property_signatures.push(PropertySignature {
+                        type_parameter_offset: 0,
                         type_parameters: Vec::new(),
                         enum_constructor: false,
                         enhanced: false,
@@ -1958,6 +1961,7 @@ pub(super) fn companion_class<'a>(
                         group,
                     ));
                     property_signatures.push(PropertySignature {
+                        type_parameter_offset: 0,
                         type_parameters: Vec::new(),
                         enum_constructor: false,
                         enhanced: false,
@@ -2230,6 +2234,7 @@ pub(super) fn companion_class<'a>(
                 let synthetic_method = (jvm_static || code::property_published_api(property))
                     .then(|| format!("{getter}$annotations"));
                 property_signatures.push(PropertySignature {
+                    type_parameter_offset: 0,
                     type_parameters: Vec::new(),
                     enum_constructor: false,
                     enhanced: false,

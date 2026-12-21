@@ -1527,6 +1527,22 @@ pub(super) fn new_instance<'a>(
     // A local class of a lambda body built by an inline expansion is created then (`InnerClasses`, row 15u37d4e1).
     facades.note_inline_local(&class.internal_name());
     if let Some(underlying) = value_class_underlying(class) {
+        // A value class with a default value of its parameter is built by its `constructor-impl$default` when the
+        // argument is left out: the placeholder of the value, the mask `1` and a `null` marker (derived from kotlinc
+        // output, probe 15u40j3 `W()`: `iconst_0; iconst_1; aconst_null; invokestatic constructor-impl$default(IILDefaultConstructorMarker;)I`).
+        if let [Argument::Default] = args {
+            push_argument(code, facades, constructor, 0, &Argument::Default)?;
+            code.push_int(1);
+            code.op(op::ACONST_NULL);
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                class.internal_name(),
+                "constructor-impl$default".to_owned(),
+                format!("({underlying}I{MARKER_DESCRIPTOR}){underlying}"),
+                false,
+            ));
+            return Ok(underlying);
+        }
         // A value class is built by its static `constructor-impl`, which checks the value.
         let [Argument::Value(value)] = args else {
             return Err(format!(
@@ -1610,8 +1626,11 @@ pub(super) fn new_instance<'a>(
     let marked = matches!(constructor.origin, Origin::Source { .. })
         && constructor.visibility != kt_front::symbols::Visibility::Private
         && crate::mangle::constructor_marked(constructor.params.iter().map(|param| &param.ty));
+    // A marked constructor is called through its marker constructor even from its own class, where a private one is
+    // called directly (derived from kotlinc output, probes 15u40j4 `G.twice` and `P.twice`: `invokespecial <init>(II, marker)`
+    // inside the class that holds the constructor).
     let private_access =
-        (constructor.visibility == kt_front::symbols::Visibility::Private || marked) && !same_class;
+        (constructor.visibility == kt_front::symbols::Visibility::Private && !same_class) || marked;
     // The accessor of a private constructor is requested before the arguments are lowered, as
     // kotlinc's `SyntheticAccessorLowering` creates it before it visits the call's arguments
     // (`MimeTypes(standardTypes.map + overrides)`: the constructor, then `access$getMap$p`).

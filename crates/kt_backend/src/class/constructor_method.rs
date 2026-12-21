@@ -107,6 +107,13 @@ pub(super) fn object_initializer<'a>(
     ))
 }
 
+/// Whether a constructor is marked by a value class parameter: a constructor that is not private, with a value class
+/// parameter, has its public synthetic constructor with the `DefaultConstructorMarker` (`mangle::constructor_marked`).
+pub(super) fn marks_constructor(symbol: &kt_front::symbols::FunctionSymbol<'_>) -> bool {
+    symbol.visibility != Visibility::Private
+        && crate::mangle::constructor_marked(symbol.params.iter().map(|parameter| &parameter.ty))
+}
+
 /// `public Foo(String name) { checkNotNullParameter; super(); this.name = name; }`: the parameters
 /// are null-checked as kotlinc checks them, the super constructor is called, and each `val` is
 /// stored in its field. The line of the class declaration is set at the super call.
@@ -159,7 +166,10 @@ pub(super) fn secondary_constructor<'a>(
                 .into_iter()
                 .collect(),
         );
-        if nullability(&parameter.ty) == Some(NOT_NULL) {
+        // A declared private secondary constructor has no null checks of its parameters (derived from kotlinc output,
+        // probe 15u40j4 `private constructor(i: Long, t: String) : this(t)`: `aload_0; aload_3; invokespecial`).
+        if nullability(&parameter.ty) == Some(NOT_NULL) && symbol.visibility != Visibility::Private
+        {
             let (slot, _) = code.slot_of(*id)?;
             code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
             code.insn(Insn::Ldc(Constant::String(parameter.name.clone())));
@@ -202,8 +212,15 @@ pub(super) fn secondary_constructor<'a>(
     // follow the arguments, and the descriptor takes `int, DefaultConstructorMarker` after the parameters
     // (derived from kotlinc output, probe row 15u40j6 `constructor(s: String) : this(s.length, 1)`:
     // `aload_0; s.length; iconst_1; aconst_null; iconst_4; aconst_null; invokespecial <init>(IILjava/lang/String;ILDefaultConstructorMarker;)V`).
+    // A delegation to a constructor marked by a value class parameter goes to its marker constructor, which takes a
+    // `null` marker after the arguments (derived from kotlinc output, probe 15u40j4 `constructor(c: Int) : this(V(c), 0)`:
+    // `aload_0; ...; iconst_0; aconst_null; invokespecial <init>(II, DefaultConstructorMarker)V`).
+    let marked_target =
+        matches!(constructor.origin, Origin::Source { .. }) && marks_constructor(constructor);
     if mask != 0 {
         code.push_int(mask as i32);
+        code.op(op::ACONST_NULL);
+    } else if marked_target {
         code.op(op::ACONST_NULL);
     }
     // A delegating call whose last argument is an inline call (`this(HashMap<Int, Long>().also { .. })`) writes the call's
@@ -214,7 +231,9 @@ pub(super) fn secondary_constructor<'a>(
     }
     let target_descriptor = {
         let descriptor = code::function_descriptor(constructor)?;
-        let rest = if mask == 0 {
+        let rest = if mask == 0 && marked_target {
+            crate::access::marked_constructor(&descriptor)
+        } else if mask == 0 {
             format!("{}V", &descriptor[..=descriptor.rfind(')').unwrap_or(0)])
         } else {
             format!(
@@ -267,11 +286,36 @@ pub(super) fn secondary_constructor<'a>(
         .params
         .last()
         .is_some_and(|parameter| parameter.vararg_element.is_some());
-    let access = match symbol.visibility {
-        Visibility::Private => op::ACC_PRIVATE,
-        Visibility::Protected => op::ACC_PROTECTED,
-        _ => op::ACC_PUBLIC,
+    // A secondary constructor with a value class parameter is private, and the class holds its public synthetic
+    // constructor that takes the `DefaultConstructorMarker` and forwards to it (derived from kotlinc output, probe
+    // 15u40j4 `G(V, int = 1)`: `private G(II)V`, `public G(II, DefaultConstructorMarker)V` after the members; the
+    // same as the primary constructor's marker, `mangle::constructor_marked`). The inner class's secondary is not
+    // marked yet (its descriptor has the outer instance first).
+    let marked = outer.is_none() && marks_constructor(symbol);
+    let access = if marked {
+        op::ACC_PRIVATE
+    } else {
+        match symbol.visibility {
+            Visibility::Private => op::ACC_PRIVATE,
+            Visibility::Protected => op::ACC_PROTECTED,
+            _ => op::ACC_PUBLIC,
+        }
     } | if vararg { op::ACC_VARARGS } else { 0 };
+    if marked {
+        facades.request_member_at(
+            class,
+            crate::access::Synthetic::Constructor {
+                descriptor: format!("({})V", descriptors.concat()),
+                names: symbol
+                    .params
+                    .iter()
+                    .map(|param| param.name.clone())
+                    .collect(),
+            },
+            u32::MAX,
+            false,
+        );
+    }
     let mut node = method(
         access,
         "<init>",
@@ -283,6 +327,13 @@ pub(super) fn secondary_constructor<'a>(
     );
     // The parameter annotations of an inner class's constructor list the Kotlin parameters only.
     node.annotable_parameters = outer.map(|_| symbol.params.len());
+    // A private secondary constructor, and the private constructor a marked one becomes, has no parameter annotations
+    // (derived from kotlinc output, probes 15u40j4 `private Y(long, String)` and `private G(int, int)`: no
+    // `RuntimeInvisibleParameterAnnotations`, as the primary constructor's private one has none).
+    if access & op::ACC_PRIVATE != 0 {
+        node.visible_parameter_annotations.clear();
+        node.invisible_parameter_annotations.clear();
+    }
     Ok(node)
 }
 
@@ -952,6 +1003,39 @@ pub(super) fn custom_setter_method<'a>(
     code.mark(start);
     code.this_local(class, start);
     code.set_names(locals);
+    // A member extension property's setter takes its receiver first, `$this$name`, checked for null unless it is
+    // private, as its getter does (derived from kotlinc output, probe `pc`: `setTotal(List, int)`, `<this>` check).
+    let receiver_descriptor = property
+        .receiver
+        .as_ref()
+        .map(code::descriptor)
+        .transpose()?;
+    let mut receiver_annotations: Vec<Vec<_>> = Vec::new();
+    if let (Some(receiver_ty), Some(receiver_desc)) = (&property.receiver, &receiver_descriptor) {
+        let receiver_slot =
+            code.anonymous_parameter(&format!("$this${}", property.name), receiver_desc, start);
+        code.receiver = Some(receiver_slot);
+        let private = code::private_setter(property) || property.visibility == Visibility::Private;
+        receiver_annotations.push(if private {
+            Vec::new()
+        } else {
+            nullability(receiver_ty)
+                .map(annotation)
+                .into_iter()
+                .collect::<Vec<_>>()
+        });
+        if !private && nullability(receiver_ty) == Some(NOT_NULL) {
+            code.insn(Insn::Var(op::ALOAD, i32::from(receiver_slot)));
+            code.insn(Insn::Ldc(Constant::String("<this>".to_owned())));
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                "kotlin/jvm/internal/Intrinsics".to_owned(),
+                "checkNotNullParameter".to_owned(),
+                "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+                false,
+            ));
+        }
+    }
     code.parameter(setter.value, descriptor, start);
     let slot = code
         .slots
@@ -963,7 +1047,12 @@ pub(super) fn custom_setter_method<'a>(
         .get(&setter.value)
         .cloned()
         .unwrap_or_else(|| "value".to_owned());
+    // A private setter has no parameter check: kotlinc checks the parameters of public and internal functions
+    // only (derived from kotlinc output, probe `pm`: `private var note` with `set(value)` starts with `new StringBuilder`).
+    let private_setter_method =
+        code::private_setter(property) || property.visibility == Visibility::Private;
     if nullability(&property.ty) == Some(NOT_NULL)
+        && !private_setter_method
         && (descriptor.starts_with('L') || descriptor.starts_with('['))
     {
         code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
@@ -1018,22 +1107,37 @@ pub(super) fn custom_setter_method<'a>(
                 op::ACC_FINAL
             }
     };
+    // The receiver's entry comes first, and then the value's: kotlinc writes an entry for the value even without
+    // an annotation once the receiver has one (probe `pc`, `parameter 1:`).
+    let mut invisible_parameter_annotations = receiver_annotations;
+    if let Some(annotations) = match nullability(&property.ty) {
+        Some(nullability)
+            if !private_setter_method
+                && (descriptor.starts_with('L') || descriptor.starts_with('[')) =>
+        {
+            Some(vec![annotation(nullability)])
+        }
+        _ => None,
+    } {
+        invisible_parameter_annotations.push(annotations);
+    } else if !invisible_parameter_annotations.is_empty() {
+        invisible_parameter_annotations.push(Vec::new());
+    }
+    // A private setter with a private receiver has no parameter annotations at all.
+    if invisible_parameter_annotations.iter().all(Vec::is_empty) {
+        invisible_parameter_annotations = Vec::new();
+    }
     Ok(MethodNode {
         access,
         name,
-        descriptor: format!("({descriptor})V"),
+        descriptor: format!("({}{descriptor})V", receiver_descriptor.unwrap_or_default()),
         signature: None,
         exceptions: Vec::new(),
         visible_annotations: Vec::new(),
         invisible_annotations: Vec::new(),
         visible_parameter_annotations: Vec::new(),
         annotable_parameters: None,
-        invisible_parameter_annotations: match nullability(&property.ty) {
-            Some(nullability) if descriptor.starts_with('L') || descriptor.starts_with('[') => {
-                vec![vec![annotation(nullability)]]
-            }
-            _ => Vec::new(),
-        },
+        invisible_parameter_annotations,
         code: Some(code.finish(end)),
     })
 }

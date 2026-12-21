@@ -553,6 +553,8 @@ pub(super) fn expand_call<'a>(
     let mut bound_receivers: Vec<(LocalId, Expr<'a>)> = Vec::new();
     let mut descriptors: Vec<String> = Vec::new();
     let mut types: Vec<Type> = Vec::new();
+    // The receiver is stored as its `Result` box (`boxed_result_receiver`): set in the argument loop below.
+    let mut receiver_box_stored = false;
     if let Some(receiver) = receiver {
         let ty = function
             .receiver
@@ -2275,21 +2277,16 @@ pub(super) fn expand_call<'a>(
                 // The box is kept only where the body returns the receiver (`takeIf`, `also`); a `let` or `run` whose
                 // lambda reads its `it` takes the underlying value, as kotlinc does (`aload; astore`, derived from
                 // kotlinc output, probe r4 of row 15u39c1a1).
+                // A discarded call's value is not a box: kotlinc stores the receiver unboxed (`r.also { }` as a
+                // statement, derived from kotlinc output, grid g13 of row 15u39c1a1a).
                 let boxed_result_receiver = index == 0
                     && receiver.is_some()
                     && erasure == OBJECT
                     && pushed == OBJECT
+                    && !call_discarded
                     && code::is_non_null_result(&value.ty())
                     && returns_receiver(&library.code, Some(slot_of[index]));
-                // `also` and `apply` of a non-null `Result` return the receiver's box, which the call's `Result` value
-                // then reads as an `Object` (`println(r.also { })` prints `Success(Success(x))`, probe s2 of row
-                // 15u39c1a1a). Refused until the call's value is unboxed; `takeIf` returns a nullable box and is kept.
-                if boxed_result_receiver && matches!(function.name.as_str(), "also" | "apply") {
-                    return Err(format!(
-                        "a non-null `kotlin.Result` receiver of `{}` that returns it is not lowered yet (row 15u39c1a1a)",
-                        function.name
-                    ));
-                }
+                receiver_box_stored |= boxed_result_receiver;
                 // A nullable `kotlin.Result` receiver (its box) given to an inline lambda whose parameter is a non-null
                 // `Result` that the body does not return (`n?.let { it.getOrNull() }`, `r?.run { getOrNull() }`): the
                 // lambda's parameter is the unboxed value, `checkcast kotlin/Result; unbox-impl` at the binding
@@ -5027,6 +5024,10 @@ pub(super) fn expand_call<'a>(
     } else {
         result_cast.as_deref()
     };
+    // The call of `also` or `apply` on a non-null `Result` receiver that the body returns (`boxed_result_receiver`).
+    let also_box_returned = receiver_box_stored
+        && matches!(function.name.as_str(), "also" | "apply")
+        && returns_receiver(&library.code, slot_of.first().copied());
     if let (Some(class), None, Some(underlying)) =
         (&nullable_value_result, &receiver_cast, result_cast_used)
     {
@@ -5045,6 +5046,19 @@ pub(super) fn expand_call<'a>(
             class.clone(),
             "unbox-impl".to_owned(),
             format!("(){underlying}"),
+            false,
+        ));
+    } else if also_box_returned && receiver_cast.is_none() && !discarded_generic {
+        // `r.also { }` and `r.apply { }` of a non-null `Result` return the receiver's box (kept by
+        // `boxed_result_receiver`). The call's value is the underlying `Object`, as every non-null `Result` value
+        // is: `checkcast kotlin/Result; unbox-impl`. Refused before (row 15u39c1a1a); derived from kotlinc
+        // output, where the box goes to `println(Object)` as it is (probe `p1`).
+        code.insn(Insn::Type(op::CHECKCAST, "kotlin/Result".to_owned()));
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            "kotlin/Result".to_owned(),
+            "unbox-impl".to_owned(),
+            "()Ljava/lang/Object;".to_owned(),
             false,
         ));
     } else if let Some(expected) = receiver_cast.as_deref().or(result_cast_used) {

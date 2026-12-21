@@ -181,7 +181,10 @@ pub(super) fn super_constructor_call<'a>(
     code.insn(Insn::Var(op::ALOAD, 0));
     match super_call {
         Some(Expr::New {
-            constructor, args, ..
+            constructor,
+            args,
+            captured,
+            ..
         }) => {
             let owner_class = match &constructor.owner {
                 Owner::Class(class) => class.clone(),
@@ -205,6 +208,21 @@ pub(super) fn super_constructor_call<'a>(
             } else {
                 None
             };
+            // A superclass that is a capturing local class takes its captured locals first, read from this
+            // object's constructor parameters (derived from kotlinc output, probe `k1`: an anonymous object of a
+            // local `open class A` that reads `k` and `g` calls `A.<init>(I, Function0, I)` after `aload_0;
+            // iload_1; aload_2; iconst_1`, the object's constructor `(I, Function0)`).
+            let mut captured_descriptors = String::new();
+            if !captured.is_empty() && outer_argument.is_some() {
+                return Err(format!(
+                    "{owner_class}: a superclass that is an inner local class and captures locals is not lowered yet (row 15u37d4d1d)",
+                    owner_class = owner_class.internal_name()
+                ));
+            }
+            for value in captured {
+                captured_descriptors.push_str(&code::descriptor(&value.ty())?);
+                crate::code::expression(code, facades, value)?;
+            }
             // A lambda among the arguments of the superclass call is named after the constructor.
             code.set_names(super_locals);
             let function = std::mem::replace(&mut code.function_name, "_init_".to_owned());
@@ -223,7 +241,7 @@ pub(super) fn super_constructor_call<'a>(
                 + 1;
             let parameters = match &outer_argument {
                 Some(outer) => format!("(L{outer};{}", &super_descriptor[1..close]),
-                None => super_descriptor[..close].to_owned(),
+                None => format!("({captured_descriptors}{}", &super_descriptor[1..close]),
             };
             let sealed_marker =
                 constructor.visibility == Visibility::Private || facades.is_sealed(&owner);
@@ -517,6 +535,11 @@ pub(super) fn secondary_signature<'a>(
             // output: `Outer$In.<init>(LOuter;)V` is `(LOuter;)V` in the metadata).
             match outer {
                 Some(outer) => format!("(L{outer};{}", &rest[1..]),
+                // A secondary constructor marked by a value class parameter has the marker in its descriptor, as the
+                // primary constructor does (derived from kotlinc output, probe 15u40j4: `d2` `(IILkotlin/...Marker;)V`).
+                None if super::constructor_method::marks_constructor(symbol) => {
+                    crate::access::marked_constructor(&rest)
+                }
                 None => rest,
             }
         },

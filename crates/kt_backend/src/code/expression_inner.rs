@@ -5031,6 +5031,12 @@ pub(super) fn expression_inner<'a>(
             // A platform local is read as its wrapper too (`aload; dup; checkNotNull; intValue`, kotlinc).
             code.keep_platform_wrapper = matches!(operand.as_ref(), Expr::GetLocal { .. })
                 && platform_wrapper_primitive(operand).is_some();
+            // A `!!` of a nullable `kotlin.Result` call is its box, and the non-null value of the `!!` is the underlying
+            // `Object`: it is unboxed after the check (`unbox_boxed_call`). Without it the value was boxed again by
+            // `println` (`println(xs.firstOrNull { }!!)` printed `Success(Success(x))`, probe q8 of row 15u39c8a1).
+            let boxed_call = matches!(operand.as_ref(), Expr::Call { .. })
+                && is_non_null_result(&expr.ty())
+                && is_boxed_nullable_result(code, operand);
             code.boxed_store = java_wrapper;
             let pushed = expression(code, facades, operand);
             code.boxed_store = false;
@@ -5150,9 +5156,17 @@ pub(super) fn expression_inner<'a>(
                 if code.not_null_store.as_ref().is_some_and(|(at, store)| {
                     *at == std::ptr::from_ref::<Expr<'_>>(expr) as usize && store == OBJECT_DESCRIPTOR
                 }) {
+                    // A non-null `Result` read as its underlying value is boxed by its store into an `Any` local
+                    // (row 15u39c3), so the `!!` of a box hands over the underlying value (`boxed_call`).
+                    if boxed_call {
+                        return Ok(unbox_boxed_call(code));
+                    }
                     return Ok(OBJECT_DESCRIPTOR.to_owned());
                 }
                 checkcast_parameter(code, operand, &pushed, &expr.ty())?;
+                if boxed_call {
+                    return Ok(unbox_boxed_call(code));
+                }
                 return Ok(wanted);
             }
             // A wrapper or erased `Object` result of a primitive type (`m.get(k)!!` of `Int`) is read as the
@@ -5167,6 +5181,9 @@ pub(super) fn expression_inner<'a>(
                 if pushed == OBJECT_DESCRIPTOR {
                     return crate::lambda::unbox_result(code, &wanted);
                 }
+            }
+            if boxed_call && pushed.starts_with('L') {
+                return Ok(unbox_boxed_call(code));
             }
             Ok(pushed)
         }
@@ -6642,4 +6659,18 @@ pub(super) fn expression_inner<'a>(
         }
         other => Err(format!("unsupported expression at line {}", other.line())),
     }
+}
+
+/// The box of a nullable `kotlin.Result` call read as its non-null value (`!!`): `checkcast kotlin/Result; unbox-impl`,
+/// leaving the underlying `Object`, which is what a non-null `Result` value is (row 15u39c8a1).
+fn unbox_boxed_call(code: &mut Code<'_>) -> String {
+    code.insn(Insn::Type(op::CHECKCAST, "kotlin/Result".to_owned()));
+    code.insn(Insn::Method(
+        op::INVOKEVIRTUAL,
+        "kotlin/Result".to_owned(),
+        "unbox-impl".to_owned(),
+        "()Ljava/lang/Object;".to_owned(),
+        false,
+    ));
+    OBJECT_DESCRIPTOR.to_owned()
 }

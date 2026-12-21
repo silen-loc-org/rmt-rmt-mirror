@@ -129,6 +129,9 @@ pub struct PropertySignature {
     /// A constructor property of an enum: kotlinc numbers it before the enum entries, while the other
     /// properties come after them with the body members.
     pub enum_constructor: bool,
+    /// The id of the property's first type parameter: the class's type parameters are numbered before it
+    /// (`X` of `class Holder<X>` is 0, the `T` of `val <T> List<T>.m` is 1; probe `pn`, kotlinc output).
+    pub type_parameter_offset: u32,
     /// The type is a JDK member's enhanced result: its type arguments carry `EnhancedNullability`.
     pub enhanced: bool,
     /// The source line of the property's declaration, which orders its strings among the members
@@ -277,7 +280,8 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
     // Kotlin: core/metadata/src/metadata.proto:Property.type_parameter (field 4), numbered after the return type.
     for (index, parameter) in property.type_parameters.iter().enumerate() {
         let mut type_parameter = Message::new();
-        type_parameter.int32(FIELD_TYPE_PARAMETER_ID, index as i32);
+        let id = property.type_parameter_offset as usize + index;
+        type_parameter.int32(FIELD_TYPE_PARAMETER_ID, id as i32);
         type_parameter.int32(
             FIELD_TYPE_PARAMETER_NAME,
             strings.string_index(&parameter.name),

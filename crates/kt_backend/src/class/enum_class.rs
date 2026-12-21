@@ -1184,6 +1184,7 @@ pub(super) fn interface_class<'a>(
         // An abstract `var` is a `var` with a setter (`IS_VAR`, `HAS_SETTER`).
         let abstract_var = property.is_var && !default_getter;
         property_signatures.push(PropertySignature {
+            type_parameter_offset: 0,
             type_parameters: Vec::new(),
             enum_constructor: false,
             declared: property
@@ -1826,6 +1827,7 @@ pub(super) fn enum_class<'a>(
         let private_prop = property.visibility == Visibility::Private;
         let jvm_field = code::is_jvm_field(property);
         enum_property_signatures.push(PropertySignature {
+            type_parameter_offset: 0,
             type_parameters: Vec::new(),
             enum_constructor: true,
             declared: property
@@ -2143,6 +2145,7 @@ pub(super) fn enum_body_property_signature(
         0
     };
     Ok(PropertySignature {
+        type_parameter_offset: 0,
         type_parameters: Vec::new(),
         enum_constructor: false,
         declared: property

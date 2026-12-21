@@ -375,7 +375,12 @@ impl<'l> Captures<'l> {
                     self.nested.push(callee.clone());
                 }
             }
-            Expr::New { args, .. } => {
+            // The captured locals of a local class's constructor call are reads of the locals (row 15u37d4d1d:
+            // the superclass call of an anonymous object passes them, so the object captures them too).
+            Expr::New { args, captured, .. } => {
+                for value in captured {
+                    self.expr(value);
+                }
                 for argument in args {
                     self.argument(argument);
                 }
@@ -805,7 +810,12 @@ impl SharedWrites<'_> {
                     }
                 }
             }
-            Expr::New { args, .. } => {
+            // The captured locals of a local class's constructor call are reads of the locals (row 15u37d4d1d:
+            // the superclass call of an anonymous object passes them, so the object captures them too).
+            Expr::New { args, captured, .. } => {
+                for value in captured {
+                    self.expr(value);
+                }
                 for argument in args {
                     self.argument(argument);
                 }

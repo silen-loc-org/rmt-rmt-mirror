@@ -372,7 +372,7 @@ pub fn class<'a>(
     for property in &symbol.properties {
         let descriptor = code::descriptor(&property.ty)?;
         // A member extension property's receiver and own type parameters are in scope of its types (`member_extension.rs`).
-        check_member_extension(property, &class_scope)?;
+        check_member_extension(property)?;
         let property_scope = member_extension_scope(property, &class_scope);
         let receiver_descriptor = property
             .receiver
@@ -528,6 +528,8 @@ pub fn class<'a>(
             crate::code::setter_name(&property.name)
         };
         property_signatures.push(PropertySignature {
+            // A member extension property's own type parameters follow the class's (probe `pn`, kotlinc output).
+            type_parameter_offset: class_scope.len() as u32,
             type_parameters: member_extension_type_parameters(
                 property,
                 &class_scope,
@@ -708,8 +710,12 @@ pub fn class<'a>(
                     || code::has_custom_setter(property)
                     || user_delegate(checked, &property.name).is_some())
             {
-                // The setter takes the field's type; a getter without a field keeps its own type.
-                format!("({})V", if has_field { &descriptor } else { &getter_type })
+                // The setter takes the field's type; a getter without a field keeps its own type. A member extension
+                // property's setter takes its receiver first, as its getter does (`getter_descriptor`).
+                format!(
+                    "({receiver_descriptor}{})V",
+                    if has_field { &descriptor } else { &getter_type }
+                )
             } else {
                 String::new()
             },
@@ -1267,8 +1273,12 @@ pub fn class<'a>(
                 ),
             },
         };
-        method.signature = generic_property_signature(&property.ty, &class_scope, facades)?
-            .map(|signature| format!("({signature})V"));
+        method.signature = if property.receiver.is_some() {
+            member_extension_setter_signature(property, &class_scope, &descriptor, facades)?
+        } else {
+            generic_property_signature(&property.ty, &class_scope, facades)?
+                .map(|signature| format!("({signature})V"))
+        };
         match property_groups.get(&property.name) {
             Some(&index) => groups[index].1.push(method),
             None => groups.push((
@@ -2088,7 +2098,19 @@ pub fn class<'a>(
     // is the class's last method, after the inherited default forwarders and the bridges: kotlinc adds
     // it when it lowers the class's private constructor access, after the other methods (derived from
     // kotlinc output, fixture `r15u37m_sealed_ctor`: `describe()` bridge, then `Shape(DefaultConstructorMarker)`).
-    methods.extend(sealed_marker);
+    // A value class parameter's marker constructor is written before the class's static initializer, which
+    // the accessors of other classes go before (`add_members`): kotlinc writes `<init>(II, marker)`, then
+    // `access$...`, then `<clinit>` (derived from kotlinc output, probe 15u40j5: `F`, `E`; fixtures
+    // `access15r15b`, `privctor15g6fd`, `jvm15g9f`, `abbrev15g8x` have the marker before `access$` and `<clinit>`).
+    match sealed_marker {
+        Some(marker) if mangled_constructor => {
+            match methods.iter().position(|method| method.name == "<clinit>") {
+                Some(at) => methods.insert(at, marker),
+                None => methods.push(marker),
+            }
+        }
+        sealed_marker => methods.extend(sealed_marker),
+    }
     // kotlinc writes no nullability annotations in a local class (derived from kotlinc output, probes
     // `lc1`, `k2`, `props`: no `@NotNull` on a getter, a method or a field of it).
     if facades.is_declared_local(&name) {

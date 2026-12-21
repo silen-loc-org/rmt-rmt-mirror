@@ -1792,6 +1792,16 @@ pub(super) fn set_property<'a>(
     if let kt_front::fir::PropertyTarget::Property(symbol) = property
         && symbol.origin != Origin::Java
         && let Owner::Class(owner) = &symbol.owner
+        && symbol.receiver.is_some()
+        && let (Some(dispatch), Some(extension)) = (dispatch, extension)
+    {
+        return set_member_extension_property(
+            code, facades, symbol, owner, dispatch, extension, value,
+        );
+    }
+    if let kt_front::fir::PropertyTarget::Property(symbol) = property
+        && symbol.origin != Origin::Java
+        && let Owner::Class(owner) = &symbol.owner
     {
         // A property of a class set on a receiver read from a type parameter (`nested.value.value = 5` of
         // `Box<Box<Int>>`) is cast to the receiver's class by `set_source_property` (row 15u36i2).
@@ -1844,6 +1854,62 @@ pub(super) fn set_property<'a>(
         setter.name.clone(),
         function_descriptor(setter)?,
         interface,
+    ));
+    Ok(())
+}
+
+/// A store to a member extension property (`with(h) { xs.total = 3 }`): the setter of the holder takes the
+/// extension receiver first, then the value, and the holder itself is the dispatch receiver (`aload h; aload xs;
+/// iconst_3; invokevirtual setTotal(List, int)`, derived from kotlinc output, probe `pc`). Its own setter is always
+/// called, as the property has no field.
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/ExpressionCodegen.kt:visitSetField (setter call)
+pub(super) fn set_member_extension_property<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    symbol: &kt_front::symbols::PropertySymbol<'a>,
+    owner: &ClassId,
+    dispatch: &Expr<'a>,
+    extension: &Expr<'a>,
+    value: &Expr<'a>,
+) -> Result<(), String> {
+    let Some(receiver_ty) = &symbol.receiver else {
+        return Err(format!("{}: a property without a receiver", symbol.name));
+    };
+    let owner_name = owner.internal_name();
+    if facades.is_interface(&owner_name) {
+        return Err(format!(
+            "the member extension property {} of an interface is not lowered yet",
+            symbol.name
+        ));
+    }
+    let owner_descriptor = format!("L{owner_name};");
+    let pushed = expression(code, facades, dispatch)?;
+    if pushed != owner_descriptor {
+        return Err(format!(
+            "the member extension property {} set on a receiver of another class is not lowered yet",
+            symbol.name
+        ));
+    }
+    let receiver_descriptor = descriptor(receiver_ty)?;
+    let pushed = expression(code, facades, extension)?;
+    if pushed != receiver_descriptor {
+        checkcast_parameter(code, extension, &pushed, receiver_ty)?;
+    }
+    let value_descriptor = descriptor(&symbol.ty)?;
+    let pushed = expression(code, facades, value)?;
+    checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+    let private =
+        symbol.visibility == kt_front::symbols::Visibility::Private || private_setter(symbol);
+    code.insn(Insn::Method(
+        if private {
+            op::INVOKESPECIAL
+        } else {
+            op::INVOKEVIRTUAL
+        },
+        owner_name,
+        module_setter_accessor(symbol, setter_name(&symbol.name), facades),
+        format!("({receiver_descriptor}{value_descriptor})V"),
+        false,
     ));
     Ok(())
 }

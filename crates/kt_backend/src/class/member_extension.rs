@@ -23,19 +23,7 @@ pub(super) fn member_extension_getter_signature(
     if names.is_empty() && return_signature.is_none() && !receiver_generic {
         return Ok(None);
     }
-    let mut text = String::new();
-    if !names.is_empty() {
-        text.push('<');
-        for (name, id) in names.iter().zip(&property.type_params) {
-            text.push_str(&crate::facade::type_parameter_signature(
-                name,
-                &facades.type_param_bounds(*id),
-                &scope,
-                facades,
-            )?);
-        }
-        text.push('>');
-    }
+    let mut text = type_parameter_prefix(property, &names, &scope, facades)?;
     text.push('(');
     text.push_str(&code::parameter_generic_descriptor(
         receiver, &scope, facades,
@@ -43,6 +31,59 @@ pub(super) fn member_extension_getter_signature(
     text.push(')');
     text.push_str(return_signature.as_deref().unwrap_or(descriptor));
     Ok(Some(text))
+}
+
+/// The `Signature` of the setter of a member extension property with a custom setter (`var <T> List<T>.middle`):
+/// its own type parameters, its receiver's generic form, then its value's (or the value's descriptor). Derived from
+/// kotlinc output (probe `pc`, `setTotal`: `(Ljava/util/List<Ljava/lang/Integer;>;I)V`).
+// Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/state/KotlinTypeMapper.kt:mapSignature
+pub(super) fn member_extension_setter_signature(
+    property: &kt_front::symbols::PropertySymbol<'_>,
+    class_scope: &TypeScope,
+    descriptor: &str,
+    facades: &Module<'_>,
+) -> Result<Option<String>, String> {
+    let Some(receiver) = &property.receiver else {
+        return Ok(None);
+    };
+    let names = own_type_parameter_names(property);
+    let scope = member_extension_scope(property, class_scope);
+    let value_signature = generic_property_signature(&property.ty, &scope, facades)?;
+    let receiver_generic = code::has_type_arguments(receiver);
+    if names.is_empty() && value_signature.is_none() && !receiver_generic {
+        return Ok(None);
+    }
+    let mut text = type_parameter_prefix(property, &names, &scope, facades)?;
+    text.push('(');
+    text.push_str(&code::parameter_generic_descriptor(
+        receiver, &scope, facades,
+    )?);
+    text.push_str(value_signature.as_deref().unwrap_or(descriptor));
+    text.push_str(")V");
+    Ok(Some(text))
+}
+
+/// The `<T:...>` prefix of a member extension property's accessor `Signature`, empty without own type parameters.
+fn type_parameter_prefix(
+    property: &kt_front::symbols::PropertySymbol<'_>,
+    names: &[String],
+    scope: &TypeScope,
+    facades: &Module<'_>,
+) -> Result<String, String> {
+    let mut text = String::new();
+    if !names.is_empty() {
+        text.push('<');
+        for (name, id) in names.iter().zip(&property.type_params) {
+            text.push_str(&crate::facade::type_parameter_signature(
+                name,
+                &facades.type_param_bounds(*id),
+                scope,
+                facades,
+            )?);
+        }
+        text.push('>');
+    }
+    Ok(text)
 }
 
 /// The scope a member extension property's types are written in: the class's type parameters, then the
@@ -78,32 +119,46 @@ fn own_type_parameter_names(property: &kt_front::symbols::PropertySymbol<'_>) ->
 /// after the class's, which is not measured yet (child row 15u37l2d).
 pub(super) fn check_member_extension(
     property: &kt_front::symbols::PropertySymbol<'_>,
-    class_scope: &TypeScope,
 ) -> Result<(), String> {
     if property.receiver.is_none() {
         return Ok(());
     }
-    // Only a public, final, read-only property with a getter body is measured (row 15u37l2g).
-    let plain = !property.is_var
-        && property.visibility == kt_front::symbols::Visibility::Public
-        && property.modality == kt_front::symbols::Modality::Final
-        && property.declaration.is_some_and(|declaration| {
+    // Measured (row 15u37l2g): a public or private property, final or open, with a getter body; a `var` has a
+    // setter body, which is written as its own setter (`setTotal(List, int)`). Delegated, protected, internal and
+    // abstract ones are refused.
+    let plain = matches!(
+        property.visibility,
+        kt_front::symbols::Visibility::Public | kt_front::symbols::Visibility::Private
+    ) && matches!(
+        property.modality,
+        kt_front::symbols::Modality::Final | kt_front::symbols::Modality::Open
+    ) && property.declaration.is_some_and(|declaration| {
+        let setter = if property.is_var {
+            declaration
+                .setter
+                .as_ref()
+                .is_some_and(|setter| setter.body.is_some())
+        } else {
             declaration.setter.is_none()
-                && declaration.delegate.is_none()
-                && declaration
-                    .getter
-                    .as_ref()
-                    .is_some_and(|getter| getter.body.is_some())
-        });
+        };
+        setter
+            && declaration.delegate.is_none()
+            && declaration
+                .getter
+                .as_ref()
+                .is_some_and(|getter| getter.body.is_some())
+    });
     if !plain {
         return Err(format!(
-            "{}: a member extension property that is a var, private, open, delegated or has a setter is not lowered yet (row 15u37l2g)",
+            "{}: a member extension property that is delegated, protected, internal or abstract is not lowered yet (row 15u37l2g)",
             property.name
         ));
     }
-    if !property.type_params.is_empty() && !class_scope.is_empty() {
+    // A generic `var` writes its setter's type parameters in a different string order than kotlinc (probe `pk`,
+    // `setFirst`: kotlinc numbers the property's name before its type parameter, rmt the setter's value type first).
+    if property.is_var && !property.type_params.is_empty() {
         return Err(format!(
-            "{}: a generic extension property of a generic class is not lowered yet (row 15u37l2d)",
+            "{}: a generic var member extension property is not lowered yet (row 15u37l2l)",
             property.name
         ));
     }

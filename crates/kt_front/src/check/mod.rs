@@ -370,6 +370,11 @@ pub struct Checker<'s, 'a> {
     pub array_init_lambda: bool,
     /// Nesting depth of lambdas currently being checked (`0` = top level of current function).
     pub lambda_depth: u32,
+    /// The id of the innermost lambda being checked (`0` = none, also in a member of an anonymous object). A local
+    /// class that captures a local is constructed in the lambda that declares it (row 15u37d4e1a).
+    pub lambda_id: u32,
+    /// The last lambda id handed out by `enter_lambda`.
+    pub lambda_ids: u32,
     /// The first local id declared in the innermost lambda being checked (`locals.len()` on entry). A local below it
     /// is captured by that lambda, and its value is not known there (`known_null`, `known_local_null`).
     pub lambda_local_base: usize,
@@ -481,6 +486,8 @@ pub struct CheckedFunction<'a> {
 pub struct LocalClassCaptures<'a> {
     pub captures: Vec<Capture>,
     pub function: Option<Rc<FunctionSymbol<'a>>>,
+    /// The lambda that declares the class (`Checker.lambda_id`), `0` for the function's body.
+    pub lambda_id: u32,
 }
 
 /// What checking the module found, per file.
@@ -740,6 +747,8 @@ impl<'s, 'a> Checker<'s, 'a> {
             lambda_ordinals: HashMap::new(),
             array_init_lambda: false,
             lambda_depth: 0,
+            lambda_id: 0,
+            lambda_ids: 0,
             lambda_local_base: 0,
             branch_depth: 0,
             name_path: Vec::new(),
@@ -807,6 +816,12 @@ impl<'s, 'a> Checker<'s, 'a> {
         let key = self.next_key;
         self.next_key += 1;
         key
+    }
+
+    /// Enters a lambda body with a new id: returns the id of the lambda that was current, to restore on exit.
+    pub fn enter_lambda(&mut self) -> u32 {
+        self.lambda_ids += 1;
+        std::mem::replace(&mut self.lambda_id, self.lambda_ids)
     }
 
     pub fn declare_local(&mut self, name: &str, ty: Type, kind: LocalKind, line: u32) -> LocalId {
@@ -1183,9 +1198,11 @@ impl<'s, 'a> Checker<'s, 'a> {
             (Some(current), Some(declared)) => Rc::ptr_eq(current, declared),
             _ => false,
         };
-        if self.lambda_depth > 0 || !same_function {
+        // Constructed in the lambda that declares it (row 15u37d4e1a, derived from kotlinc output, probe `l1`), or
+        // in the function's body; not in another lambda, nor in a member of an anonymous object.
+        if known.lambda_id != self.lambda_id || !same_function {
             return Err(format!(
-                "{}: a local class that captures a local is constructed only in the body of its function, not in a lambda or a class (row 15u37d3b)",
+                "{}: a local class that captures a local is constructed only in the body of its function or of the lambda that declares it, not in another lambda or a class (row 15u37d3b)",
                 id.internal_name()
             ));
         }
@@ -1623,6 +1640,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             LocalClassCaptures {
                 captures: captures.clone(),
                 function: self.enclosing.clone(),
+                lambda_id: self.lambda_id,
             },
         );
         Ok(captures
@@ -1857,6 +1875,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         let property_owner = self.property_scope.as_ref().map(|(class, _)| class.clone());
         let saved_in_anonymous = std::mem::replace(&mut self.in_anonymous_members, true);
         let saved_lambda_depth = std::mem::replace(&mut self.lambda_depth, 0);
+        let saved_lambda_id = std::mem::replace(&mut self.lambda_id, 0);
         let saved_branch_depth = std::mem::replace(&mut self.branch_depth, 0);
         // The members of an anonymous object are named from the object (`MainKt$main$a$1$1$f$h$1$1`), not from
         // the local or lambda the object is in (derived from kotlinc output, probe `p6`).
@@ -2183,6 +2202,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             entry_locals: Vec::new(),
         });
         self.lambda_depth = saved_lambda_depth;
+        self.lambda_id = saved_lambda_id;
         self.branch_depth = saved_branch_depth;
         self.in_anonymous_members = saved_in_anonymous;
         self.name_path = saved_name_path;

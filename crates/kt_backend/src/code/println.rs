@@ -1308,10 +1308,13 @@ pub(super) fn println<'a>(
     // temporary (derived from kotlinc output, probe `s15u40e4a`: `println(it)` of a `(Qty) -> Unit` lambda).
     let lambda_box =
         matches!(value, Expr::GetLocal { .. }) && lambda_box_local(code, value).is_some();
+    // A nullable `kotlin.Result` local read through a smart cast (`t!!`, `if (t != null)`) is still its box: kotlinc
+    // passes it as it is (`aload_1; getstatic; swap; println`, probe `q7` of row 15u39c1a1a). Boxing it again printed
+    // `Success(Success(x))`.
     let value_class = !lambda_box
         && ((is_primitive_value_class(&value.ty()) && !pushed.starts_with('L'))
             || module_class
-            || is_non_null_result(&value.ty()));
+            || (is_non_null_result(&value.ty()) && !is_boxed_nullable_result(code, value)));
     // A nullable value class already read as its `Object` (an erased generic call, `println(onlyOne(xs))`) is the box
     // already: kotlinc passes it as it is, with no null check (derived from kotlinc output, probe `a8`, sweep `d01`).
     // A safe access of a nullable value class (`println(e?.id)` over `Long`) is already its box, null-checked by the

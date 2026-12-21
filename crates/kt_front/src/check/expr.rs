@@ -4490,12 +4490,14 @@ impl<'s, 'a> Checker<'s, 'a> {
             self.name_path.push(local_number.to_string());
         }
         self.lambda_depth += 1;
+        let saved_lambda_id = self.enter_lambda();
         let saved_lambda_base = std::mem::replace(&mut self.lambda_local_base, self.locals.len());
         let saved_branch_depth = std::mem::replace(&mut self.branch_depth, 0);
         let block_result = self.block(&lambda.body, expected_body.as_ref(), false);
         self.branch_depth = saved_branch_depth;
         self.lambda_local_base = saved_lambda_base;
         self.lambda_depth -= 1;
+        self.lambda_id = saved_lambda_id;
         if local_number != 0 {
             self.name_path.pop();
         }
@@ -4582,12 +4584,14 @@ impl<'s, 'a> Checker<'s, 'a> {
             Origin::Source { file: self.file },
         )?);
         self.lambda_depth += 1;
+        let saved_lambda_id = self.enter_lambda();
         let saved_lambda_base = std::mem::replace(&mut self.lambda_local_base, self.locals.len());
         let saved_branch_depth = std::mem::replace(&mut self.branch_depth, 0);
         let checked_local = self.check_local_function(&symbol);
         self.branch_depth = saved_branch_depth;
         self.lambda_local_base = saved_lambda_base;
         self.lambda_depth -= 1;
+        self.lambda_id = saved_lambda_id;
         let (body, ty, _) = checked_local?;
         let params: Vec<Type> = symbol.params.iter().map(|p| p.ty.clone()).collect();
         let function_type = Type::function(symbol.receiver.clone(), params, ty.clone());
@@ -4651,21 +4655,18 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             types.push(ty);
         }
-        // The superclass constructor of an anonymous object takes the captured values of a local class that
-        // captures a local (`<init>(Function0, I)`), which is not lowered: the object would call `<init>(I)`
-        // and fail at run time (probe `shadowe`: `NoSuchMethodError`). Refused (row 15u37d4d1d).
-        for ty in &types {
-            if let Type::Class { id, .. } = ty
-                && self
-                    .local_class_captures
-                    .get(id)
-                    .is_some_and(|known| !known.captures.is_empty())
-            {
-                return Err(format!(
-                    "{}: an anonymous object of a local class that captures a local is not lowered yet (row 15u37d4d1d)",
-                    id.internal_name()
-                ));
-            }
+        // An object of a capturing local class in a lambda body: `InnerClasses` lists the object and the lambda's
+        // local classes in an order rmt does not reproduce (row 15u37d4e1c; the same order differs with no captures).
+        if self.lambda_depth > 0
+            && types.iter().any(|ty| {
+                matches!(ty, Type::Class { id, .. }
+                    if self.local_class_captures.get(id).is_some_and(|known| !known.captures.is_empty()))
+            })
+        {
+            return Err(format!(
+                "{}: an anonymous object of a local class that captures a local, in a lambda body, is not lowered yet (row 15u37d4e1c)",
+                id.internal_name()
+            ));
         }
         let empty = ast::ClassBody::default();
         let body: &'a ast::ClassBody = match body {
