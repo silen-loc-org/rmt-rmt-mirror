@@ -1399,7 +1399,13 @@ pub fn invoke_lambda<'a>(
     // line only when its last expression is an inline call (`println`, an `@InlineOnly` expansion): a call of a
     // function of the program ends the copy's `invoke` with no `nop` (`ledger.on(it)`). Derived from kotlinc
     // output: probes `p3`, `p5` (copies 1-4), `p4` (`m7`, a plain expansion with a discarded value), sweep `a31`.
-    let discarded = !unit_body(&lambda.body);
+    // An increment as the tail (`{ counter++ }`, row 15u35h) has an `Int` value that the `Unit` lambda discards, and
+    // kotlinc still writes the end `nop`: `iload; iconst_1; iadd; putfield; nop; nop` (probes `pinc`, `pmix` f1/f4).
+    let increment_tail = matches!(
+        inline_tail(&lambda.body),
+        Some(Expr::IncDec { .. } | Expr::SafeIncDec { .. })
+    );
+    let discarded = !unit_body(&lambda.body) && !increment_tail;
     let ends_inline = inline_tail(&lambda.body)
         .is_some_and(|tail| matches!(tail, Expr::Call { function, .. } if function.flags.inline))
         || tail_is_lambda_call(&lambda.body);

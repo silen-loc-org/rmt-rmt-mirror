@@ -1167,6 +1167,15 @@ pub(super) fn increment_companion<'a>(
         outer.to_owned()
     };
     let through_accessors = !direct && private;
+    // A custom setter of a private `var`, or of a `private set` with a body, is called instead of the field: from the
+    // companion with `invokespecial` on `this`, after the receiver, as its stores are (derived from kotlinc output,
+    // probes `a` and `d` of row 15r44a5a1: `n++` is `access$getN$cp; istore_1; aload_0; iload_1; iconst_1; iadd;
+    // invokespecial setN`). From other code it is not lowered yet (row 15r44a5a2).
+    let private_custom = has_custom_setter(symbol) && (private || private_setter(symbol));
+    // A tail form of it (the value of a block that returns `Unit`) is not measured, and neither is one from other code.
+    if private_custom && (!in_companion || tail) {
+        return Err(refused("15r44a5a2"));
+    }
     // A value receiver is evaluated and popped before the access when the access takes no receiver: the outer class's
     // own `getstatic`, or a `@JvmField` field used from other code. Derived from kotlinc output (probes `g2`, `g3`,
     // `g8`, `h1`, `h2`): `make().raw++` is `invokestatic make; pop; getstatic raw; istore; ...`. From outside the companion
@@ -1322,6 +1331,14 @@ pub(super) fn increment_companion<'a>(
                 name.clone(),
                 descriptor.clone(),
             ));
+        } else if private_custom {
+            code.insn(Insn::Method(
+                op::INVOKESPECIAL,
+                companion.to_owned(),
+                module_setter_accessor(symbol, setter_name(&name), facades),
+                format!("({descriptor})V"),
+                false,
+            ));
         } else if through_accessors || private_set {
             facades.request_member_at(
                 outer,
@@ -1351,7 +1368,9 @@ pub(super) fn increment_companion<'a>(
     };
     if prefix || tail {
         // The store of a `private set` takes no receiver, so only the read loads it (the first load is for the store).
-        if !private_set {
+        if private_custom {
+            expression(code, facades, receiver)?;
+        } else if !private_set {
             load_receiver(code, facades)?;
         }
         read(code, facades)?;
@@ -1373,7 +1392,9 @@ pub(super) fn increment_companion<'a>(
     read(code, facades)?;
     let temporary = code.temporary(&descriptor);
     code.store(&descriptor, temporary);
-    if !private_set {
+    if private_custom {
+        expression(code, facades, receiver)?;
+    } else if !private_set {
         load_receiver(code, facades)?;
     }
     code.load(&descriptor, temporary);

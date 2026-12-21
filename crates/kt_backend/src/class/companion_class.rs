@@ -1387,14 +1387,6 @@ pub(super) fn companion_class<'a>(
             "companion {name}: a custom getter of a property of the companion of an interface is not lowered yet (row 15r44a5e1)"
         ));
     }
-    if symbol.properties.iter().any(|property| {
-        code::has_custom_setter(property)
-            && (property.visibility == Visibility::Private || code::private_setter(property))
-    }) {
-        return Err(format!(
-            "companion {name}: a setter with a body of a private companion property, or of a `private set`, is not lowered yet (row 15r44a5a1)"
-        ));
-    }
     if let Some(property) = symbol.properties.iter().find(|property| {
         jvm_static_property(property) && !jvm_static_supported(checked, property, interface_outer)
     }) {
@@ -2139,7 +2131,14 @@ pub(super) fn companion_class<'a>(
                         vec![property_annotations_method(&getter, true)],
                     ));
                 }
-                if (!private || custom_getter.is_some()) && !jvm_field {
+                // A private `var` has a setter method only with a body (row 15r44a5a1, probes `a`, `c`): it is
+                // private, and its store of the field is requested from the body, as a public one's is. A private
+                // property with no getter still gets this group; the getter built below is then left out of it.
+                let custom_setter_here = checked.property_initializers.iter().any(|initialized| {
+                    initialized.symbol.name == property.name && initialized.setter.is_some()
+                });
+                let getter_here = !private || custom_getter.is_some();
+                if (getter_here || custom_setter_here) && !jvm_field {
                     let mut getter_method = match custom_getter {
                         Some(initialized) => getter_method(
                             &name,
@@ -2212,13 +2211,20 @@ pub(super) fn companion_class<'a>(
                             .map(|signature| format!("(){signature}"));
                     // The outer class's accessors of the field are requested when the getter and the setter are
                     // lowered, in the companion's member order (`SyntheticAccessorLowering`).
-                    let mut group = vec![getter_method];
+                    let mut group = if getter_here {
+                        vec![getter_method]
+                    } else {
+                        Vec::new()
+                    };
                     // A value class's companion accessors are written by the value class (`value.rs`).
                     // A public `lateinit` field is accessed directly, so the outer class has no `access$getX$cp` for it (probe `i1`).
                     let accessors_here = !interface_outer
                         && !code::is_value_class_name(&outer)
                         && !property.is_lateinit;
-                    if accessors_here {
+                    // A private `var` with a custom setter and no getter has no getter to request the accessor from: its
+                    // store of the field is requested first, then the reads of the members after it (probes `a`, `c` of
+                    // row 15r44a5a1: `setN$cp` before `getN$cp`).
+                    if accessors_here && (getter_here || !custom_setter_here) {
                         facades.request_member_at(
                             &outer,
                             crate::access::Synthetic::CompanionField {
@@ -2229,10 +2235,24 @@ pub(super) fn companion_class<'a>(
                             false,
                         );
                     }
-                    if property.is_var && !private {
+                    if accessors_here
+                        && custom_setter_here
+                        && (private || code::private_setter(property))
+                    {
+                        facades.request_member_at(
+                            &outer,
+                            crate::access::Synthetic::CompanionFieldSet {
+                                field: property.name.clone(),
+                                descriptor: descriptor.clone(),
+                            },
+                            line,
+                            false,
+                        );
+                    }
+                    if property.is_var && (!private || custom_setter_here) {
                         // A `private set` has no setter method, so its `access$setX$cp` is written only when the
                         // companion stores the field (requested from the store, `set_source_property`).
-                        if accessors_here && !code::private_setter(property) {
+                        if !private && accessors_here && !code::private_setter(property) {
                             facades.request_member_at(
                                 &outer,
                                 crate::access::Synthetic::CompanionFieldSet {
@@ -2419,9 +2439,9 @@ pub(super) fn companion_class<'a>(
                     // A non-private `var` names its setter (`setN(I)V`); a private one, and a `private set`
                     // (no setter method), has none.
                     setter_name: if property.is_var
-                        && !private
                         && !jvm_field
-                        && !code::private_setter(property)
+                        && (code::has_custom_setter(property)
+                            || (!private && !code::private_setter(property)))
                     {
                         // An internal `var`'s setter carries the module suffix (`setQ$main`).
                         if code::setter_module_mangled(property) {
@@ -2437,9 +2457,9 @@ pub(super) fn companion_class<'a>(
                         String::new()
                     },
                     setter_descriptor: if property.is_var
-                        && !private
                         && !jvm_field
-                        && !code::private_setter(property)
+                        && (code::has_custom_setter(property)
+                            || (!private && !code::private_setter(property)))
                     {
                         format!("({descriptor})V")
                     } else {

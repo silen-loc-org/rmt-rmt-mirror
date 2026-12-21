@@ -1068,9 +1068,11 @@ fn map_delegate_read(
 }
 
 /// The body of a `var` `Map` delegate's setter (row 15u35a1aa), after the line: `Map.put(map, $$delegatedProperties[index]
-/// .getName(), boxed value)` then `pop`. The map, the property and the boxed value are each held in a temporary, as the
-/// member setter `class::delegated_map_setter` does. Derived from kotlinc output (probe `maplocalvar15u35a1aa`:
-/// `main$lambda$1(Map, I)V`). Only `Int` and `Long` values are lowered; the other types are a child row.
+/// .getName(), boxed value)` then `pop`. Derived from kotlinc output (probes `maplocalvar15u35a1aa` for `Int`/`Long`, and
+/// `p1` of row 15u35a1aaa for the others, fixture `localmap15u35a1aaa`: `main$lambda$1(Map, String)V`, `main$lambda$3(Map, Z)V`,
+/// `main$lambda$15(Map, Object)V`). A primitive is boxed with its wrapper's `valueOf` into a temporary, and the property is
+/// held in a temporary before it. A reference (`String`, `Any`, ...) is stored as it is, so the property is pushed on the
+/// stack and the map is swapped under it, as in the getter. Arrays stay refused (a child row of 15r44a1a3b2).
 // Kotlin: compiler/ir/backend.common/src/org/jetbrains/kotlin/backend/common/lower/LocalDelegatedPropertiesLowering.kt
 fn map_delegate_write(
     body: &mut Code<'_>,
@@ -1080,16 +1082,43 @@ fn map_delegate_write(
     value_descriptor: &str,
     slot: u16,
 ) -> Result<(), String> {
-    let (wrapper, valueof, wrapper_descriptor) = match value_descriptor {
-        "I" => (
+    let boxed = match value_descriptor {
+        "I" => Some((
             "java/lang/Integer",
             "(I)Ljava/lang/Integer;",
             "Ljava/lang/Integer;",
-        ),
-        "J" => ("java/lang/Long", "(J)Ljava/lang/Long;", "Ljava/lang/Long;"),
+        )),
+        "J" => Some(("java/lang/Long", "(J)Ljava/lang/Long;", "Ljava/lang/Long;")),
+        "Z" => Some((
+            "java/lang/Boolean",
+            "(Z)Ljava/lang/Boolean;",
+            "Ljava/lang/Boolean;",
+        )),
+        "C" => Some((
+            "java/lang/Character",
+            "(C)Ljava/lang/Character;",
+            "Ljava/lang/Character;",
+        )),
+        "B" => Some(("java/lang/Byte", "(B)Ljava/lang/Byte;", "Ljava/lang/Byte;")),
+        "S" => Some((
+            "java/lang/Short",
+            "(S)Ljava/lang/Short;",
+            "Ljava/lang/Short;",
+        )),
+        "F" => Some((
+            "java/lang/Float",
+            "(F)Ljava/lang/Float;",
+            "Ljava/lang/Float;",
+        )),
+        "D" => Some((
+            "java/lang/Double",
+            "(D)Ljava/lang/Double;",
+            "Ljava/lang/Double;",
+        )),
+        _ if value_descriptor.starts_with('L') => None,
         _ => {
             return Err(format!(
-                "line {line}: a local `var` `Map` delegate of type {value_descriptor} is not lowered yet (row 15u35a1aaa)"
+                "line {line}: a local `var` `Map` delegate of type {value_descriptor} is not lowered yet (row 15r44a1a3b2)"
             ));
         }
     };
@@ -1104,28 +1133,44 @@ fn map_delegate_write(
     ));
     body.push_int(index as i32);
     body.op(op::AALOAD);
-    let property = body.temporary("Lkotlin/reflect/KProperty;");
-    body.store("Lkotlin/reflect/KProperty;", property);
-    body.load(value_descriptor, slot);
-    body.insn(Insn::Method(
-        op::INVOKESTATIC,
-        wrapper.to_owned(),
-        "valueOf".to_owned(),
-        valueof.to_owned(),
-        false,
-    ));
-    let boxed = body.temporary(wrapper_descriptor);
-    body.store(wrapper_descriptor, boxed);
-    body.load(map_descriptor, map);
-    body.load("Lkotlin/reflect/KProperty;", property);
-    body.insn(Insn::Method(
-        op::INVOKEINTERFACE,
-        "kotlin/reflect/KProperty".to_owned(),
-        "getName".to_owned(),
-        "()Ljava/lang/String;".to_owned(),
-        true,
-    ));
-    body.load(wrapper_descriptor, boxed);
+    match boxed {
+        Some((wrapper, valueof, wrapper_descriptor)) => {
+            let property = body.temporary("Lkotlin/reflect/KProperty;");
+            body.store("Lkotlin/reflect/KProperty;", property);
+            body.load(value_descriptor, slot);
+            body.insn(Insn::Method(
+                op::INVOKESTATIC,
+                wrapper.to_owned(),
+                "valueOf".to_owned(),
+                valueof.to_owned(),
+                false,
+            ));
+            let boxed_slot = body.temporary(wrapper_descriptor);
+            body.store(wrapper_descriptor, boxed_slot);
+            body.load(map_descriptor, map);
+            body.load("Lkotlin/reflect/KProperty;", property);
+            body.insn(Insn::Method(
+                op::INVOKEINTERFACE,
+                "kotlin/reflect/KProperty".to_owned(),
+                "getName".to_owned(),
+                "()Ljava/lang/String;".to_owned(),
+                true,
+            ));
+            body.load(wrapper_descriptor, boxed_slot);
+        }
+        None => {
+            body.load(map_descriptor, map);
+            body.op(op::SWAP);
+            body.insn(Insn::Method(
+                op::INVOKEINTERFACE,
+                "kotlin/reflect/KProperty".to_owned(),
+                "getName".to_owned(),
+                "()Ljava/lang/String;".to_owned(),
+                true,
+            ));
+            body.load(value_descriptor, slot);
+        }
+    }
     body.insn(Insn::Method(
         op::INVOKEINTERFACE,
         "java/util/Map".to_owned(),

@@ -78,8 +78,9 @@ tr '\n' '\0' < "$list" | xargs -0 sh -c 'find "$@" -path "*/expected" -prune -o 
     }
   }' > "$jobs"
 rmt_batch "$rmt" "$jobs" | sed -n 's|^ok '"$work"'/||p' > "$work/.compiled"
-# The fixtures that compiled are compared here; the others, and those that differ, are retried.
-compared=$(awk 'FNR == NR { good[$0] = 1; next } { name = $0; sub(/.*\//, "", name); print (name in good ? "cmp " : "retry ") $0 }' "$work/.compiled" "$list" |
+# The fixtures that compiled are compared here; the others, and those that differ, are retried. The first file is
+# told apart by name, not by `FNR == NR`, which is also true for the list when `.compiled` is empty (row 15r44c5f).
+compared=$(awk 'FILENAME == ARGV[1] { good[$0] = 1; next } { name = $0; sub(/.*\//, "", name); print (name in good ? "cmp " : "retry ") $0 }' "$work/.compiled" "$list" |
   xargs -P "$(getconf _NPROCESSORS_ONLN)" -L 1 bash -c 'name=$(basename "$1"); if [[ $0 == cmp ]] && diff -rq "$1/expected" "$work/$name" > /dev/null 2>&1; then echo "ok   $name"; else echo "retry $1"; fi')
 results=$(grep '^ok ' <<< "$compared")
 retry=$(sed -n 's/^retry //p' <<< "$compared")
@@ -87,7 +88,12 @@ if [[ -n $retry ]]; then
   results=$(printf '%s\n%s\n' "$results" "$(xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'one "$@"' _ {} <<< "$retry")" | grep .)
 fi
 bad=$(grep -v '^ok ' <<< "$results" || true)
-total=$(wc -l <<< "$results")
+total=$(grep -c . <<< "$results" || true)
+if [[ $total -ne $(grep -c . "$list") ]]; then
+  echo "$bad"
+  echo "corpus-fast: $total results for $(grep -c . "$list") fixtures"
+  exit 1
+fi
 if [[ -n "$bad" ]]; then
   echo "$bad"
   echo "corpus-fast: $(grep -c '^ok ' <<< "$results")/$total identical"

@@ -2052,8 +2052,15 @@ pub(super) fn set_source_property<'a>(
         && (symbol.visibility == kt_front::symbols::Visibility::Private || private_setter(symbol))
         && code.this_class.as_deref() == Some(owner_name.as_str())
         && facades.companion_of(&owner_name).is_some();
+    // A companion's own store through its private setter, a custom one of a private `var` or of a `private set` with a body,
+    // is the same `invokespecial` (derived from kotlinc output, probe `a` of row 15r44a5a1: `n = 5` is `aload_0; iconst_5;
+    // invokespecial setN`).
+    let companion_private_custom = has_custom_setter(symbol)
+        && (symbol.visibility == kt_front::symbols::Visibility::Private || private_setter(symbol))
+        && code.this_class.as_deref() == Some(owner_name.as_str())
+        && facades.companion_of(&owner_name).is_some();
     if (has_custom_setter(symbol) || lateinit_setter || delegated)
-        && (inside || in_object || companion_private_delegate)
+        && (inside || in_object || companion_private_delegate || companion_private_custom)
     {
         load_setter_receiver(code, facades, receiver, owner)?;
         let pushed = expression(code, facades, value)?;
@@ -2069,6 +2076,42 @@ pub(super) fn set_source_property<'a>(
             owner_name,
             module_setter_accessor(symbol, setter_name(&symbol.name), facades),
             format!("({descriptor})V"),
+            false,
+        ));
+        return Ok(());
+    }
+    // A companion's private `var` with a custom setter, or a `private set` with a body, stored from another class (the
+    // outer class) is written by the companion's synthetic `access$setN(LCompanion;D)V`, which calls the private setter
+    // with `invokespecial` (derived from kotlinc output, probe `a` of row 15r44a5a1: `Companion.n = 9` is `getstatic
+    // Companion; bipush 9; invokestatic Outer$Companion.access$setN`). Upstream source not fetched.
+    let companion_private_setter = has_custom_setter(symbol)
+        && !delegated
+        && (symbol.visibility == kt_front::symbols::Visibility::Private || private_setter(symbol))
+        && code.this_class.as_deref() != Some(owner_name.as_str())
+        && facades
+            .companion_of(&owner_name)
+            .is_some_and(|(outer, _)| !facades.is_interface(&outer));
+    if companion_private_setter {
+        expression(code, facades, receiver)?;
+        let setter = module_setter_accessor(symbol, setter_name(&symbol.name), facades);
+        facades.request_member_at(
+            &owner_name,
+            crate::access::Synthetic::Call {
+                name: setter.clone(),
+                descriptor: format!("({descriptor})V"),
+                names: vec![setter_value_name(symbol)],
+            },
+            code.last_line().unwrap_or(u32::MAX),
+            code.static_initializer,
+        );
+        let pushed = expression(code, facades, value)?;
+        let pushed = box_for_field(code, pushed, &descriptor);
+        checkcast_parameter(code, value, &pushed, &symbol.ty)?;
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            owner_name.clone(),
+            crate::access::call_accessor(&setter),
+            format!("(L{owner_name};{descriptor})V"),
             false,
         ));
         return Ok(());
@@ -2295,6 +2338,16 @@ pub(super) fn set_source_property<'a>(
         interface,
     ));
     Ok(())
+}
+
+/// The name of a custom setter's parameter (`v` in `set(v) { ... }`), `value` when it has none: the name of the
+/// parameter of the setter's synthetic accessor (`access$setN`, its local variable table).
+fn setter_value_name(symbol: &kt_front::symbols::PropertySymbol<'_>) -> String {
+    symbol
+        .declaration
+        .and_then(|declaration| declaration.setter.as_ref())
+        .and_then(|setter| setter.parameter.as_ref())
+        .map_or_else(|| "value".to_owned(), |parameter| parameter.name.clone())
 }
 
 /// A primitive stored into a reference-typed field (`c.x = 5` of a `@JvmField var x: Int?`) is boxed first, as the
