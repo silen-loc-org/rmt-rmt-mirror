@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use kt_parse::ast::{
-    ClassDeclaration, ClassKind, Declaration, File, FunctionBody, FunctionDeclaration, Member,
-    PropertyDeclaration, Statement, TypeAliasDeclaration,
+    Block, ClassDeclaration, ClassKind, Declaration, Expr, File, FunctionBody, FunctionDeclaration,
+    Member, PropertyDeclaration, Statement, TypeAliasDeclaration, TypeRef,
 };
 
 use crate::names::ClassId;
@@ -129,7 +129,13 @@ fn plain_local_class(class: &ClassDeclaration) -> bool {
         && class.modifiers.annotations.is_empty()
         && class.type_parameters.is_empty()
         && class.constraints.is_empty()
-        && class.supertypes.is_empty()
+        // A supertype is an interface or an open class with plain arguments (probe `super`); a delegation
+        // (`by`) or a type argument is not measured, so it stays refused.
+        && class.supertypes.iter().all(|supertype| {
+            supertype.delegate.is_none()
+                && matches!(&supertype.ty, TypeRef::Named { parts, .. }
+                    if parts.iter().all(|part| part.arguments.is_empty()))
+        })
         && class
             .primary_constructor
             .as_ref()
@@ -145,6 +151,33 @@ fn plain_local_class(class: &ClassDeclaration) -> bool {
                     _ => true,
                 })
         })
+}
+
+/// The local classes declared in a block, and in the blocks of its `if` branches and nested blocks,
+/// in source order (probe `block`: kotlinc names a class of an `if` block as one of the function).
+fn block_classes<'a>(block: &'a Block, out: &mut Vec<&'a ClassDeclaration>) {
+    for statement in &block.statements {
+        match statement {
+            Statement::Declaration(Declaration::Class(class)) => out.push(class.as_ref()),
+            Statement::Expression(expr) => expression_block_classes(expr, out),
+            _ => {}
+        }
+    }
+}
+
+fn expression_block_classes<'a>(expr: &'a Expr, out: &mut Vec<&'a ClassDeclaration>) {
+    match expr {
+        Expr::Block(block) => block_classes(block, out),
+        Expr::If {
+            then, otherwise, ..
+        } => {
+            expression_block_classes(then, out);
+            if let Some(otherwise) = otherwise {
+                expression_block_classes(otherwise, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The name kotlinc gives an unnamed `companion object`.
@@ -185,6 +218,17 @@ impl<'a> SourceModule<'a> {
                     Declaration::Class(class) => {
                         let id = ClassId::new(package.clone(), class_name(class));
                         module.add_class(index, class, id, None);
+                        // A plain class's member functions declare local classes too (`C$fn$Local`, row 15u37d4).
+                        if let (Some(name), ClassKind::Class, Some(body)) =
+                            (&class.name, class.kind, &class.body)
+                        {
+                            for member in &body.members {
+                                if let Member::Declaration(Declaration::Function(function)) = member
+                                {
+                                    module.add_local_classes(index, source, function, Some(name));
+                                }
+                            }
+                        }
                     }
                     Declaration::TypeAlias(alias) => {
                         module
@@ -198,7 +242,7 @@ impl<'a> SourceModule<'a> {
                         if let Some(name) = &function.name {
                             module.callables.insert((package.clone(), name.clone()));
                         }
-                        module.add_local_classes(index, source, function);
+                        module.add_local_classes(index, source, function, None);
                         module
                             .functions
                             .entry(package.clone())
@@ -229,6 +273,7 @@ impl<'a> SourceModule<'a> {
         file: usize,
         source: &SourceFile,
         function: &'a FunctionDeclaration,
+        owner: Option<&str>,
     ) {
         let Some(FunctionBody::Block(block)) = &function.body else {
             return;
@@ -246,22 +291,19 @@ impl<'a> SourceModule<'a> {
             return;
         }
         let package = source.package();
-        let facade = source.facade_simple_name();
+        // A member function's local classes are named after its class (`C$fn$Local`, probe `member`).
+        let scope = owner.map_or_else(|| source.facade_simple_name(), str::to_owned);
         let mut names: HashSet<&str> = HashSet::new();
-        for statement in &block.statements {
-            let Statement::Declaration(Declaration::Class(class)) = statement else {
-                continue;
-            };
+        let mut classes = Vec::new();
+        block_classes(block, &mut classes);
+        for class in classes {
             let simple = class_name(class);
             if !plain_local_class(class) || !names.insert(simple) {
                 continue;
             }
-            let id = ClassId::new(
-                package.clone(),
-                format!("{facade}${function_name}.{simple}"),
-            );
+            let id = ClassId::new(package.clone(), format!("{scope}${function_name}.{simple}"));
             self.local_classes
-                .insert(std::ptr::from_ref(class.as_ref()), id.clone());
+                .insert(std::ptr::from_ref(class), id.clone());
             self.local_simple_names
                 .insert(id.clone(), simple.to_owned());
             self.add_class(file, class, id, None);

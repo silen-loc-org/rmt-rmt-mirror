@@ -44,7 +44,10 @@ pub(super) fn delegated_user_getter(
         .expect("a descriptor has a closing parenthesis")
         + 1..];
     if returned != descriptor {
-        if descriptor == "I" {
+        if crate::lambda::is_primitive_descriptor(returned) {
+            // A primitive result is boxed for an `Object` or wrapper property (validated by `accessor_descriptors`).
+            crate::lambda::box_value(&mut code, returned);
+        } else if descriptor == "I" {
             code.insn(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
             code.insn(Insn::Method(
                 op::INVOKEVIRTUAL,
@@ -128,13 +131,14 @@ pub(super) fn delegated_user_setter(
     code.push_int(index as i32);
     code.op(op::AALOAD);
     code.load(descriptor, slot);
-    // A generic `setValue` takes `Object`: a primitive value is boxed first (`Integer.valueOf`, probe `d1`).
-    if set
-        .split(')')
-        .next()
-        .is_some_and(|parameters| parameters.ends_with(OBJECT_DESCRIPTOR))
-    {
+    // A generic `setValue` takes `Object`: a primitive value is boxed first (`Integer.valueOf`, probe `d1`). A
+    // `Number` parameter takes the boxed `Int` cast to `Number` (probe `v9`). Validated by `accessor_descriptors`.
+    let parameter = crate::lambda::parameter_descriptors(set)[2];
+    if parameter != descriptor {
         crate::lambda::box_value(&mut code, descriptor);
+        if parameter != OBJECT_DESCRIPTOR {
+            code.insn(Insn::Type(op::CHECKCAST, delegate_owner(parameter)));
+        }
     }
     code.insn(Insn::Method(
         op::INVOKEVIRTUAL,

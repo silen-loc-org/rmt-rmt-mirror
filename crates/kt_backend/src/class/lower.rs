@@ -2004,8 +2004,13 @@ pub fn class<'a>(
         let kt_front::symbols::Origin::Source { file } = enclosing.origin else {
             return Err(format!("class {name}: a local class of a library function"));
         };
+        // A member function's local class names its class (`C` for `C.fn`, probe `member`, row 15u37d4).
+        let outer = match &enclosing.owner {
+            kt_front::symbols::Owner::Class(id) => id.internal_name(),
+            _ => facades.facade_of(file).to_owned(),
+        };
         Some((
-            facades.facade_of(file).to_owned(),
+            outer,
             Some((
                 code::method_name(enclosing),
                 code::function_descriptor(enclosing)?,

@@ -250,6 +250,87 @@ pub(crate) fn returns_type_parameter(ty: &Type) -> bool {
     }
 }
 
+/// The parameter descriptors of a method descriptor: `(Ljava/lang/Object;I)V` has `Ljava/lang/Object;` and `I`.
+pub fn parameter_descriptors(method: &str) -> Vec<&str> {
+    let bytes = method.as_bytes();
+    let end = method.find(')').unwrap_or(1);
+    let mut parameters = Vec::new();
+    let mut start = 1;
+    while start < end {
+        let mut next = start;
+        while bytes[next] == b'[' {
+            next += 1;
+        }
+        next = if bytes[next] == b'L' {
+            method[next..end]
+                .find(';')
+                .map_or(end, |semicolon| next + semicolon + 1)
+        } else {
+            next + 1
+        };
+        parameters.push(&method[start..next]);
+        start = next;
+    }
+    parameters
+}
+
+/// Whether a descriptor is a primitive (`I`, `Z`, ...), not a reference or an array.
+pub fn is_primitive_descriptor(descriptor: &str) -> bool {
+    !descriptor.starts_with('L') && !descriptor.starts_with('[') && descriptor != "V"
+}
+
+/// Adapts the erased result of a user delegate's `getValue` (`returned`) to the property's descriptor (`wanted`):
+/// a primitive result is boxed for an `Object` or wrapper property, and an `Object` result is cast or unboxed to
+/// the property's type (`unbox_result`, as a generic `T` is). Derived from kotlinc output (probe `v1`: `getX()Object`
+/// calls `Plain.getValue` then `Integer.valueOf`; probes `d1`, `v10`: a generic `T` cast). Anything else is refused.
+pub fn adapt_accessor_result<'a>(
+    code: &mut Code<'a>,
+    returned: &str,
+    wanted: &str,
+    refuse: &str,
+) -> Result<(), String> {
+    if returned == wanted {
+        return Ok(());
+    }
+    if is_primitive_descriptor(returned)
+        && (wanted == "Ljava/lang/Object;" || wanted == boxed(returned))
+    {
+        box_value(code, returned);
+        return Ok(());
+    }
+    if returned == "Ljava/lang/Object;" && wanted != "V" {
+        unbox_result(code, wanted)?;
+        return Ok(());
+    }
+    Err(refuse.to_owned())
+}
+
+/// Adapts a value to a user delegate's `setValue` parameter (`parameter`): a primitive is boxed for an `Object`
+/// parameter, and an `Int` for a `Number` parameter (boxed, then `checkcast java/lang/Number`). Derived from kotlinc
+/// output (probe `v2`, `v8`: `Object`; probe `v9`: `Number`, `Integer.valueOf` then `checkcast Number`).
+pub fn adapt_accessor_value<'a>(
+    code: &mut Code<'a>,
+    value: &str,
+    parameter: &str,
+    refuse: &str,
+) -> Result<(), String> {
+    if is_primitive_descriptor(value) {
+        if parameter == "Ljava/lang/Object;" {
+            box_value(code, value);
+            return Ok(());
+        }
+        if value == "I" && parameter == "Ljava/lang/Number;" {
+            box_value(code, value);
+            code.insn(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
+            return Ok(());
+        }
+    }
+    if value == parameter || parameter == "Ljava/lang/Object;" {
+        return Ok(());
+    }
+    Err(refuse.to_owned())
+}
+
 /// The boxed descriptor of a value descriptor, as a generic type argument or a bootstrap type sees
 /// it: a primitive is its wrapper class.
 pub fn boxed(descriptor: &str) -> String {
@@ -873,6 +954,17 @@ pub fn delegate_getter<'a>(
             (None, Some(user)) => {
                 user_delegate_load(&mut body, &code.owner, user);
                 user_delegate_invoke(&mut body, &lazy, user)?;
+                // A `getValue` that returns a subtype (`Int` for an `Any` property) is boxed, a generic one cast (row 15r44a1a7).
+                let returned = code::descriptor(&user.accessor.return_type)?;
+                adapt_accessor_result(
+                    &mut body,
+                    &returned,
+                    &descriptor,
+                    &format!(
+                        "{}: a local delegate whose getValue returns {returned} for a {descriptor} property is not lowered yet (row 15r44a1a7)",
+                        function.name
+                    ),
+                )?;
                 body.return_value(&descriptor);
             }
             (None, None) => crate::class::delegate_value(&mut body, line, &descriptor, None),
@@ -1171,6 +1263,23 @@ pub fn delegate_setter<'a>(
                 body.insn(Insn::Var(op::ALOAD, 0));
                 user_delegate_load(&mut body, &code.owner, user);
                 body.load(&value_descriptor, slot);
+                // A `setValue` whose value parameter is `Any?` takes the boxed value (row 15r44a1a7).
+                let parameter = user.accessor.params.get(2).ok_or_else(|| {
+                    format!(
+                        "{}: a local delegate without a setValue value",
+                        function.name
+                    )
+                })?;
+                let parameter = code::descriptor(&parameter.ty)?;
+                adapt_accessor_value(
+                    &mut body,
+                    &value_descriptor,
+                    &parameter,
+                    &format!(
+                        "{}: a local delegate whose setValue takes {parameter} for a {value_descriptor} property is not lowered yet (row 15r44a1a7)",
+                        function.name
+                    ),
+                )?;
                 user_delegate_invoke(&mut body, &delegate_descriptor, user)?;
             }
             (None, None) => {

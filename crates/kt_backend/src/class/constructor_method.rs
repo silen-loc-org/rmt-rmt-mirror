@@ -1987,14 +1987,16 @@ pub(super) fn user_delegate_index(checked: &CheckedClass<'_>, name: &str) -> usi
         .map_or(0, |initialized| initialized.delegate_index)
 }
 
-/// The JVM descriptors of a user delegate's `getValue` and `setValue`. Both take `(Any?, KProperty<*>)`, or
-/// `(Any?, Any?)` (the second parameter is the `KProperty`, whatever its declared type). A `getValue` of a
-/// generic `T` returns `Object`, and the getter casts it to the property's type (`checkcast`, or for an
-/// `Int`, `checkcast Number; intValue`); a `setValue` of a generic `T` takes `Object`, and an `Int` value is
-/// boxed (`Integer.valueOf`). Derived from kotlinc output (`Upper.getValue:(Ljava/lang/Object;Lkotlin/reflect/
+/// The JVM descriptors of a user delegate's `getValue` and `setValue`. The first parameter is the `thisRef`, any
+/// class type (`Any?`, or the owner's supertype such as `Holder`; no cast, the owner is passed). The second is the
+/// `KProperty`, or `Object` (whatever its declared type). A `getValue` of a generic `T` returns `Object`, and the
+/// getter casts it to the property's type (`checkcast`, or for an `Int`, `checkcast Number; intValue`); a
+/// `getValue` returning a primitive subtype (`Int` for an `Any` property) is boxed (`Integer.valueOf`). A `setValue`
+/// of a generic `T` takes `Object`, and an `Int` value is boxed (`Integer.valueOf`), and a `Number` parameter gets
+/// `checkcast Number` after it. Derived from kotlinc output (`Upper.getValue:(Ljava/lang/Object;Lkotlin/reflect/
 /// KProperty;)Ljava/lang/String;`; probe `d1`: `MapDelegate.getValue:(Ljava/lang/Object;Ljava/lang/Object;)
-/// Ljava/lang/Object;`, `checkcast Number; intValue` for `Int`, `Integer.valueOf` before `setValue`).
-/// Anything else is refused.
+/// Ljava/lang/Object;`, `checkcast Number; intValue` for `Int`, `Integer.valueOf` before `setValue`; probes `g2`,
+/// `v1`, `v8`, `v9`). Anything else is refused.
 pub(super) fn accessor_descriptors(
     accessors: &kt_front::check::DelegateAccessors<'_>,
     name: &str,
@@ -2015,22 +2017,28 @@ pub(super) fn accessor_descriptors(
         return Err(refuse);
     };
     let get = parameters(get_function)?;
-    if get.len() != 2 || get[0] != head[0] || (get[1] != head[0] && get[1] != head[1]) {
+    if get.len() != 2 || !get[0].starts_with('L') || (get[1] != head[0] && get[1] != head[1]) {
         return Err(refuse);
     }
     let returned = code::descriptor(&get_function.return_type)?;
     let generic_result = returned == OBJECT_DESCRIPTOR && descriptor != OBJECT_DESCRIPTOR;
     let castable =
         descriptor == "I" || (descriptor.starts_with('L') && descriptor != OBJECT_DESCRIPTOR);
-    if returned != descriptor && !(generic_result && castable) {
+    // A primitive result of `getValue` is boxed for an `Object` or its wrapper property (probe `v1`, `v8`).
+    let boxed_result = crate::lambda::is_primitive_descriptor(&returned)
+        && (descriptor == OBJECT_DESCRIPTOR || descriptor == boxed_signature(&returned));
+    if returned != descriptor && !(generic_result && castable) && !boxed_result {
         return Err(refuse);
     }
     let set = match &accessors.set {
         Some(set) => {
             let parameters = parameters(set)?;
-            let value_ok = parameters[2] == descriptor || parameters[2] == OBJECT_DESCRIPTOR;
+            // An `Int` value is passed to a `Number` parameter boxed and cast (probe `v9`).
+            let value_ok = parameters[2] == descriptor
+                || parameters[2] == OBJECT_DESCRIPTOR
+                || (descriptor == "I" && parameters[2] == "Ljava/lang/Number;");
             if parameters.len() != 3
-                || parameters[0] != head[0]
+                || !parameters[0].starts_with('L')
                 || (parameters[1] != head[0] && parameters[1] != head[1])
                 || !value_ok
             {

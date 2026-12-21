@@ -149,7 +149,18 @@ pub(crate) fn unsigned_operation(expr: &Expr<'_>) -> bool {
         if function.flags.inline
             && matches!(function.name.as_str(), "plus" | "minus" | "times")
             && matches!(receiver.ty(), Type::Class { id, nullable: false, .. }
-                if id.internal_name() == "kotlin/UInt"))
+                if matches!(id.internal_name().as_str(), "kotlin/UInt" | "kotlin/ULong")))
+}
+
+/// A division or remainder of an unsigned class: its expansion is the JDK's static method, with no marker, so
+/// kotlinc leaves its value on the stack for `println` and writes no temporary (derived from kotlinc output,
+/// probes `ud` and `ul3`: `iload_0; iconst_2; invokestatic Integer.divideUnsigned; box-impl; getstatic; swap`).
+pub(crate) fn unsigned_division(expr: &Expr<'_>) -> bool {
+    matches!(expr, Expr::Call { function, dispatch: Some(receiver), .. }
+        if function.flags.inline
+            && matches!(function.name.as_str(), "div" | "rem")
+            && matches!(receiver.ty(), Type::Class { id, nullable: false, .. }
+                if matches!(id.internal_name().as_str(), "kotlin/UInt" | "kotlin/ULong")))
 }
 
 /// A member of a value class called on its value: the member is a static method of the class, named
@@ -170,22 +181,41 @@ pub(super) fn call_value_member<'a>(
         ));
     };
     let class_name = class.internal_name();
-    // `UInt.plus`, `minus` and `times` are `@InlineOnly`: kotlinc expands the body, which is the int operation on the
-    // two underlying values, then `constructor-impl` of the result (derived from kotlinc output, probe `u1`:
-    // `iload; iconst_2; imul; invokestatic UInt.constructor-impl(I)I`). The other inline members of the unsigned
+    // `UInt.plus`, `minus` and `times` (and `ULong`'s, over `long`) are `@InlineOnly`: kotlinc expands the body,
+    // which is the int operation on the two underlying values, then `constructor-impl` of the result (derived from
+    // kotlinc output, probes `u1`: `iload; iconst_2; imul; invokestatic UInt.constructor-impl(I)I`, and `ul1`:
+    // `lload; ldc2_w 2; lmul; invokestatic ULong.constructor-impl(J)J`). The other inline members of the unsigned
     // classes are not expanded yet: their static method is private (sweep `z35`; row 15u36c).
     if function.flags.inline
-        && class_name == "kotlin/UInt"
-        && matches!(function.name.as_str(), "plus" | "minus" | "times")
+        && matches!(class_name.as_str(), "kotlin/UInt" | "kotlin/ULong")
+        && matches!(
+            function.name.as_str(),
+            "plus" | "minus" | "times" | "div" | "rem"
+        )
         && let [parameter] = function.params.as_slice()
         && matches!(&parameter.ty, Type::Class { id, .. } if id.internal_name() == class_name)
         && args.len() == 1
     {
-        let underlying = "I";
-        let operation = match function.name.as_str() {
-            "plus" => op::IADD,
-            "minus" => op::ISUB,
-            _ => op::IMUL,
+        let underlying = if class_name == "kotlin/ULong" {
+            "J"
+        } else {
+            "I"
+        };
+        // `div` and `rem` are the unsigned division of the JDK (derived from kotlinc output, probes `ud` and `ul3`:
+        // `iload; iconst_2; invokestatic Integer.divideUnsigned(II)I`, with no `constructor-impl` after it).
+        let division = match function.name.as_str() {
+            "div" => Some("divideUnsigned"),
+            "rem" => Some("remainderUnsigned"),
+            _ => None,
+        };
+        let operation = match (underlying, function.name.as_str()) {
+            ("J", "plus") => op::LADD,
+            ("J", "minus") => op::LSUB,
+            ("J", "times") => op::LMUL,
+            ("I", "plus") => op::IADD,
+            ("I", "minus") => op::ISUB,
+            ("I", "times") => op::IMUL,
+            _ => 0,
         };
         // Only a local or a constant on each side is inlined here: kotlinc stores any other operand in a temporary
         // of the expansion (probe `u5`: `(u - v) * 3u` stores both), which is not written yet (row 15u36c).
@@ -215,8 +245,8 @@ pub(super) fn call_value_member<'a>(
         let pushed = expression(code, facades, receiver)?;
         // A constant argument (`u * 2u`) moves the statement's line entry, which the receiver's first instruction
         // has, to the expansion's own line after the receiver (derived from kotlinc output, probe `u1`). A local
-        // argument (`u + v`) keeps the statement's line where it is.
-        if matches!(args.first(), Some(Argument::Value(Expr::Const { .. }))) {
+        // argument (`u + v`) keeps the statement's line where it is. A division writes no such line (probe `ud`).
+        if division.is_none() && matches!(args.first(), Some(Argument::Value(Expr::Const { .. }))) {
             if let Some(&(label, _)) = code.lines.last() {
                 let at = code
                     .insns()
@@ -256,14 +286,29 @@ pub(super) fn call_value_member<'a>(
                 false,
             ));
         }
-        code.op(operation);
-        code.insn(Insn::Method(
-            op::INVOKESTATIC,
-            class_name.clone(),
-            "constructor-impl".to_owned(),
-            format!("({underlying}){underlying}"),
-            false,
-        ));
+        if let Some(method) = division {
+            let owner = if underlying == "J" {
+                "java/lang/Long"
+            } else {
+                "java/lang/Integer"
+            };
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                owner.to_owned(),
+                method.to_owned(),
+                format!("({underlying}{underlying}){underlying}"),
+                false,
+            ));
+        } else {
+            code.op(operation);
+            code.insn(Insn::Method(
+                op::INVOKESTATIC,
+                class_name.clone(),
+                "constructor-impl".to_owned(),
+                format!("({underlying}){underlying}"),
+                false,
+            ));
+        }
         // The expansion resets the last line, so its return writes the line again (`Char.code`, probe `u3`).
         code.line_reset_at = Some(code.line_count());
         return Ok(underlying.to_owned());
@@ -1329,6 +1374,7 @@ pub(super) fn println<'a>(
                     && !(*safe && !args.iter().any(|argument| matches!(argument, Argument::Value(Expr::Lambda { .. }))))
         ))
         && folded_unsigned_conversion(value, facades).is_none()
+        && !unsigned_division(value)
         // A folded inline call (`(-13).mod(4)`, `Int.floorDiv`) is one constant: no expansion writes a line here.
         && folded_call(value, facades).is_none();
     // A value class local boxed for the call: kotlinc writes the line of the call where the inline body

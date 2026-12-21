@@ -3286,13 +3286,20 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             ast::Statement::Declaration(ast::Declaration::Function(function)) => {
                 let key = self.key();
+                // The local classes in scope name the parameter types (`fun show(t: Tick)`, probe `lf`), as
+                // `written_type` lets them name the types of a `val` (row 15u37d4).
+                let saved_context = self.context.clone();
+                for scope in &self.scopes {
+                    self.context.classes.extend(scope.classes.values().cloned());
+                }
                 let symbol = self.session.source_function(
                     function,
                     Owner::Local(key),
                     &self.context,
                     Origin::Source { file: self.file },
-                )?;
-                let symbol = Rc::new(symbol);
+                );
+                self.context = saved_context;
+                let symbol = Rc::new(symbol?);
                 if let Some(name) = &function.name
                     && let Some(scope) = self.scopes.last_mut()
                 {
