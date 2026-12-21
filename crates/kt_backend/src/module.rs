@@ -247,6 +247,9 @@ pub struct Module<'a> {
     anonymous: std::collections::HashSet<String>,
     /// The internal names of the local classes declared in function bodies.
     declared_local: std::collections::HashSet<String>,
+    /// The local classes declared in a lambda body, with the class and function that enclose their lambda
+    /// (row 15u37d4e1).
+    lambda_local_outers: std::collections::HashMap<String, (String, String)>,
     /// The subclasses of enum entries with a body. They are local classes, and kotlinc annotates their members
     /// (`E$A.toString` has `@NotNull`), unlike an anonymous object's.
     enum_entry_bodies: HashSet<String>,
@@ -907,6 +910,7 @@ impl<'a> Module<'a> {
             boxed_getters,
             anonymous,
             declared_local: check.local_classes.clone(),
+            lambda_local_outers: check.lambda_local_outers.clone(),
             enum_entry_bodies,
             synthetic: RefCell::new(Vec::new()),
             creations: RefCell::new(HashMap::new()),
@@ -1338,6 +1342,20 @@ impl<'a> Module<'a> {
     /// Whether a class is a local class declared in a function body (not an anonymous object).
     pub fn is_declared_local(&self, internal: &str) -> bool {
         self.declared_local.contains(internal)
+    }
+
+    /// Records a local class of a lambda body that an inline expansion creates (`inlined_created`).
+    pub fn note_inline_local(&self, internal: &str) {
+        if self.inline_expansions.get() > 0 && self.lambda_local_outers.contains_key(internal) {
+            self.inlined_created
+                .borrow_mut()
+                .insert(internal.to_owned());
+        }
+    }
+
+    /// The enclosing `(class, function)` of a local class declared in a lambda body (`MainKt`, `main`).
+    pub fn lambda_local_outer(&self, internal: &str) -> Option<(String, String)> {
+        self.lambda_local_outers.get(internal).cloned()
     }
 
     /// Whether a class is the subclass of an enum entry with a body.

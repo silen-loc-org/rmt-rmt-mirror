@@ -3335,13 +3335,26 @@ impl<'s, 'a> Checker<'s, 'a> {
                 // A registered local class is checked before its function (`check_file`); here it is only
                 // in scope from its declaration on, and the declaration emits no code (derived from kotlinc
                 // output, probe `lc1`: the function's code has only `new MainKt$countDown$Tick`).
-                match self
+                let registered = self
                     .session
                     .module
                     .local_classes
                     .get(&std::ptr::from_ref(class.as_ref()))
-                    .cloned()
-                {
+                    .cloned();
+                // A local class of a lambda body is named by the lambda's key (`MainKt$main$1`), which the module
+                // took from its own count of the lambdas; the checker's number must be the same (row 15u37d4e1).
+                let key_matches = registered
+                    .as_ref()
+                    .and_then(|id| self.session.module.lambda_scopes.get(id))
+                    .is_none_or(|scope| scope.key == self.name_path.join("$"));
+                if !key_matches {
+                    self.error(
+                        class.line,
+                        "a local class of a lambda body is numbered differently by the checker (row 15u37d4e1)",
+                    );
+                    return Ok(Statement::Expr(Checker::error_expr(class.line)));
+                }
+                match registered {
                     Some(id) => {
                         let name = crate::module::class_name(class).to_owned();
                         if let Some(scope) = self.scopes.last_mut() {

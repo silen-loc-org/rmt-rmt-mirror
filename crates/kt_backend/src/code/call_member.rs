@@ -1524,6 +1524,8 @@ pub(super) fn new_instance<'a>(
     let Owner::Class(class) = &constructor.owner else {
         return Err("a constructor of a class is expected".to_owned());
     };
+    // A local class of a lambda body built by an inline expansion is created then (`InnerClasses`, row 15u37d4e1).
+    facades.note_inline_local(&class.internal_name());
     if let Some(underlying) = value_class_underlying(class) {
         // A value class is built by its static `constructor-impl`, which checks the value.
         let [Argument::Value(value)] = args else {

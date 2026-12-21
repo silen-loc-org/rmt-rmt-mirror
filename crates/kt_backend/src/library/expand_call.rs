@@ -454,6 +454,14 @@ pub(super) fn lambda_hoists_captured(
         })
 }
 
+/// Whether `function` is an inline member or extension of `kotlin.Result` (`getOrNull`, `getOrThrow`, `getOrElse`,
+/// `getOrDefault`, `fold` ...), whose body takes the underlying value of its receiver, not the box (row 15u39c1a).
+fn is_result_member(function: &FunctionSymbol<'_>) -> bool {
+    function.flags.inline
+        && (function.flags.body_class.as_deref() == Some("kotlin/Result")
+            || matches!(&function.receiver, Some(Type::Class { id, .. }) if id.internal_name() == "kotlin/Result"))
+}
+
 pub(super) fn expand_call<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -474,6 +482,7 @@ pub(super) fn expand_call<'a>(
     let outer_erased_box = std::mem::take(&mut code.lambda_erased_box);
     let call_discarded = std::mem::take(&mut code.call_discarded);
     let println_argument = std::mem::take(&mut code.println_argument_call);
+    let destructuring_value = std::mem::take(&mut code.destructuring_inline_call);
     let println_inline = std::mem::take(&mut code.println_inline_call);
     let stacked_inline = std::mem::take(&mut code.stacked_inline_receiver);
     // The comparator of a `sortedWith` on a platform element (`code.platform_comparator_argument`).
@@ -1644,6 +1653,17 @@ pub(super) fn expand_call<'a>(
     // instruction uses that slot (probe `bD`: a second `val t = a.run { }` after `println(s)`). Derived from kotlinc output.
     let primitive_run_gap =
         function.name == "run" && primitive_let_receiver && !println_argument && !in_place;
+    // A `run` on a call's value (`listOf(5, 6).run { size }`, a non-inline call): kotlinc holds the value in a
+    // temporary before the lambda's receiver copy, so the copy takes the slot after it (derived from kotlinc output,
+    // probes `p1`, `p3`: `astore_1` for the copy after the temporary in slot 0, `istore_2` for the marker). `let` does
+    // not (project `Header.parseAcceptContentHeader`: `it` is the first slot), row 15u37l2h.
+    // A destructuring's value takes none (its temporary is declared first, `destructuring_inline_call`).
+    // A generic result (`next(x).run { }` of a function value returning `R`, a `checkcast`) takes no such slot (`runarg15g6gq`).
+    let call_run_gap = matches!(function.name.as_str(), "run")
+        && library.inline_only
+        && !destructuring_value
+        && matches!(passed.first(), Some(Passed::Value(Expr::Call { function: receiver_function, .. }))
+            if !receiver_function.flags.inline && !matches!(receiver_function.return_type, Type::Param { .. }));
     let mut receiver_gap: Option<u16> = None;
     if (((receiver_is_inline_call || stacked_inline_let || primitive_also_let_receiver)
         && returns_type_param)
@@ -1651,6 +1671,7 @@ pub(super) fn expand_call<'a>(
         || temporary_let_receiver
         || in_place_let_receiver
         || primitive_run_gap
+        || call_run_gap
         || reflect_let_receiver)
         && library.inline_only
         && (receiver.is_some() || temporary_let_receiver)
@@ -2094,6 +2115,28 @@ pub(super) fn expand_call<'a>(
                     }
                     pushed
                 }
+            };
+            // A nullable `kotlin.Result` receiver of an inline member of `Result` is its box, which the body does not take:
+            // it is unboxed where the receiver is pushed, as the body reads the underlying value (`n?.getOrNull()`, a
+            // `n.getOrNull()` after `n != null`, `wrap(r)?.getOrNull()`). `dup; ifnull; unbox-impl; astore` in kotlinc's
+            // output (probe target/probe-15u39c1a). Derived from kotlinc output.
+            let pushed = if index == 0
+                && receiver.is_some()
+                && is_result_member(function)
+                && (pushed == "Lkotlin/Result;"
+                    || receiver
+                        .is_some_and(|receiver| code::is_boxed_nullable_result(code, receiver)))
+            {
+                code.insn(Insn::Method(
+                    op::INVOKEVIRTUAL,
+                    "kotlin/Result".to_owned(),
+                    "unbox-impl".to_owned(),
+                    "()Ljava/lang/Object;".to_owned(),
+                    false,
+                ));
+                OBJECT.to_owned()
+            } else {
+                pushed
             };
             // An `@InlineOnly` receiver that the body never reads (`String.Companion.format`, whose body is
             // `java.lang.String.format(format, *args)`) is evaluated and dropped, not stored: kotlinc's

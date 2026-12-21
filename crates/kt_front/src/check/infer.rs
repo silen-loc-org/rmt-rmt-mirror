@@ -350,14 +350,15 @@ impl<'s, 'a> Inference<'s, 'a> {
         }
     }
 
-    /// The type with each variable that is neither fixed nor bounded replaced by `Error`, which
-    /// accepts any type: the part of an expected type that a nested call has to infer itself.
-    pub fn without_open(&self, ty: &Type) -> Type {
+    /// The type with each variable that is not fixed replaced by `Error`: the expected type of a nested call that
+    /// the call's other arguments only bound from below (`Pair<K, V>` of `mapOf(1 to "a", "b" to 2)`, where the
+    /// inner `to` would take `V` itself as its `B`).
+    pub fn without_unfixed(&self, ty: &Type) -> Type {
         let map: HashMap<TypeParamId, TypeArg> = self
             .variables
-            .keys()
-            .filter(|id| !self.has_bounds(**id))
-            .map(|id| (*id, TypeArg::Type(Variance::Invariant, Type::Error)))
+            .iter()
+            .filter(|(_, variable)| variable.fixed.is_none())
+            .map(|(id, _)| (*id, TypeArg::Type(Variance::Invariant, Type::Error)))
             .collect();
         substitute(&self.apply(ty), &map)
     }
@@ -563,6 +564,30 @@ impl<'s, 'a> Inference<'s, 'a> {
             .get(&variable)
             .is_some_and(|v| !v.lower.is_empty() || !v.upper.is_empty() || !v.equal.is_empty());
         if constrained {
+            self.fix(variable)?;
+        }
+        Ok(())
+    }
+
+    /// The variables that have some bound now.
+    pub fn bounded_variables(&self) -> Vec<TypeParamId> {
+        self.variables
+            .keys()
+            .filter(|id| self.has_bounds(**id))
+            .copied()
+            .collect()
+    }
+
+    /// Fixes a variable that has an equality or an upper bound; a variable with only lower bounds stays open,
+    /// as kotlinc keeps it while a later nested call adds its own lower bound (`mapOf("a" to 1, "b" to "x")`:
+    /// `V` gets `Int` from the first pair and `String` from the second). Derived from kotlinc output (fixture
+    /// `mapmixed15r44a1a7a3c`, the `Signature` of `mapOf`'s `Map<String, Object>`); upstream fixation order not read.
+    pub fn fix_if_bounded(&mut self, variable: TypeParamId) -> Result<(), String> {
+        let bounded = self
+            .variables
+            .get(&variable)
+            .is_some_and(|v| !v.upper.is_empty() || !v.equal.is_empty());
+        if bounded {
             self.fix(variable)?;
         }
         Ok(())

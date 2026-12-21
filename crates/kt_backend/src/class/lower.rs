@@ -2056,7 +2056,7 @@ pub fn class<'a>(
             name: name.clone(),
             outer: None,
             inner: Some(symbol.id.short_name().to_owned()),
-            access: op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL,
+            access: crate::local_class_access(symbol.modality),
         });
     } else if symbol.id.relative.contains('.') {
         inner_classes.push(inner_class_entry(&symbol.id));

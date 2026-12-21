@@ -775,6 +775,17 @@ pub fn expression<'a>(
     // A discarded statement (`ms.removeAt(0)`) keeps the boxed `Result` it returns: kotlinc pops the `Object`
     // without `checkcast; unbox-impl` (derived from kotlinc output, probe p24, row 15u39c5d).
     let discarded = code.discarded_java_call == std::ptr::from_ref(expr) as usize;
+    // A nullable `kotlin.Result` returned by a generic call (`xs.firstOrNull()` over `List<Result<T>>`) is the element's
+    // box, which the erased `Object` already is: kotlinc casts it (`checkcast kotlin/Result`) and does not box it again
+    // (derived from kotlinc output, `fun <T> firstOk(xs: List<Result<T>>): Result<T>? = xs.firstOrNull()`; row 15u39c8a3).
+    let nullable_generic_result = matches!(expr, Expr::Call { function, .. }
+        if !function.flags.inline
+            && matches!(function.return_type, kt_front::types::Type::Param { .. }))
+        && matches!(expr.ty(), kt_front::types::Type::Class { id, nullable: true, .. } if id.internal_name() == "kotlin/Result");
+    if nullable_generic_result && !discarded && pushed == OBJECT_DESCRIPTOR {
+        code.insn(Insn::Type(op::CHECKCAST, "kotlin/Result".to_owned()));
+        return Ok("Lkotlin/Result;".to_owned());
+    }
     if generic_result && !discarded && pushed == OBJECT_DESCRIPTOR {
         // The join's line is written once, at its `checkcast`: a `fold`'s join is marked twice at the same place by the
         // expansion's end and by the join, and kotlinc writes no entry twice at one pc (derived from kotlinc output,
@@ -5715,7 +5726,20 @@ pub(super) fn expression_inner<'a>(
         {
             let underlying = value_class_underlying(class)
                 .ok_or_else(|| format!("{}: the underlying type is unknown", property.name))?;
-            expression(code, facades, receiver)?;
+            let pushed = expression(code, facades, receiver)?;
+            // A nullable `kotlin.Result` receiver is its box, which the static getter does not take: unboxed first
+            // (`n?.isSuccess`, `n.isFailure` after `n != null`; row 15u39c1a).
+            if class.internal_name() == "kotlin/Result"
+                && (pushed == "Lkotlin/Result;" || is_boxed_nullable_result(code, receiver))
+            {
+                code.insn(Insn::Method(
+                    op::INVOKEVIRTUAL,
+                    "kotlin/Result".to_owned(),
+                    "unbox-impl".to_owned(),
+                    "()Ljava/lang/Object;".to_owned(),
+                    false,
+                ));
+            }
             let name = property
                 .getter_jvm
                 .as_ref()

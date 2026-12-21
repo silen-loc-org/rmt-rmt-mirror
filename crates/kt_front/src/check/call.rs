@@ -96,6 +96,8 @@ struct Applicable<'s, 'a> {
     sam_conversions: usize,
     /// The arguments that take a `vararg` parameter's element type (not a spread or an array).
     element_args: Vec<usize>,
+    /// The variables that the receiver bounds before the arguments are checked (see `bounded_before` in the argument loop).
+    bounded_before: Vec<TypeParamId>,
 }
 
 impl<'s, 'a> Checker<'s, 'a> {
@@ -1666,6 +1668,8 @@ impl<'s, 'a> Checker<'s, 'a> {
         let Some(mapping) = map_arguments(&params, args, function.origin == Origin::Java) else {
             return Ok(None);
         };
+        // The variables that the receiver bounds, before any argument adds its constraints.
+        let bounded_before = inference.bounded_variables();
         let mut sam_conversions = 0;
         let mut element_args = Vec::new();
         for (param, mapped) in params.iter().zip(&mapping) {
@@ -1789,6 +1793,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             receiver,
             sam_conversions,
             element_args,
+            bounded_before,
         }))
     }
 
@@ -2038,6 +2043,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             return_type,
             type_args,
             receiver,
+            bounded_before,
             ..
         } = chosen;
         inference.set_argument_position(argument_position);
@@ -2132,8 +2138,20 @@ impl<'s, 'a> Checker<'s, 'a> {
                         // (by other arguments or the expected type) are fixed first.
                         let mut variables = Vec::new();
                         inference.variables_in(&inference.apply(&target), &mut variables);
+                        // A nested call's variable that an earlier argument bounds from below stays open: the nested call
+                        // adds its own lower bound (`mapOf("a" to 1, "b" to "x")`). A variable the receiver or the
+                        // expected type bounds is fixed as before (its lambdas read it: `ranks.sortedWith(compareBy { it.level })`).
+                        // A nested call that reads the outer variables (see `needs_outer_variables`) keeps the fixing.
+                        let nested = matches!(
+                            args[index].value,
+                            PreValue::Generic(written, _) if !needs_outer_variables(written)
+                        );
                         for variable in variables {
-                            inference.fix_if_constrained(variable)?;
+                            if nested && !bounded_before.contains(&variable) {
+                                inference.fix_if_bounded(variable)?;
+                            } else {
+                                inference.fix_if_constrained(variable)?;
+                            }
                         }
                         let target = inference.apply(&target);
                         // A generic call is completed against the parameter's type even when that
@@ -2159,7 +2177,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             };
                             let was_marked = key.is_some_and(|key| self.unconstrained.remove(&key));
                             let saved = std::mem::replace(&mut self.lambda_mismatch, false);
-                            let loose = inference.without_open(&target);
+                            let loose = inference.without_unfixed(&target);
                             self.argument_call = generic;
                             let attempt = self.expr(value_ast(&args[index].value), Some(&loose));
                             self.argument_call = false;
@@ -3558,6 +3576,29 @@ pub fn make_safe(call: Expr<'_>) -> Expr<'_> {
             end_line,
         },
         other => other,
+    }
+}
+
+/// Whether a written nested call reads the variables of the outer call before it is checked: a call with no
+/// argument (`emptyList()`) is typed by them alone, and a call with a lambda (`LensSet { .. }`, `f(g { })`) has
+/// lambda parameters that read them. The outer call fixes those variables first, as before.
+/// Derived from kotlinc output (`listOf(listOf(1), emptyList())` is `List<List<Int>>`, sweep `c40`).
+fn needs_outer_variables(value: &ast::Expr) -> bool {
+    match value {
+        ast::Expr::Call {
+            arguments,
+            trailing_lambda,
+            ..
+        } => {
+            (arguments.is_empty() && trailing_lambda.is_none())
+                || trailing_lambda.is_some()
+                || arguments.iter().any(|argument| {
+                    matches!(argument.value, ast::Expr::Lambda(_))
+                        || needs_outer_variables(&argument.value)
+                })
+        }
+        ast::Expr::Parenthesized(inner) => needs_outer_variables(inner),
+        _ => false,
     }
 }
 

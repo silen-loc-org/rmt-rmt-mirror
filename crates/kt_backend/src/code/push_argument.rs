@@ -411,17 +411,6 @@ pub fn push_argument<'a>(
             function.name
         ));
     }
-    // A non-null `kotlin.Result` given to a nullable `Result?` parameter is boxed by kotlinc, which is not lowered
-    // yet (row 15u39c1).
-    if let Some(parameter) = function.params.get(index)
-        && matches!(&parameter.ty, Type::Class { id, nullable: true, .. } if id.internal_name() == "kotlin/Result")
-        && is_non_null_result(&value.ty())
-    {
-        return Err(format!(
-            "a `kotlin.Result` given to the `Result?` parameter of {} is not boxed yet (row 15u39c1)",
-            function.name
-        ));
-    }
     let check_slots = function
         .params
         .get(index)
@@ -586,10 +575,12 @@ pub fn push_argument<'a>(
     {
         pushed = box_for(code, &pushed, &value.ty());
     }
-    // A non-null `kotlin.Result` given to an `Any` or `Any?` parameter is boxed by its `box-impl`, as kotlinc does
-    // (`takeAny(r)` is `aload_0; box-impl; invokestatic takeAny`; derived from kotlinc output, row 15u39c).
+    // A non-null `kotlin.Result` given to an `Any` or `Any?` parameter, or to a nullable `Result?` one, is boxed by its
+    // `box-impl`, as kotlinc does (`takeAny(r)` is `aload_0; box-impl; invokestatic takeAny`; `takeNullable(r)` of
+    // `Result<String>?` is the same; derived from kotlinc output, rows 15u39c and 15u39c1).
     if let Some(parameter) = function.params.get(index)
-        && matches!(&parameter.ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Any")
+        && matches!(&parameter.ty, Type::Class { id, nullable, .. }
+            if id.internal_name() == "kotlin/Any" || (id.internal_name() == "kotlin/Result" && *nullable))
         && is_non_null_result(&value.ty())
     {
         pushed = box_for(code, &pushed, &value.ty());

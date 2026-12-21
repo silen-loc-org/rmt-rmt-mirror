@@ -176,9 +176,7 @@ fn compile_pass<'a>(
                             name: class.symbol.id.internal_name(),
                             outer: None,
                             inner: Some(class.symbol.id.short_name().to_owned()),
-                            access: kt_asm::opcodes::ACC_PUBLIC
-                                | kt_asm::opcodes::ACC_STATIC
-                                | kt_asm::opcodes::ACC_FINAL,
+                            access: local_class_access(class.symbol.modality),
                         }
                     }
                     None => kt_asm::tree::InnerClassNode {
@@ -999,6 +997,18 @@ fn signature_classes(signature: &str) -> Vec<String> {
     names
 }
 
+/// The `InnerClasses` access of a local class: `public static`, and `final` unless it is open or abstract
+/// (`abstract` adds `ACC_ABSTRACT`). Derived from kotlinc output (probe `open1`: `public static`; `abstract`: `public static abstract`).
+pub(crate) fn local_class_access(modality: kt_front::symbols::Modality) -> i32 {
+    use kt_front::symbols::Modality;
+    let modality_flag = match modality {
+        Modality::Final => kt_asm::opcodes::ACC_FINAL,
+        Modality::Abstract => kt_asm::opcodes::ACC_ABSTRACT,
+        Modality::Open | Modality::Sealed => 0,
+    };
+    kt_asm::opcodes::ACC_PUBLIC | kt_asm::opcodes::ACC_STATIC | modality_flag
+}
+
 /// Sorts `InnerClasses` entries by Kotlin FQ name, stably preserving creation order for anonymous
 /// classes with the same enclosing declaration.
 ///
@@ -1021,9 +1031,15 @@ fn sort_inner_classes(class: &mut kt_asm::tree::ClassNode, shared: &module::Modu
             // (`ClassCodegen.kt:generateInnerAndOuterClasses`, `innerClasses` set).
             shared.is_inlined_created(&entry.name),
             if entry.inner.is_some() {
-                usize::MAX
+                // A lambda's local class is listed before the anonymous objects of its function (probe `mix`:
+                // `lamorder15u37d4e1`, the object `MainKt$main$2` after `MainKt$main$g$1$G`).
+                if shared.lambda_local_outer(&entry.name).is_some() {
+                    0
+                } else {
+                    usize::MAX
+                }
             } else {
-                shared.generation_rank(&entry.name)
+                shared.generation_rank(&entry.name).saturating_add(1)
             },
             first_use.get(&entry.name).copied().unwrap_or(usize::MAX),
             shared.creation_rank(&entry.name),
@@ -1076,6 +1092,17 @@ fn inner_class_sort_key(
     shared: &module::Module<'_>,
 ) -> String {
     if entry.inner.is_some() {
+        // A local class of a lambda body is named under the lambda, whose FQ name is `<no name provided>` (it sorts
+        // before the function's own local classes); a class of an inline lambda is created when its call expands,
+        // so it sorts after them (derived from kotlinc output, probes `mix`, `mix4`, `mix5`, `two`, `order`).
+        if let Some((owner, method)) = shared.lambda_local_outer(&entry.name) {
+            let group = if shared.is_inlined_created(&entry.name) {
+                "~"
+            } else {
+                "<no name provided>"
+            };
+            return format!("{}.{method}.{group}", owner_fq_sort_key(&owner, shared));
+        }
         // Java-to-Kotlin mapped nested classes keep their Kotlin FQ name in IR (`Map.Entry`).
         if entry.name == "java/util/Map$Entry" {
             return "kotlin.collections.Map.Entry".to_owned();

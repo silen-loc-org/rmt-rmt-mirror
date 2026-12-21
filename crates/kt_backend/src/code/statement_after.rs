@@ -3020,7 +3020,11 @@ pub(super) fn statement_after<'a>(
                         }
                         _ => None,
                     };
-                    let mut value_descriptor = expression(code, facades, value)?;
+                    code.destructuring_inline_call =
+                        matches!(value, Expr::Call { function, .. } if function.flags.inline);
+                    let pushed = expression(code, facades, value);
+                    code.destructuring_inline_call = false;
+                    let mut value_descriptor = pushed?;
                     if !value_descriptor.starts_with(['L', '[']) {
                         return Err("destructuring a primitive is not lowered yet".to_owned());
                     }

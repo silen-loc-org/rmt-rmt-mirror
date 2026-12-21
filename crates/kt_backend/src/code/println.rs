@@ -348,6 +348,19 @@ pub(super) fn call_value_member<'a>(
             false,
         ));
     }
+    // A nullable `kotlin.Result` receiver is its box, which the `-impl` member does not take: it is unboxed
+    // first (`n?.isSuccess`, `n.exceptionOrNull()` after `n != null`; row 15u39c1a, kotlinc's `unbox-impl` of the box).
+    if class_name == "kotlin/Result"
+        && (pushed == "Lkotlin/Result;" || super::is_boxed_nullable_result(code, receiver))
+    {
+        code.insn(Insn::Method(
+            op::INVOKEVIRTUAL,
+            "kotlin/Result".to_owned(),
+            "unbox-impl".to_owned(),
+            "()Ljava/lang/Object;".to_owned(),
+            false,
+        ));
+    }
     let mask = arguments(code, facades, function, args)?;
     no_defaults(mask, &function.name)?;
     let mut parameters = String::new();

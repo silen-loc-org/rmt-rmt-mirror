@@ -298,6 +298,26 @@ pub fn is_non_null_result(ty: &Type) -> bool {
     matches!(ty, Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Result")
 }
 
+/// Whether `expr` is a nullable `kotlin.Result` held as its box (`Result<T>?`): a local declared nullable, read through
+/// a smart cast or not, or an expression of the nullable type. Its value is the box, which an inline member of `Result`
+/// unboxes first (row 15u39c1a, derived from kotlinc output: `aload; dup; ifnull; unbox-impl`).
+pub(crate) fn is_boxed_nullable_result(code: &Code<'_>, expr: &Expr<'_>) -> bool {
+    let mut expr = expr;
+    while let Expr::TypeOp {
+        operator: kt_front::fir::TypeOperator::SmartCast,
+        operand,
+        ..
+    } = expr
+    {
+        expr = operand;
+    }
+    let nullable = |ty: &Type| matches!(ty, Type::Class { id, nullable: true, .. } if id.internal_name() == "kotlin/Result");
+    match expr {
+        Expr::GetLocal { id, .. } if *id != STACKED => code.types.get(id).is_some_and(nullable),
+        _ => nullable(&expr.ty()),
+    }
+}
+
 /// A value class of the module that a template part did not lower as its `toString-impl` is refused, rather
 /// than appended as its underlying value (which prints other bytes at run time).
 pub(super) fn refuse_module_value_class(part: &Expr<'_>) -> Result<(), String> {
@@ -310,12 +330,6 @@ pub(super) fn refuse_module_value_class(part: &Expr<'_>) -> Result<(), String> {
                 part.line()
             ))
         }
-        Type::Class {
-            id, nullable: true, ..
-        } if id.internal_name() == "kotlin/Result" => Err(format!(
-            "line {}: a nullable `kotlin.Result` in a string template is not lowered yet (row 15u39c1)",
-            part.line()
-        )),
         _ => Ok(()),
     }
 }

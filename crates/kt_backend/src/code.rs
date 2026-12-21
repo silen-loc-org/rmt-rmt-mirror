@@ -660,6 +660,9 @@ pub struct Code<'a> {
     pub(crate) println_argument_call: bool,
     /// Whether the value lowered next is an inline call that is the argument of `println` (`println(5.let { it + 1L })`).
     pub(crate) println_inline_call: bool,
+    /// Whether the value lowered next is the inline call of a destructuring declaration (`val (u, v) = x.run { }`), whose
+    /// temporary is declared before the value (`statement_after`, `Statement::Destructuring`).
+    pub(crate) destructuring_inline_call: bool,
     /// The key of the receiver in `receiver` (a receiver lambda's own key, or `None` for a method's).
     pub(crate) receiver_key: Option<u32>,
     /// The receivers that a receiver lambda hides, innermost last, with their keys.

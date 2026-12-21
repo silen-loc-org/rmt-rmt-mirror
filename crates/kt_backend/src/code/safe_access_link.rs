@@ -694,6 +694,11 @@ pub(super) fn safe_access_link<'a>(
             crate::lambda::unbox_result(code, &wanted)?
         };
     }
+    // A nullable `kotlin.Result` receiver is its box where it is stacked, whatever its slot says (`Object`): the
+    // descriptor says so, and the inline member of `Result` unboxes it (row 15u39c1a, derived from kotlinc output).
+    if receiver_descriptor == "Ljava/lang/Object;" && is_boxed_nullable_result(code, receiver) {
+        receiver_descriptor = "Lkotlin/Result;".to_owned();
+    }
     code.stacked = Some(receiver_descriptor);
     // An inline call that is a link of a chain keeps its parameters' slots while the chain goes on
     // (`header?.takeIf { }?.let(::Decision)`: the `let` takes the slots after `takeIf`'s).

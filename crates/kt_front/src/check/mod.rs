@@ -487,6 +487,10 @@ pub struct LocalClassCaptures<'a> {
 pub struct ModuleCheck<'a> {
     /// The internal names of the local classes declared in function bodies (`MainKt$countDown$Tick`).
     pub local_classes: std::collections::HashSet<String>,
+    /// The local classes declared in a lambda body, by internal name, with the internal name of their
+    /// enclosing class (`MainKt`) and their enclosing function (`main`): `InnerClasses` sorts them under the
+    /// lambda (row 15u37d4e1).
+    pub lambda_local_outers: std::collections::HashMap<String, (String, String)>,
     /// The typealiases of each file, by name, with the type they expand to.
     pub type_aliases: Vec<Vec<TypeAliasEntry>>,
     /// The local delegated properties of each file, in order (`LocalDelegate`).
@@ -633,6 +637,17 @@ pub fn check_module<'a>(session: &Session<'a>) -> Result<ModuleCheck<'a>, String
             .local_simple_names
             .keys()
             .map(|id| id.internal_name())
+            .collect(),
+        lambda_local_outers: session
+            .module
+            .lambda_scopes
+            .iter()
+            .map(|(id, scope)| {
+                (
+                    id.internal_name(),
+                    (scope.owner.internal_name(), scope.method.clone()),
+                )
+            })
             .collect(),
         type_aliases: Vec::new(),
         local_delegates: Vec::new(),
