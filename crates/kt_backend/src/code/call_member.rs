@@ -377,6 +377,56 @@ pub(super) fn remove_boxed_locals_once(
         }) {
             continue;
         }
+        // kotlinc decides a boxed local as a whole, not each box: one load of the local in its range that is a reference
+        // use (`println(c)` of an `Int?` local after `c = c?.inc()`, which reads an `Object`) keeps every box of the local,
+        // including the boxes whose window ends before that load (`var c: Int? = 0; c = c!! + 1; c = c?.inc(); println(c)`,
+        // derived from kotlinc output, probe `vc` of row 15r35aq15hb). Kotlin: compiler/backend/src/org/jetbrains/kotlin/
+        // codegen/optimization/boxing/RedundantBoxingMethodTransformer.kt:removeValuesClashingWithVariablesPass
+        let reference_use = locals.iter().any(|local| {
+            if local.index != slot
+                || !label_at.get(&local.start).is_none_or(|start| *start < end)
+                || !label_at.get(&local.end).is_none_or(|stop| *stop > index)
+            {
+                return false;
+            }
+            let from = label_at.get(&local.start).copied().unwrap_or(0);
+            let to = label_at.get(&local.end).copied().unwrap_or(insns.len());
+            (from..to.min(insns.len())).any(|at| {
+                if !matches!(insns[at], Insn::Var(op::ALOAD, s) if s == slot) {
+                    return false;
+                }
+                let next = (at + 1..insns.len())
+                    .find(|after| !matches!(insns[*after], Insn::Label(_)))
+                    .unwrap_or(insns.len());
+                let next_after = (next + 1..insns.len())
+                    .find(|after| !matches!(insns[*after], Insn::Label(_)))
+                    .unwrap_or(insns.len());
+                let unboxes = |at: usize| {
+                    matches!(insns.get(at), Some(Insn::Method(op::INVOKEVIRTUAL, owner, method, unboxed, _))
+                        if (owner == &wrapper || owner == "java/lang/Number")
+                            && method == unbox
+                            && *unboxed == format!("(){primitive}"))
+                };
+                let clean = match insns.get(next) {
+                    Some(Insn::Type(op::CHECKCAST, class)) => {
+                        (class == &wrapper || class == "java/lang/Number") && unboxes(next_after)
+                    }
+                    Some(Insn::Method(op::INVOKEVIRTUAL, owner, method, unboxed, _))
+                        if owner == &wrapper || owner == "java/lang/Number" =>
+                    {
+                        (method == unbox && *unboxed == format!("(){primitive}"))
+                            || number_conversion(&primitive, method, unboxed).is_some()
+                    }
+                    Some(Insn::Op(code)) => *code == ret,
+                    Some(Insn::Var(code, _)) => *code == store,
+                    _ => false,
+                };
+                !clean
+            })
+        });
+        if reference_use {
+            continue;
+        }
         // Each load and how many instructions after it its unboxing takes.
         let mut loads: Vec<(usize, Vec<usize>)> = Vec::new();
         // A label that a jump reaches is a join of paths, so the instruction after it is not the load's own.

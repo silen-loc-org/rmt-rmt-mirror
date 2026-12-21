@@ -308,6 +308,25 @@ pub(super) fn never_null_receiver_call(left: &Expr<'_>) -> bool {
             .is_ok_and(|wanted| !wanted.starts_with('L') && !wanted.starts_with('['))
 }
 
+/// A left side of an elvis whose type is a non-null primitive: a parameter or local (`n ?: 0` on an `Int`, `x ?: 0`
+/// on `val x = k!!`), or a smart cast of a nullable local (`k ?: 0` after `if (k != null)`, the cast's target counts).
+/// kotlinc warns "elvis operator always returns the left operand" and emits the left alone (derived from kotlinc
+/// output, probes `pa`, `pc`, `pd`, `pe` of row 15r35aq15ha: `iload_0; ireturn`, `aload_0; ifnull; aload_0; intValue;
+/// ireturn`, `lload_0; lreturn`). A platform `Int!` is excluded: it may be null.
+pub(super) fn never_null_primitive_left(left: &Expr<'_>) -> bool {
+    let non_null = match left {
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            target,
+            ..
+        } => target.clone(),
+        _ => left.ty(),
+    };
+    !matches!(non_null, Type::Flexible(..))
+        && descriptor(&non_null)
+            .is_ok_and(|wanted| !wanted.starts_with('L') && !wanted.starts_with('['))
+}
+
 /// The right side of an elvis whose left value is a primitive (`n ?: abort(..)`): a call of a function returning
 /// `Nothing` is discarded and followed by kotlinc's `KotlinNothingValueException`, which ends the path, so the
 /// join gets only the left value's stack (derived from kotlinc output, `parsePort` in sweep `d37`).

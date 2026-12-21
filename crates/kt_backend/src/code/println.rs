@@ -1852,6 +1852,7 @@ pub(super) fn try_expression<'a>(
     code.try_frames.push(TryFrame {
         id,
         finally: parts.finally.cloned(),
+        library_finally: None,
         open_base: code.open.len(),
     });
     code.try_gaps.insert(id, Vec::new());
@@ -1929,7 +1930,7 @@ pub(super) fn finally_copy_outside<'a>(
 
 /// The exception ranges of a handler over `start..end` that leave out the `gaps` (kotlinc's
 /// `genTryCatchCover`): one range per part between two gaps, in order.
-pub(super) fn cover_handler(
+pub(crate) fn cover_handler(
     code: &mut Code<'_>,
     handler: usize,
     start: usize,
@@ -2089,10 +2090,10 @@ pub(super) fn unwind_finally<'a>(
     let mut result = Ok(());
     for index in (depth.min(frames.len())..frames.len()).rev() {
         let frame = &frames[index];
-        let Some(finally) = frame.finally.clone() else {
+        if frame.finally.is_none() && frame.library_finally.is_none() {
             pending.push(frame.id);
             continue;
-        };
+        }
         let start = code.here();
         code.try_gaps
             .entry(frame.id)
@@ -2102,9 +2103,24 @@ pub(super) fn unwind_finally<'a>(
             code.try_gaps.entry(id).or_default().push((start, end));
         }
         code.try_frames.truncate(index);
-        finally_marker(code, true);
-        let copied = finally_copy(code, facades, &finally);
-        finally_marker(code, false);
+        let copied = match (frame.finally.clone(), frame.library_finally.clone()) {
+            (Some(finally), _) => {
+                finally_marker(code, true);
+                let copied = finally_copy(code, facades, &finally);
+                finally_marker(code, false);
+                copied
+            }
+            // The body's own `finally` bytecode of a library `try` (`use`): kotlinc copies it without its
+            // `InlineMarker` calls, as an expansion drops them (row 15h243b1).
+            (None, Some(Ok(insns))) => {
+                for insn in insns {
+                    code.insn(insn);
+                }
+                Ok(())
+            }
+            (None, Some(Err(error))) => Err(error),
+            (None, None) => Ok(()),
+        };
         // Inside an expansion the locals of the copy's gap end after the jump (kotlinc's inlined return).
         let restart =
             if code.frames.is_empty() && code.inline_lambda_depth == 0 && code.library_depth == 0 {

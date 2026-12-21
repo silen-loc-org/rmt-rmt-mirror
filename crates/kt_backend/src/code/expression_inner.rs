@@ -4920,9 +4920,10 @@ pub(super) fn expression_inner<'a>(
                 );
             }
             // A call on a receiver that is never null (`k?.plus(1) ?: 0` after `k!!`): the elvis is dropped, the call is
-            // the value and the right side is not computed (`never_null_receiver_call`; row 15r35aq15g).
+            // the value and the right side is not computed (`never_null_receiver_call`; row 15r35aq15g). A left side that
+            // is a non-null primitive by type (`n ?: 0`, row 15r35aq15ha) is the same.
             if descriptor(&expr.ty()).is_ok_and(|wanted| !wanted.starts_with('L') && wanted != "V")
-                && never_null_receiver_call(left)
+                && (never_null_receiver_call(left) || never_null_primitive_left(left))
             {
                 let wanted = descriptor(&expr.ty())?;
                 let value = expression(code, facades, left)?;
@@ -6478,19 +6479,6 @@ pub(super) fn expression_inner<'a>(
                 .iter()
                 .any(|frame| frame.return_key == Some(*target)) =>
         {
-            // A return to a frame outside an inlined lambda of a library `try` with a `finally` leaves that `try`
-            // (row 15h243b, `library_finally_frames`).
-            if let Some(base) = code.library_finally_frames
-                && code
-                    .frames
-                    .iter()
-                    .rposition(|frame| frame.return_key == Some(*target))
-                    .is_some_and(|at| at < base)
-            {
-                return Err(format!(
-                    "a non-local return out of an inlined lambda in a `try` with a `finally` of a library body (`use`) is not lowered yet (line {line}, row 15h243b)"
-                ));
-            }
             code.returns += 1;
             let frame = code
                 .frames
@@ -6567,13 +6555,6 @@ pub(super) fn expression_inner<'a>(
             Ok("V".to_owned())
         }
         Expr::Return { value, line, .. } => {
-            // A return to the function out of an inlined lambda of a library `try` with a `finally` (`use`) copies
-            // that `finally` first, which is not lowered yet (row 15h243b, `library_finally_frames`).
-            if code.library_finally_frames.is_some() {
-                return Err(format!(
-                    "a non-local return out of an inlined lambda in a `try` with a `finally` of a library body (`use`) is not lowered yet (line {line}, row 15h243b)"
-                ));
-            }
             // A `kotlin.Result` returned as a type other than `Result` is boxed by kotlinc (`return r` of a function
             // that returns `Any` is `aload_0; box-impl; areturn`), which is not lowered yet (row 15u39c2).
             // A value class returned from a method that returns another descriptor (`return l` in a function of
@@ -6936,6 +6917,7 @@ pub(super) fn expression_inner<'a>(
                         code.load(&descriptor, temp);
                     }
                     code.free_temporaries(saved_temporaries);
+                    let lines_before = code.line_count();
                     // The `return` marks its line at the return instruction, which a value on
                     // other lines (`a\n.b()`) has left.
                     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitReturn
@@ -6974,7 +6956,10 @@ pub(super) fn expression_inner<'a>(
                         code.line(*line);
                     }
                     // A return out of an inlined body after copies writes no line, as kotlinc has none (row 15u22f1).
-                    if unwinding && code.inline_depth() > 0 {
+                    // Only a line that the return wrote is hidden: a return with no line of its own (`line` 0) keeps the
+                    // line of its value's statement, which kotlinc writes (derived from kotlinc output, probe `p1` of
+                    // row 15h243b1: `line 8` at the `new StringBuilder` of the lambda's `return`).
+                    if unwinding && code.inline_depth() > 0 && code.line_count() > lines_before {
                         code.hide_last_line();
                     }
                     if !unwinding {

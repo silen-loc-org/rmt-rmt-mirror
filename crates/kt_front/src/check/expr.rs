@@ -4407,7 +4407,8 @@ impl<'s, 'a> Checker<'s, 'a> {
                         let boxed_start = known_null
                             || self.locals[id as usize].start_null
                             || prior.as_ref().is_some_and(|known| {
-                                matches!(known, Type::Class { id, nullable: false, .. } if id.internal_name() == "kotlin/Int")
+                                matches!((known, &assigned), (Type::Class { id, nullable: false, .. }, Type::Class { id: value_id, .. })
+                                    if id.internal_name() == value_id.internal_name())
                             });
                         if !boxed_start {
                             return Err(format!(

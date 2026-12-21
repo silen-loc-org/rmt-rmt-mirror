@@ -1000,7 +1000,8 @@ pub struct Code<'a> {
     pub(crate) value_this: Option<(u16, String)>,
     /// The name a lambda of a value class member takes its method's name from: the member's JVM name with `-`
     /// as `_` (`scaled_impl$lambda$0` for `scaled-impl`, `add_Xx5qc34$lambda$0` for `add-Xx5qc34`; derived from
-    /// kotlinc output, probes `target/probe-15u39e7/p3`, `p4`). `None` outside a value class member.
+    /// kotlinc output, probes `target/probe-15u39e7/p3`, `p4`). `None` outside a value class member. A suspend
+    /// lambda's body names them after `invokeSuspend` (`$this$invokeSuspend$lambda$0`, `suspend.rs:general_body`).
     pub(crate) value_member_lambda_base: Option<String>,
     /// In a member of an anonymous object, the `this$0` field that holds the enclosing class's
     /// `this`: the enclosing class, the field's name and its descriptor.
@@ -1091,10 +1092,6 @@ pub struct Code<'a> {
     /// the copies of their `finally` blocks. A jump out of one with a `finally` copies it before the jump
     /// (`unwind_finally`, row 15u22f).
     pub(crate) try_frames: Vec<TryFrame<'a>>,
-    /// The `frames` depth outside an inlined lambda of a library body whose `try` has a `finally` (`use`), while
-    /// the lambda is lowered. A `return` to a frame below it, or to the function, leaves that `try` and would copy
-    /// its `finally` first, which is not lowered yet (row 15h243b). `None` outside such a lambda.
-    pub(crate) library_finally_frames: Option<usize>,
     /// The gaps of each `try` in `try_frames` by its id: the `finally` copies and the jumps that end
     /// with them (kotlinc's `TryInfo.gaps`), which its exception ranges leave out.
     pub(crate) try_gaps: HashMap<u32, Vec<(usize, usize)>>,
@@ -1199,6 +1196,9 @@ pub(crate) const EXPAND_SPILL: u16 = 0x8000;
 pub(crate) struct TryFrame<'a> {
     id: u32,
     finally: Option<Expr<'a>>,
+    /// The `finally` of a library body's `try` (`use`), as its own bytecode with the caller's slots, copied
+    /// before a jump out of it (row 15h243b1). `Err` when the bytecode cannot be copied: the copy is refused.
+    library_finally: Option<Result<Vec<Insn>, String>>,
     open_base: usize,
 }
 

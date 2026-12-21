@@ -1298,6 +1298,13 @@ pub(crate) fn general_body<'a>(
 ) -> Result<kt_asm::tree::CodeNode, String> {
     let mut body = code.lambda_child(name);
     body.suspend_state = true;
+    // The body's inline markers are named after the state machine's class (`$i$a$-run-MainKt$gen$1$1`), and the
+    // receivers of its inlined lambdas after `invokeSuspend` (`$this$invokeSuspend$lambda$0`), as kotlinc names
+    // them (derived from kotlinc output, fixture `seqref15u35f2b3b`).
+    body.invented = name
+        .strip_prefix(&format!("{}$", code.owner))
+        .map(str::to_owned);
+    body.value_member_lambda_base = Some("invokeSuspend".to_owned());
     // A captured local is a field of the state machine (`this` is slot 0), read in place (`aload_0; getfield`).
     body.this_class = Some(name.to_owned());
     body.this_slot = Some(0);
@@ -1484,8 +1491,18 @@ pub(crate) fn general_lambda<'a>(
 ) -> Result<String, String> {
     let name = name.to_owned();
     let source_file = facades.file_name(code.file);
-    let body = general_body(code, facades, lambda, general, &name)?;
-    let machine = transform::transform(&name, lambda.line, body)?;
+    // The inlined lines of the body are numbered in the class's own source map, as `sequence_lambda`'s are (row
+    // 15u35f2h4: `SourceDebugExtension` of `fake.kt` for an inlined `run`). The file's lines are set aside meanwhile.
+    let stash = facades.begin_body(code.file);
+    let machine = general_body(code, facades, lambda, general, &name)
+        .and_then(|body| transform::transform(&name, lambda.line, body));
+    let machine = match machine {
+        Ok(machine) => machine,
+        Err(error) => {
+            facades.end_body(code.file, stash);
+            return Err(error);
+        }
+    };
     let element = general.element.clone();
     // The captured fields, as the constructor takes them, in the lambda's capture order: `$name` with the descriptor of
     // the local's type (a generic one keeps its `Signature`, `List<Int>` is `Ljava/util/List<Ljava/lang/Integer;>;`), and
@@ -1507,7 +1524,16 @@ pub(crate) fn general_lambda<'a>(
             }
         }
     }
-    let class = general_class(&name, code, &source_file, &element, machine, &captured);
+    let mut class = general_class(&name, code, &source_file, &element, machine, &captured);
+    let smap = crate::source_map(
+        facades,
+        code.file,
+        &name,
+        &source_file,
+        facades.line_count(code.file),
+    );
+    crate::attach_source_map(&mut class, smap);
+    facades.end_body(code.file, stash);
     facades.add_synthetic(class);
     code.insn(Insn::Type(op::NEW, name.clone()));
     code.op(op::DUP);

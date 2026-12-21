@@ -3386,6 +3386,9 @@ pub(super) fn expand_call<'a>(
     {
         code.line_again(call_line);
     }
+    // The gaps of the body's handlers (by handler index) that a return out of an inlined lambda copies a `finally`
+    // over: each handler is written in pieces around them (`cover_handler`), as kotlinc's `genTryCatchCover` does.
+    let mut library_gaps: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
     let mut index = if in_place {
         in_place_prefix_len(insns)
     } else {
@@ -3888,24 +3891,47 @@ pub(super) fn expand_call<'a>(
             code.platform_selector = platform_keys_receiver(receiver) || platform_argument;
             code.platform_entry_selector = platform_entries_receiver(receiver);
             // A lambda inlined in a `try` with a `finally` of the body (`use`): a non-local `return` out of it copies that
-            // `finally` first, which is not lowered yet (row 15h243b), so it is refused (`library_finally_frames`).
-            // Derived from kotlinc output, probe `usereturn15h243b` (the copy is the body's `finallyStart`..`finallyEnd`).
-            let finally_covered = library.code.handlers.iter().any(|handler| {
-                handler.catch_type.is_none()
-                    && matches!(
+            // `finally` first, the body's own bytecode (`library_finally_block`), and the body's handlers over the lambda
+            // get a gap at each copy (`library_gaps`). The `try` is open while the lambda is lowered (`push_library_try`).
+            // Derived from kotlinc output, probe `usereturn15h243b1/p1` to `p5` (the copy is the body's
+            // `finallyStart`..`finallyEnd`; the handler ranges `15..47` and `55..60`, the gap `47..55`).
+            let covering: Vec<usize> = library
+                .code
+                .handlers
+                .iter()
+                .enumerate()
+                .filter(|(_, handler)| {
+                    matches!(
                         (
                             insns.iter().position(|insn| matches!(insn, Insn::Label(l) if *l == handler.start)),
                             insns.iter().position(|insn| matches!(insn, Insn::Label(l) if *l == handler.end)),
                         ),
                         (Some(start), Some(end)) if start < index && index < end
                     )
-            }) && (0..insns.len()).any(|at| is_finally_marker(insns, at));
-            let outer_finally = code.library_finally_frames;
-            if finally_covered {
-                code.library_finally_frames = Some(
-                    outer_finally.map_or(code.frames.len(), |base| base.min(code.frames.len())),
-                );
-            }
+                })
+                .map(|(at, _)| at)
+                .collect();
+            let finally_covered = covering
+                .iter()
+                .any(|at| library.code.handlers[*at].catch_type.is_none());
+            let library_try = finally_covered.then(|| {
+                let block =
+                    library_finally_block(insns, &library.code.handlers, index).map(|block| {
+                        block
+                            .into_iter()
+                            .map(|insn| match insn {
+                                Insn::Var(opcode, slot) => {
+                                    Insn::Var(opcode, i32::from(new_slot(slot as u32)))
+                                }
+                                Insn::Iinc(slot, increment) => {
+                                    Insn::Iinc(i32::from(new_slot(slot as u32)), increment)
+                                }
+                                other => other,
+                            })
+                            .collect()
+                    });
+                code.push_library_try(block)
+            });
             let lambda_lowered = inline_lambda(
                 code,
                 facades,
@@ -3984,7 +4010,12 @@ pub(super) fn expand_call<'a>(
                     reused,
                 },
             );
-            code.library_finally_frames = outer_finally;
+            if let Some(id) = library_try {
+                let gaps = code.pop_library_try(id);
+                if !gaps.is_empty() {
+                    library_gaps.extend(covering.iter().map(|at| (*at, gaps.clone())));
+                }
+            }
             let consumed_lambda = lambda_lowered?;
             let consumed = consumed_lambda;
             lambda_store_end.set(Some(lambda_key + parameter_widths.iter().sum::<u16>()));
@@ -4990,13 +5021,29 @@ pub(super) fn expand_call<'a>(
     }
     code.mark(end);
     // The exception table of the body is copied with its labels, after the handlers of the caller.
-    for handler in &library.code.handlers {
-        code.handlers.push(kt_asm::tree::TryCatchNode {
-            start: labels[handler.start],
-            end: labels[handler.end],
-            handler: labels[handler.handler],
-            catch_type: handler.catch_type.clone(),
-        });
+    for (at, handler) in library.code.handlers.iter().enumerate() {
+        let gaps: Vec<(usize, usize)> = library_gaps
+            .iter()
+            .filter(|(covered, _)| *covered == at)
+            .flat_map(|(_, gaps)| gaps.iter().copied())
+            .collect();
+        if gaps.is_empty() {
+            code.handlers.push(kt_asm::tree::TryCatchNode {
+                start: labels[handler.start],
+                end: labels[handler.end],
+                handler: labels[handler.handler],
+                catch_type: handler.catch_type.clone(),
+            });
+        } else {
+            crate::code::cover_handler(
+                code,
+                labels[handler.handler],
+                labels[handler.start],
+                labels[handler.end],
+                &gaps,
+                handler.catch_type.clone(),
+            );
+        }
     }
     if spill_top_level {
         code.spill_depth -= spill_width;

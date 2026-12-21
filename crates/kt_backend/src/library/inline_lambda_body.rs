@@ -172,6 +172,73 @@ pub(super) fn is_finally_marker(insns: &[Insn], index: usize) -> bool {
     )
 }
 
+/// The bytecode of the body's `finally` block after the lambda at `index`: the first copy that follows it (the normal
+/// path's), between its `finallyStart(1)` and `finallyEnd(1)` calls, without them. A non-local `return` out of the
+/// lambda copies this block again (`unwind_finally`). A block with a label or a jump is refused: its copy would need
+/// its labels and branches remapped (row 15h243b1).
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:genInlineCall
+pub(super) fn library_finally_block(
+    insns: &[Insn],
+    handlers: &[kt_asm::tree::TryCatchNode],
+    index: usize,
+) -> Result<Vec<Insn>, String> {
+    let is_start = |at: usize| {
+        is_finally_marker(insns, at)
+            && matches!(insns.get(at + 1), Some(Insn::Method(_, _, name, _, _)) if name == "finallyStart")
+    };
+    let Some(start) = (index..insns.len()).find(|at| is_start(*at)) else {
+        return Err(
+            "a `finally` of a library body (`use`) has no copy after the lambda (row 15h243b1)"
+                .to_owned(),
+        );
+    };
+    let Some(end) = (start + 2..insns.len()).find(|at| is_finally_marker(insns, *at)) else {
+        return Err(
+            "a `finally` of a library body (`use`) has no `finallyEnd` (row 15h243b1)".to_owned(),
+        );
+    };
+    // The labels of the block that only mark its line numbers are left out: the copy has no lines of its own.
+    // A label that a jump or a handler names is a branch, which is not lowered yet.
+    let mut targets: HashSet<usize> = HashSet::new();
+    for handler in handlers {
+        targets.extend([handler.start, handler.end, handler.handler]);
+    }
+    for insn in insns {
+        match insn {
+            Insn::Jump(_, label) => {
+                targets.insert(*label);
+            }
+            Insn::TableSwitch {
+                default, labels, ..
+            }
+            | Insn::LookupSwitch {
+                default, labels, ..
+            } => {
+                targets.insert(*default);
+                targets.extend(labels.iter().copied());
+            }
+            _ => {}
+        }
+    }
+    let block = &insns[start + 2..end];
+    let branched = block.iter().any(|insn| match insn {
+        Insn::Label(label) => targets.contains(label),
+        Insn::Jump(..) | Insn::TableSwitch { .. } | Insn::LookupSwitch { .. } => true,
+        _ => false,
+    });
+    if branched {
+        return Err(
+            "a `finally` of a library body (`use`) with a branch is not lowered yet (row 15h243b1)"
+                .to_owned(),
+        );
+    }
+    Ok(block
+        .iter()
+        .filter(|insn| !matches!(insn, Insn::Label(_)))
+        .cloned()
+        .collect())
+}
+
 /// Whether kotlinc empties the operand stack before inlining a body: the body has exception
 /// handlers or a backward jump.
 // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:requiresEmptyStackOnEntry
@@ -1413,7 +1480,7 @@ pub(super) fn inline_lambda_body<'a>(
         let base = if let Some((outer, count)) = code.lambda_scope.last_mut() {
             *count += 1;
             format!("{outer}${}", *count - 1)
-        } else if code.is_lambda {
+        } else if code.is_lambda && !code.suspend_state {
             let index = code.next_lambda_index(facades);
             format!("{}${index}", code.function_name)
         } else {

@@ -388,7 +388,31 @@ impl<'a> Code<'a> {
     pub(crate) fn finally_above(&self, depth: usize) -> bool {
         self.try_frames[depth.min(self.try_frames.len())..]
             .iter()
-            .any(|frame| frame.finally.is_some())
+            .any(|frame| frame.finally.is_some() || frame.library_finally.is_some())
+    }
+
+    /// Opens the `try` of a library body (`use`) around an inlined lambda, whose `finally` is the body's own bytecode
+    /// (`library_finally`). Returns its id; `pop_library_try` closes it (row 15h243b1).
+    pub(crate) fn push_library_try(&mut self, finally: Result<Vec<Insn>, String>) -> u32 {
+        self.try_seq += 1;
+        let id = self.try_seq;
+        self.try_frames.push(TryFrame {
+            id,
+            finally: None,
+            library_finally: Some(finally),
+            open_base: self.open.len(),
+        });
+        self.try_gaps.insert(id, Vec::new());
+        id
+    }
+
+    /// Closes the library `try` of `id` and returns the gaps of its handlers: the labels of each `finally` copy a
+    /// return out of the lambda made (`unwind_finally`).
+    pub(crate) fn pop_library_try(&mut self, id: u32) -> Vec<(usize, usize)> {
+        if let Some(at) = self.try_frames.iter().rposition(|frame| frame.id == id) {
+            self.try_frames.truncate(at);
+        }
+        self.try_gaps.remove(&id).unwrap_or_default()
     }
 
     /// The `try_frames` depth of a loop, for a jump to it.

@@ -1378,7 +1378,9 @@ pub fn invoke_lambda<'a>(
                 .map(|number| number - 1)
         });
         match ordinal {
-            Some(ordinal) if code.lambda_scope.is_empty() && code.is_lambda => {
+            Some(ordinal)
+                if code.lambda_scope.is_empty() && code.is_lambda && !code.suspend_state =>
+            {
                 let base = format!("{}${}", code.function_name, ordinal);
                 code.name_local(
                     &format!("$this${}", base.replace('$', "_u24")),
