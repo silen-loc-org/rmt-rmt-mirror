@@ -1082,7 +1082,14 @@ pub(super) fn println<'a>(
     );
     if (receiver_parameter
         || matches!(value, Expr::GetLocal { id, .. }
-        if (code.slots.contains_key(id) || !code.captured_fields.contains_key(id))
+        // A value an inlined lambda's copy captured (`$k$inlined`) is read in place too, as a parameter is (derived from
+        // kotlinc output, probe `p5`: `getstatic; aload_0; getfield $k$inlined; invokevirtual println`, row 15h243a). A
+        // copied cell (`$hits$inlined`, a `Ref`) is read through its element, a computed value (probe `p10`).
+        if (code.slots.contains_key(id)
+            || !code.captured_fields.contains_key(id)
+            || code.captured_fields.get(id).is_some_and(|(field, cell)| {
+                field.ends_with("$inlined") && !crate::code::is_cell(cell)
+            }))
             && !code.shared_locals.contains(id)
             && !code.lateinit_locals.contains(id)
             && !code.defaulted_locals.contains(id)

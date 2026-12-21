@@ -247,6 +247,8 @@ const LIFTED_FUNCTIONS: &[&str] = &[
     "mapCatching",
     "recover",
     "all",
+    "plusAssign",
+    "minusAssign",
 ];
 
 /// The lines of a library expansion: the output line of each label of the class's line table, and the

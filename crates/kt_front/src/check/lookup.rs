@@ -360,11 +360,20 @@ pub fn member_functions<'a>(
     let mutable = is_mutable_collection(&classes);
     let outside_scope = outside_mapped_scope(session, &classes)?;
     let hidden = hidden_from_java_subclasses(session, &classes, mutable)?;
-    for (id, map) in classes {
+    for (index, (id, map)) in classes.into_iter().enumerate() {
         let Some(class) = session.class(&id)? else {
             continue;
         };
         let mapped = is_mapped_java(&class);
+        // `java.lang.String` written as a type (`java.lang.String("abc").getBytes()`) is a Java class to
+        // kotlinc: its Java members are visible, except `length()` and `charAt(I)` (the Kotlin `length`
+        // property and `get` operator replace them; not in `JvmBuiltInsSignatures`) and `isEmpty()`
+        // (kotlinc calls the inline `CharSequence.isEmpty` extension, probe `k2`). The mapped filter
+        // (`mapped_visible`) is for the `kotlin.String` view. Derived from kotlinc output, probe `k`
+        // (`getBytes()`, `getBytes(Charsets.UTF_8)`, `toUpperCase()`, `trim()`, `hashCode()`, `equals(..)`
+        // accepted; `length()` and `charAt(0)` refused) and probe `k2` (bytes, see `s15h242b2`).
+        let written_string =
+            index == 0 && class.origin == Origin::Java && class.jvm_name == "java/lang/String";
         let outside = outside_scope.contains(&id);
         let java_subclass = class.origin == Origin::Java && !mapped;
         // Functions declared in the same class are overloads, never overrides of each other; only
@@ -376,7 +385,21 @@ pub fn member_functions<'a>(
             .iter()
             .filter(|f| f.name == name && !f.flags.is_static)
             .filter(|_| !outside)
-            .filter(|f| !mapped || mapped_visible(&class, f, mutable))
+            .filter(|f| {
+                if written_string {
+                    let signature = format!(
+                        "{}{}",
+                        f.name,
+                        f.jvm_descriptor.as_deref().unwrap_or_default()
+                    );
+                    !matches!(
+                        signature.as_str(),
+                        "length()I" | "charAt(I)C" | "isEmpty()Z"
+                    )
+                } else {
+                    !mapped || mapped_visible(&class, f, mutable)
+                }
+            })
             .filter(|f| {
                 !java_subclass
                     || SEQUENCED_MEMBERS.contains(&name)

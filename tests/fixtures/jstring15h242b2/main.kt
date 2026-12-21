@@ -1,0 +1,18 @@
+fun main() {
+    println(java.lang.String("abc").getBytes()[0])
+    println(java.lang.String("abc").getBytes(Charsets.UTF_8)[1])
+    println(java.lang.String("abc").toUpperCase())
+    println(java.lang.String("abc").length)
+    val s: java.lang.String = java.lang.String("  xyz ")
+    println(s.trim())
+    println(s.getBytes().size)
+    println(java.lang.String("").isEmpty())
+    println(java.lang.String("abc").isEmpty())
+    println(java.lang.String("abc").hashCode())
+    println(java.lang.String("abc").compareTo("abd"))
+    println(java.lang.String("abc").codePointAt(0))
+    println(java.lang.String("a,b").split(",").size)
+    println(java.lang.String("abc").substring(1))
+    println(java.lang.String("abc").indexOf("b"))
+    println(java.lang.String("abc").toCharArray().size)
+}

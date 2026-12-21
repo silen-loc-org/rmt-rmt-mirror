@@ -205,15 +205,29 @@ pub(super) fn build_lambda_class<'a>(
                             id: inner_id,
                             name: inner_name,
                             ty: inner_ty,
-                            ..
+                            shared: inner_var,
                         } = inner
                         else {
                             continue;
                         };
-                        if code.params.contains_key(inner_id)
-                            || captured.iter().any(|(known, _, _)| known == inner_id)
-                        {
+                        // The argument was written in the caller's scope, so its captures name the caller's
+                        // params (the last frame's, which the expansion saved), not this expansion's: the ids
+                        // of the two collide (`hits` and `action` are both 0 in probe `p1`, row 15h243a).
+                        let caller_param = code
+                            .frames
+                            .last()
+                            .is_some_and(|frame| frame.params.contains_key(inner_id));
+                        if caller_param || captured.iter().any(|(known, _, _)| known == inner_id) {
                             continue;
+                        }
+                        // A `var` that the copy reads or writes is kept in a `Ref` cell by kotlinc (`$hits$inlined`,
+                        // `Ref$IntRef`), and the caller's local with it; rmt copies it by value, so a write after the
+                        // call would be lost, and its copy's `InnerClasses` differ. Refused (row 15h243a).
+                        if *inner_var {
+                            return Err(
+                                "a var captured by a copy of a crossinline lambda is not lowered yet (row 15h243a)"
+                                    .to_owned(),
+                            );
                         }
                         // The caller's local is not in this expansion's slots: its type is the capture's.
                         let descriptor = code::descriptor(inner_ty)?;
@@ -600,11 +614,12 @@ pub(super) fn build_lambda_class<'a>(
         // A SAM whose interface is not generic (`TagPred`) has no generic signature either: its class is
         // `implements TagPred` alone (derived from kotlinc output, probe `tagpred`, row 15u40e1b1).
         // Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/mapping/IrTypeMapper.kt:writeGenericType
-        signature: (public
-            || (value || !code::is_nothing(&ret))
-                && !lambda.sam.as_ref().is_some_and(|(owner, _)| {
-                    sam_interface_type_names(facades, &owner.internal_name()).is_empty()
-                }))
+        // A public inline body's class of a non-generic SAM (`Runnable { action() }` in `guarded`) has no class signature
+        // either (derived from kotlinc output, probe `p8`: `P8Kt$guarded$1` and its copy have none, row 15h243a).
+        signature: ((public || (value || !code::is_nothing(&ret)))
+            && !lambda.sam.as_ref().is_some_and(|(owner, _)| {
+                sam_interface_type_names(facades, &owner.internal_name()).is_empty()
+            }))
         .then(|| {
             let supertype = match &lambda.sam {
                 Some((owner, _)) => sam_supertype(facades, &owner.internal_name(), &interface_name),

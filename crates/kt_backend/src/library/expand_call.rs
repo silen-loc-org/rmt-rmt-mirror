@@ -2346,6 +2346,16 @@ pub(super) fn expand_call<'a>(
                     // `constructor-impl; box-impl; astore`, derived from kotlinc output, probe `e10a`).
                     code::box_for(code, &pushed, &value.ty());
                     OBJECT.to_owned()
+                } else if erasure == OBJECT
+                    && (index > 0 || receiver.is_none() && function.name != "with")
+                    && matches!(value.ty(), Type::Class { nullable: true, .. })
+                    && code::value_boxed_as(&value.ty(), "Ljava/lang/Object;")
+                {
+                    // A nullable value class over a reference given for an erased local (`xs += l` of `l: Label?`,
+                    // `plusAssign`) is boxed null-safely: `dup; ifnull; box-impl; goto; pop; aconst_null` (derived from
+                    // kotlinc output, probe p2 of row 15u39e10i; the same as `box_checked` at a parameter).
+                    code::box_checked(code, &pushed, &value.ty());
+                    OBJECT.to_owned()
                 } else if unboxed_result_receiver {
                     code.insn(Insn::Type(op::CHECKCAST, "kotlin/Result".to_owned()));
                     code.insn(Insn::Method(
