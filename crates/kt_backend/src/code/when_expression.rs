@@ -509,6 +509,9 @@ pub(crate) fn when_branch<'a>(
             code.object_branch = 0;
             code.branch_block = false;
             let mut pushed = pushed?;
+            // An erased read of a type parameter as the primitive `when` (`1 -> w.v` of a `W<Int>`) is unboxed in its
+            // branch (derived from kotlinc output, row 15u37l2ma).
+            pushed = unbox_erased_checked(code, body, pushed, descriptor, false)?;
             // A discarded `when` whose branches join as `Object` (`when { c -> it.next(); else -> println() }`) pops a call's
             // wrapper without its `intValue`, as a `Unit` `when` does (fixture `discard15u35d2eb`, derived from kotlinc output).
             if code.when_unit_branches

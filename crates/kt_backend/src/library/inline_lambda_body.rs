@@ -1619,17 +1619,28 @@ pub(super) fn inline_lambda_body<'a>(
             && stored_unit
             && !matches!(following.first(), Some(Insn::Op(op::POP)))
         {
+            // A body that ends with an assignment (`val u = run { x = 3 }`, `with(c) { n = 3 }`, `run { a[0] = 3 }`)
+            // has one `nop` only, after its locals end, as its discarded form does (derived from kotlinc output,
+            // probes `qk`, `qf`, `ql`; the `Unit` is still marked with the call's line before it).
+            let assignment = lambda_ends_with_assignment(lambda)
+                && lambda_unit_end(lambda).is_none_or(|end| Some(end) == call_line);
             if let Some(line) = lambda_end.or(call_line) {
                 raw_line(code, line);
             }
-            code.op(op::NOP);
-            // The body's locals end before the second `nop`, as kotlinc's do.
-            let body_end = code.scope_body_end();
-            code.close_lambda_scope(scope, body_end, parameter_start);
-            if let Some(line) = call_line {
-                raw_line(code, line);
+            if assignment {
+                let body_end = code.scope_body_end();
+                code.close_lambda_scope(scope, body_end, parameter_start);
+                code.op(op::NOP);
+            } else {
+                code.op(op::NOP);
+                // The body's locals end before the second `nop`, as kotlinc's do.
+                let body_end = code.scope_body_end();
+                code.close_lambda_scope(scope, body_end, parameter_start);
+                if let Some(line) = call_line {
+                    raw_line(code, line);
+                }
+                code.op(op::NOP);
             }
-            code.op(op::NOP);
             stored_nops = true;
             code.stored_unit_pushed = true;
         } else if inline_only

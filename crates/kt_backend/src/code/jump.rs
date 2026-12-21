@@ -552,6 +552,9 @@ pub(super) fn if_value<'a>(
     // A `Nothing` branch leaves no value: an inlined `error(..)` ends with its `athrow`, and its
     // expansion's descriptor (`java.lang.Void`) is not a value of the `if`'s type.
     let pushed = nothing_branch_pushes_nothing(then, pushed?);
+    // An erased read of a type parameter as the primitive `if` (`if (w.v > 1) w.v else 0` of `W<Int>`) is unboxed
+    // in its branch, as kotlinc reads it (derived from kotlinc output, row 15u37l2ma).
+    let pushed = unbox_erased_checked(code, then, pushed, result, false)?;
     let pushed = box_branch(code, pushed, result, &then.ty(), if_ty);
     check_branch(&pushed, result)?;
     check_platform_branch(code, facades, then, &pushed, result, sink_non_null);
@@ -621,6 +624,7 @@ pub(super) fn if_value<'a>(
     lateinit_join(code, split, is_nothing(&otherwise.ty()));
     code.branch_block = false;
     let pushed = nothing_branch_pushes_nothing(otherwise, pushed?);
+    let pushed = unbox_erased_checked(code, otherwise, pushed, result, false)?;
     let pushed = box_branch(code, pushed, result, &otherwise.ty(), if_ty);
     check_branch(&pushed, result)?;
     check_platform_branch(code, facades, otherwise, &pushed, result, sink_non_null);

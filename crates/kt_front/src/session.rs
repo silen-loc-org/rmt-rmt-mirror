@@ -2750,6 +2750,15 @@ pub fn substitute(ty: &Type, map: &HashMap<TypeParamId, TypeArg>) -> Type {
                     .iter()
                     .map(|arg| match arg {
                         TypeArg::Star => TypeArg::Star,
+                        // A type parameter given a star projection (`HashMap<*, *>` expands the alias `HashMap<K, V>` to
+                        // `java.util.HashMap<K, V>`) stays a star projection in the argument, not `Any?`: a `Signature`
+                        // writes `**`, and `HashMap<String, Int>` is a `HashMap<*, *>`. Derived from kotlinc output (probe
+                        // `q4` of row 15u38x1a: `Ljava/util/HashMap<**>;`; probe `q7`: the call resolves).
+                        TypeArg::Type(_, Type::Param { id, .. })
+                            if matches!(map.get(id), Some(TypeArg::Star)) =>
+                        {
+                            TypeArg::Star
+                        }
                         TypeArg::Type(variance, inner) => TypeArg::Type(
                             alias_projection(*variance, inner, map),
                             substitute(inner, map),

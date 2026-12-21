@@ -940,11 +940,25 @@ pub(super) fn loop_tail_if<'a>(
         // returns included: derived from kotlinc output, probe s15u41jdaa `listHit`, `default: 69` is the `goto 15`).
         return Ok(true);
     }
-    jump(code, facades, condition, head, false)?;
+    if ends_with_return(then) {
+        jump(code, facades, condition, head, false)?;
+        branch(code, facades, then)?;
+        let end = code.here();
+        code.close_scope(scope, end);
+        return Ok(false);
+    }
+    // The `if`'s false branch jumps to a label before the back jump, as kotlinc's does (`ifnonnull L; <then>; L: goto
+    // head`). The label keeps the back jump reachable while the redundant-goto pass runs, so a `break` that ends the
+    // then-branch keeps its `goto` to the loop's end (derived from kotlinc output, probe s2 of row 15u38x1c: `a1`, `a2`,
+    // `a6`, `a8`). Jumps to the back jump are redirected to `head` afterwards, as the label's jump is.
+    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantGotoMethodTransformer.kt:transform
+    let back = code.new_label();
+    jump(code, facades, condition, back, false)?;
     branch(code, facades, then)?;
+    code.mark(back);
     let end = code.here();
     code.close_scope(scope, end);
-    Ok(!ends_with_return(then))
+    Ok(true)
 }
 
 /// Whether a class is a function type of reflection, `KFunction` with its arity (`KFunction1`).

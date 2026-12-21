@@ -3353,6 +3353,15 @@ pub(super) fn expression_inner<'a>(
             code.mark(end);
             Ok(pushed)
         }
+        // `i as? String`, `i as? Number`: the primitive is boxed for the test (row 15u40j4a1a; `primitive_cast.rs`).
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SafeAs,
+            operand,
+            target,
+            ..
+        } if is_primitive_to_reference_class(&operand.ty(), target) => {
+            primitive_to_reference_class(code, facades, operand, target, true)
+        }
         // `x as? T`: the value when it is a `T`, else `null`, as kotlinc tests it with `instanceof`.
         Expr::TypeOp {
             operator: kt_front::fir::TypeOperator::SafeAs,
@@ -3542,6 +3551,16 @@ pub(super) fn expression_inner<'a>(
             let wanted = descriptor(target)?;
             let nullable = !matches!(inner.as_ref(), Expr::GetLocal { .. } | Expr::This { .. });
             primitive_cast(code, facades, inner, target, &wanted, &pushed, nullable)
+        }
+        // `i as Number`, `c as Any`: a primitive value is boxed, then cast, with kotlinc's null check on a local
+        // (row 15u40j4a1a; the rules are in `primitive_cast.rs`).
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::As,
+            operand,
+            target,
+            ..
+        } if is_primitive_to_reference_class(&operand.ty(), target) => {
+            primitive_to_reference_class(code, facades, operand, target, false)
         }
         // `x as MutableMap<..>` (any operand, even one already a `MutableMap`) is `TypeIntrinsics.asMutableMap(x)`
         // with no null check, as the mutable collections are cast (derived from kotlinc output, probe

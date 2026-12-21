@@ -1642,9 +1642,11 @@ pub(super) fn expand_call<'a>(
     // A local read in place as the receiver of a `T`-returning inline call that is a local's initializer (`val c =
     // b?.let { }`) also leaves its gap: kotlinc's inlined body keeps the receiver's slot, which `finish` drops
     // (`drop_unused_gaps`) unless a later instruction uses it (probes `A`, `B`: `it` at 2 with nothing later, 3 with
-    // `listOf(1).map { }` after the let).
+    // `listOf(1).map { }` after the let). A discarded `let`/`with`/`run` on a local (`c.let { it.n = 3 }`, probe `qc`)
+    // keeps the gap in the same way: its `it` is slot 2 and a later `println(c.n)` temporary takes slot 1, which keeps
+    // it; with nothing after the gap is dropped (probe `qi`). Derived from kotlinc output (sweep `s15u37l2k2`).
     let in_place_let_receiver = returns_type_param
-        && (local_initializer || println_argument)
+        && (local_initializer || println_argument || call_discarded)
         && receiver_read_once
         && function.flags.inline
         && library.code.handlers.is_empty()
