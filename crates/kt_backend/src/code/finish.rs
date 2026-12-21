@@ -434,10 +434,11 @@ impl<'a> Code<'a> {
 
     pub(super) fn split_locals_at_copy(&mut self, base: usize, start: usize, restart: usize) {
         for node in &self.open[base.min(self.open.len())..] {
-            self.local_gaps
-                .entry((node.index, node.start))
-                .or_default()
-                .push((start, restart));
+            let gaps = self.local_gaps.entry((node.index, node.start)).or_default();
+            // Two `finally` blocks copied for one return (a `try` in a `try`) split the variables at the same gap.
+            if !gaps.contains(&(start, restart)) {
+                gaps.push((start, restart));
+            }
         }
     }
 

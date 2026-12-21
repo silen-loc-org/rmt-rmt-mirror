@@ -217,10 +217,10 @@ pub(super) fn set_local<'a>(
     value: &Expr<'a>,
     line: u32,
 ) -> Result<(), String> {
-    // `t = t?.plus("y")`, `t = t?.uppercase()`: a safe call on the local it assigns reads its receiver in place or
-    // from a temporary, as in its value form (rows 15u36ah, 15u36ah1: `String.plus` and calls without arguments
-    // are measured identical to kotlinc). Other calls with arguments (`substring(0)`, `takeIf { }`) are byte-different
-    // in their value form too, so they stay refused (row 15u36ah2).
+    // `t = t?.plus("y")`, `t = t?.uppercase()`, `t = t?.substring(0)`, `t = t?.let { }`, `t = t?.replace("a", "b")`: a safe
+    // call on the local it assigns reads its receiver in place or from a temporary, as in its value form (rows 15u36ah,
+    // 15u36ah1, 15u36ah2: measured identical to kotlinc). A call with a lambda other than `let` (`takeIf { }`) is
+    // byte-different in its value form too (its line and `goto` differ, row 15u36ah2a), so it stays refused.
     if let Expr::Call {
         function,
         dispatch,
@@ -236,9 +236,13 @@ pub(super) fn set_local<'a>(
             )
         })
         && !(on_dispatch_string_plus(function, args, extension.is_some()) || args.is_empty())
+        && function.name != "let"
+        && args
+            .iter()
+            .any(|arg| matches!(arg, Argument::Value(Expr::Lambda(_))))
     {
         return Err(format!(
-            "line {}: a safe call with arguments on the local it assigns is not lowered yet (row 15u36ah2)",
+            "line {}: a safe call with a lambda on the local it assigns is not lowered yet (row 15u36ah2)",
             value.line()
         ));
     }

@@ -1820,6 +1820,57 @@ pub(super) fn try_expression<'a>(
     lowered
 }
 
+/// Exchanges the line mapping of an inline expansion with the one the code has, while a return out of an inlined
+/// lambda copies the `finally` blocks of the expansion (`expression_inner.rs`, `Expr::Return`): the lambda's body
+/// is lowered with the caller's mapping, and the expansion's copies take the expansion's lines (kotlinc maps
+/// them through the inline function's source map). Returns whether it exchanged; then call
+/// `swap_expansion_lines` again to take them back.
+/// Derived from kotlinc output, probe `userinline` of row 15h243b2 (`line 21` for the copy of `guardedU`'s `finally`).
+pub(super) fn exchange_expansion_lines(code: &mut Code<'_>) -> bool {
+    let Some(frame) = code.frames.last() else {
+        return false;
+    };
+    if code.body_lines.is_some() || frame.body_lines.is_none() {
+        return false;
+    }
+    swap_expansion_lines(code);
+    true
+}
+
+/// Swaps the line mapping and the body's lines of the code with those of its innermost expansion frame.
+pub(super) fn swap_expansion_lines(code: &mut Code<'_>) {
+    let Some(frame) = code.frames.last_mut() else {
+        return;
+    };
+    std::mem::swap(&mut code.body_lines, &mut frame.body_lines);
+    std::mem::swap(&mut code.line_map, &mut frame.line_map);
+}
+
+/// The `InlineMarker.finallyStart(1)` or `finallyEnd(1)` call around a copy of a `finally` block, in the method of
+/// an inline function itself. kotlinc marks the copies only there (`isFinallyMarkerRequired`: the function is
+/// inline); an expansion of the function drops them (`library/expand_call.rs`, `is_finally_marker`), so the
+/// expansions and the bodies of inlined lambdas write none. Derived from kotlinc output, probes `userinline`,
+/// `wrapt`, `nested` (row 15h243b2); the depth is 1, as the copies are not nested here.
+// Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:genFinallyBlock
+pub(super) fn finally_marker(code: &mut Code<'_>, start: bool) {
+    if !code.inline_method
+        || code.user_inline_depth > 0
+        || code.body_depth > 0
+        || code.library_depth > 0
+    {
+        return;
+    }
+    code.push_int(1);
+    let name = if start { "finallyStart" } else { "finallyEnd" };
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        "kotlin/jvm/internal/InlineMarker".to_owned(),
+        name.to_owned(),
+        "(I)V".to_owned(),
+        false,
+    ));
+}
+
 /// A `finally` block copied outside the `try` it belongs to (after its body, or at a handler's end):
 /// a `return` or a jump in it is not inside that `try`, so the `try`s from its own frame up are hidden
 /// while it is copied (kotlinc's `handleBlock` pops the `try`'s info).
@@ -2010,7 +2061,9 @@ pub(super) fn unwind_finally<'a>(
             code.try_gaps.entry(id).or_default().push((start, end));
         }
         code.try_frames.truncate(index);
+        finally_marker(code, true);
         let copied = finally_copy(code, facades, &finally);
+        finally_marker(code, false);
         // Inside an expansion the locals of the copy's gap end after the jump (kotlinc's inlined return).
         let restart =
             if code.frames.is_empty() && code.inline_lambda_depth == 0 && code.library_depth == 0 {
@@ -2019,7 +2072,12 @@ pub(super) fn unwind_finally<'a>(
                 end
             };
         let local_start = code.copy_local_start.unwrap_or(start);
-        code.split_locals_at_copy(frame.open_base, local_start, restart);
+        // A return out of an inlined lambda leaves the expansion, so the expansion's variables split too (`copy_split_base`).
+        code.split_locals_at_copy(
+            code.copy_split_base.unwrap_or(frame.open_base),
+            local_start,
+            restart,
+        );
         code.split_library_locals_at_copy(frame.id, local_start, restart);
         if let Err(error) = copied {
             result = Err(error);
@@ -2173,8 +2231,22 @@ pub(super) fn try_expression_lowered<'a>(
     let body_gaps = code.try_gaps.get(&id).cloned().unwrap_or_default();
     let end = code.new_label();
     if let Some(finally) = finally {
+        finally_marker(code, true);
         finally_copy_outside(code, facades, finally, own)?;
+        finally_marker(code, false);
+        // In an expansion, a body that returns writes no line for the `finally`'s last line: kotlinc's source map of
+        // the inline function has no line there (probe `wrapt`: `2#1,4:17` for `wrap`'s lines 2 to 5). The line is
+        // mapped and dropped again, so the map leaves it out.
+        let lines_before = code.lines.len();
         code.line_mark_again(finally_end(finally));
+        if code.body_lines.is_some()
+            && ends_with_return(body)
+            && code.lines.len() > lines_before
+            && let Some(&(_, virt)) = code.lines.last()
+            && let Some(lines) = code.body_lines.as_mut()
+        {
+            lines.unmap(virt);
+        }
     }
     // A body that returns leaves no path to the end, so kotlinc writes no jump there.
     if finally.is_some() || !ends_with_return(body) {
@@ -2216,7 +2288,9 @@ pub(super) fn try_expression_lowered<'a>(
         let close = code.here();
         code.close_scope(scope, close);
         if let Some(finally) = finally {
+            finally_marker(code, true);
             finally_copy_outside(code, facades, finally, own)?;
+            finally_marker(code, false);
             code.line_mark_again(finally_end(finally));
         }
         if finally.is_some() || (index + 1 < catches.len() && !ends_with_return(&catch.body)) {
@@ -2242,7 +2316,9 @@ pub(super) fn try_expression_lowered<'a>(
         let self_end = code.new_label();
         code.mark(self_end);
         cover_handler(code, any, start, self_end, &all_gaps, None);
+        finally_marker(code, true);
         finally_copy_outside(code, facades, finally, own)?;
+        finally_marker(code, false);
         code.load("Ljava/lang/Throwable;", caught);
         code.free_temporaries(saved);
         code.op(op::ATHROW);

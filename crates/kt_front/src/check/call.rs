@@ -1401,7 +1401,16 @@ impl<'s, 'a> Checker<'s, 'a> {
         {
             explicit_type_args = found;
         }
-        let safe = matches!(explicit, Explicit::Value { safe: true, .. });
+        // A safe call on a class-typed receiver that is not nullable (a smart cast to its non-null type, or a non-null
+        // declaration) is a plain call: kotlinc warns `UNNECESSARY_SAFE_CALL` and emits no `null` test; its type
+        // stays nullable (derived from kotlinc output, probes `k2`, `c1` of row 15u36ah2). A platform type and a type
+        // parameter (`OUT` may be `Any?`, fixture `letelvisgoto15s5f`) stay safe. Inside a lambda the flow of a `var`
+        // that a lambda writes is not trusted (kotlinc keeps the test, fixture `safeprim15u40o`), so only a body
+        // outside every lambda drops it.
+        let safe_access = matches!(explicit, Explicit::Value { safe: true, .. });
+        let unnecessary = self.lambda_depth == 0
+            && matches!(&explicit, Explicit::Value { value, safe: true }
+            if plain_class_receiver(self.session, &value.ty()));
         // A safe call sees the receiver as non-null.
         let explicit = match explicit {
             Explicit::Value { value, safe: true } => {
@@ -1431,8 +1440,11 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             let mut call =
                 self.complete_by_lambda_results(applicable, args, expected, line, name)?;
-            if safe {
+            if safe_access {
                 call = make_safe(call);
+                if unnecessary && let Expr::Call { safe, .. } = &mut call {
+                    *safe = false;
+                }
             }
             return Ok(call);
         }
@@ -4148,4 +4160,25 @@ fn is_simple_builder_argument(expr: &ast::Expr) -> bool {
 fn outer_class_of(class: &ClassId) -> Option<ClassId> {
     let (outer, _) = class.relative.rsplit_once('.')?;
     Some(ClassId::new(class.package.clone(), outer))
+}
+
+/// Whether a receiver type is a class that is not a value class: a safe call on it is a plain call when it is not
+/// nullable (`UNNECESSARY_SAFE_CALL`). A value class keeps its test: its smart-cast receiver is not unboxed in the
+/// plain call's lowering yet (`s15u39c8a1`, `first`: `t!!` then `t?.let { }` on a `kotlin.Result`).
+pub(super) fn plain_class_receiver(session: &crate::session::Session<'_>, ty: &Type) -> bool {
+    let Type::Class {
+        id,
+        nullable: false,
+        ..
+    } = ty
+    else {
+        return false;
+    };
+    !is_nothing(ty)
+        && crate::symbols::library_value_class(&id.internal_name()).is_none()
+        && session
+            .class(id)
+            .ok()
+            .flatten()
+            .is_some_and(|class| !class.is_value)
 }

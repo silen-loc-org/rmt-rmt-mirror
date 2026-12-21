@@ -80,6 +80,9 @@ pub struct Frame<'a> {
     /// The `try_frames` depth when the expansion began: a `return` of it copies the `finally` blocks of the
     /// `try`s above this depth only (row 15u22f1).
     pub(crate) try_depth: usize,
+    /// The number of open scopes when the expansion began: a return out of an inlined lambda splits the variables of
+    /// the expansion from this base around the copies of the `finally` blocks it leaves (`Code::copy_split_base`).
+    pub(crate) open_base: usize,
     pub(crate) slots: HashMap<LocalId, (u16, String)>,
     pub(crate) names: HashMap<LocalId, String>,
     pub(crate) types: HashMap<LocalId, Type>,
@@ -1022,6 +1025,13 @@ pub struct Code<'a> {
     /// Whether the code being lowered is the body of a public inline function, whose reference classes
     /// are public, so that a call site in another class can use them.
     pub(crate) public_inline: bool,
+    /// Whether the code being lowered is the method of an inline function itself (not an expansion of one): its
+    /// copies of a `finally` block are wrapped in `InlineMarker.finallyStart(1)` and `finallyEnd(1)`
+    /// (`println.rs:finally_marker`).
+    pub(crate) inline_method: bool,
+    /// The open scope that the variables split around the copies of the `finally` blocks of a return start from,
+    /// when the return leaves an expansion (`println.rs:unwind_finally`); `None` otherwise.
+    pub(crate) copy_split_base: Option<usize>,
     /// Whether the code has a `reifiedOperationMarker` of a class literal or an operation of an inline
     /// call, and whether it has one of the enum operation (5), which needs the class reified in a static
     /// initializer.

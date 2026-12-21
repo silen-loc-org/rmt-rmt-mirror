@@ -1099,17 +1099,27 @@ pub(super) fn expand_call<'a>(
     // Only a body that starts with those loads is handled here (`toRegex`'s `new; dup` first is
     // `const_receiver`).
     // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/IrInlineCodegen.kt:canInlineArgumentsInPlace
+    // A safe call's receiver is on the stack already (`STACKED`), and kotlinc reads the other arguments in place
+    // after it when they are constants or locals (`p?.substring(0)`: `aload; dup; ifnull; iconst_0; invokevirtual`,
+    // derived from kotlinc output, probe `s` of row 15u36ah2). A lambda argument is not moved this way.
+    let stacked_receiver_in_place = matches!(passed.first(), Some(Passed::Value(Expr::GetLocal { id, line, .. })) if *id == code::STACKED && *line == call_line)
+        && passed.iter().skip(1).all(|parameter| {
+            matches!(parameter, Passed::Value(value) if !matches!(value, Expr::Lambda(_) | Expr::CallableReference { .. }))
+        });
     let in_place = library.inline_only
         && lambda_slots.is_empty()
         && !passed.is_empty()
         && const_receiver.is_none()
         && !swap_second
-        && passed.iter().all(|parameter| {
+        && passed.iter().enumerate().all(|(index, parameter)| {
             matches!(parameter, Passed::Value(value)
-                if !matches!(value, Expr::GetLocal { id, .. } if *id == code::STACKED))
+                if !matches!(value, Expr::GetLocal { id, .. } if *id == code::STACKED)
+                    || (index == 0 && stacked_receiver_in_place))
         })
-        && passed.iter().all(|parameter| {
-            matches!(parameter, Passed::Value(value) if movable_argument(facades, value).is_some())
+        && passed.iter().enumerate().all(|(index, parameter)| {
+            matches!(parameter, Passed::Value(value)
+                if index == 0 && stacked_receiver_in_place && matches!(value, Expr::GetLocal { id, .. } if *id == code::STACKED)
+                    || movable_argument(facades, value).is_some())
         })
         // A platform value checked for a non-null parameter has its check after the argument's
         // end marker, which kotlinc's parser of in-place arguments rejects

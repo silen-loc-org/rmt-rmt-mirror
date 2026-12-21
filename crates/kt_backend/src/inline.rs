@@ -524,6 +524,8 @@ fn expand_with<'a>(
     code.push_int(0);
     code.store("I", slot);
     let start = code.here();
+    // The expansion's variables are the scopes from here, the marker first (its range splits around a return's copies).
+    let open_base = code.open.len();
     code.name_local(&format!("$i$f${}", body.name), "I", slot, start);
     if let Some((slot, descriptor, stored)) = &receiver_slot {
         if extension && early_lines.is_some() {
@@ -570,6 +572,7 @@ fn expand_with<'a>(
         return_generic: matches!(callee.return_type, Type::Param { .. }),
         returned_value: None,
         try_depth: code.try_frames.len(),
+        open_base,
         slots: std::mem::take(&mut code.slots),
         names: std::mem::take(&mut code.names),
         types: std::mem::take(&mut code.types),

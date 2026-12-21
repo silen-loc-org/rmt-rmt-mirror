@@ -1375,7 +1375,19 @@ impl<'s, 'a> Checker<'s, 'a> {
             let value = self.expr(receiver, None)?;
             let known =
                 known_safe_receiver(&value, &self.locals, self.lambda_local_base).filter(|_| !keep);
-            let access = self.member_access(value, name, true, line)?;
+            // A class-typed receiver that is not nullable (a smart cast, a non-null declaration) makes the access a plain
+            // one with a nullable type (kotlinc: `UNNECESSARY_SAFE_CALL`, no `null` test; probe `k3` of row 15u36ah2).
+            // Outside lambdas only, as in `call.rs`.
+            let unnecessary = self.lambda_depth == 0
+                && super::call::plain_class_receiver(self.session, &value.ty());
+            let mut access = self.member_access(value, name, true, line)?;
+            if unnecessary
+                && let Expr::Call { safe, ty, .. } | Expr::GetProperty { safe, ty, .. } =
+                    &mut access
+            {
+                *safe = false;
+                *ty = ty.clone().with_nullable(true);
+            }
             return Ok(fold_known_safe(access, known));
         }
         // `::name.isInitialized` and `this::name.isInitialized` on a `lateinit` property (row 15r19p).
@@ -4765,6 +4777,34 @@ impl<'s, 'a> Checker<'s, 'a> {
                 types.push(Type::unit());
             }
             let inferred = self.session.common_supertype(&types)?; // A lambda whose result is a subtype of its expected result has that result, as kotlinc types it.
+            // A result that is not a subtype of a concrete expected result is an error at the body's last
+            // expression, and marks the lambda a mismatch so a call tries its other candidates first.
+            // Concrete class types only: a type variable is fixed later by inference (`call.rs:complete`). A
+            // SAM interface is not checked: a lambda or a function value there is converted to it
+            // (`return@Filter { ... }` for `fun interface Filter { fun invoke(next: Handler): Handler }`, `sam15r35m`).
+            // Derived from kotlinc output, probes `rej1` and `rej2` of row 15h243e1 (`return type mismatch:
+            // expected 'Int', actual 'String'`); the rule is not fetched at the pinned commit.
+            if let Some(expected) = &expected_result
+                && is_class_without_params(expected)
+                && is_class_without_params(&inferred)
+                && function_type_parts(expected).is_none()
+                && self.sam_method(expected)?.is_none()
+                && !self.session.is_subtype(&inferred, expected)?
+            {
+                let line = match lambda.body.statements.last() {
+                    Some(ast::Statement::Expression(last)) => last.line(),
+                    _ => lambda.line,
+                };
+                self.lambda_mismatch = true;
+                self.error(
+                    line,
+                    format!(
+                        "return type mismatch: expected '{}', actual '{}'",
+                        without_packages(&self.describe(expected)),
+                        without_packages(&self.describe(&inferred))
+                    ),
+                );
+            }
             match &expected_result {
                 Some(expected)
                     if !matches!(expected, Type::Param { .. } | Type::Error)
@@ -5998,6 +6038,24 @@ fn bind_type_parameters(
 }
 
 /// Whether a type is a class type whose arguments are all class types too (no type variable anywhere in it).
+/// A type's text with the package of each class name removed (`kotlin.collections.List<kotlin.Int>` is
+/// `List<Int>`), as kotlinc names types in its messages.
+fn without_packages(text: &str) -> String {
+    let mut out = String::new();
+    let mut word = String::new();
+    for c in text.chars() {
+        if matches!(c, '<' | '>' | ',' | ' ' | '?') {
+            out.push_str(word.rsplit('.').next().unwrap_or(""));
+            word.clear();
+            out.push(c);
+        } else {
+            word.push(c);
+        }
+    }
+    out.push_str(word.rsplit('.').next().unwrap_or(""));
+    out
+}
+
 fn is_class_without_params(ty: &Type) -> bool {
     match ty {
         Type::Class { args, .. } => args.iter().all(|arg| match arg {
@@ -6054,6 +6112,12 @@ fn assigned_int(declared: &Type, value: &Expr<'_>) -> Option<Type> {
 /// bytecode rule is `RedundantNullCheckMethodTransformer.kt:transformTrivialChecks`.
 fn known_safe_receiver(value: &Expr<'_>, locals: &[Local], lambda_base: usize) -> Option<bool> {
     match value {
+        // A `null` literal receiver: `null?.hashCode()` is `aconst_null` (derived from kotlinc output, probe `m3`
+        // of row 15u36ah2; it was refused by the stack-depth check before).
+        Expr::Const {
+            value: Constant::Null,
+            ..
+        } => Some(true),
         // A local a lambda captures is not known in the lambda's body (`known_local_null`).
         Expr::GetLocal { id, .. } if (*id as usize) >= lambda_base => {
             locals.get(*id as usize).and_then(|local| local.known_null)

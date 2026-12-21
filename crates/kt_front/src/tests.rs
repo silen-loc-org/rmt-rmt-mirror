@@ -327,6 +327,38 @@ fn property_reference_must_fit_the_expected_return_type() {
 }
 
 #[test]
+fn lambda_result_must_fit_the_expected_return_type() {
+    let Some(classpath) = classpath() else {
+        eprintln!("skipped: no standard library or JDK found");
+        return;
+    };
+    // kotlinc 2.4.21 on each probe (`main.kt:LINE: error: return type mismatch: expected 'Int', actual 'String'.`):
+    // a lambda checked against `(String) -> Int` (probe `rej1`), and one inside `listOf` for `List<(String) -> Int>`
+    // (probe `rej2`). Both report the body's line.
+    let rejected = [
+        "fun main() {\n    val f: (String) -> Int = { it + 1 }\n    println(f(\"a\"))\n}\n",
+        "fun g(fs: List<(String) -> Int>) {}\nfun main() {\n    g(listOf({ it + 1 }))\n}\n",
+    ];
+    for source in rejected {
+        let rejected = files(&[source]);
+        let module = SourceModule::new(&rejected);
+        let session = crate::Session::new(&module, &classpath);
+        let result = crate::check::check_module(&session).expect("checks");
+        let messages: Vec<&str> = result
+            .errors
+            .iter()
+            .flatten()
+            .map(|e| e.message.as_str())
+            .collect();
+        assert_eq!(
+            messages,
+            ["return type mismatch: expected 'Int', actual 'String'"],
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn interface_companion_jvm_field_must_be_public_final_val() {
     let Some(classpath) = classpath() else {
         eprintln!("skipped: no standard library or JDK found");

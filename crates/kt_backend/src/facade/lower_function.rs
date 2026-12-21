@@ -1272,6 +1272,7 @@ pub fn lower_function<'a>(
 
     if symbol.flags.inline {
         code.public_inline = symbol.visibility == Visibility::Public;
+        code.inline_method = true;
         // An inline function's own method starts with the marker of its expansions, set to 0.
         let slot = code.temporary("I");
         code.push_int(0);

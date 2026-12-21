@@ -6349,12 +6349,22 @@ pub(super) fn expression_inner<'a>(
             let end = unwinding.then(|| code.new_label());
             if let Some(end) = end {
                 let temp = (value.is_some() && wanted != "V").then(|| code.temporary(&stored));
+                let exchanged = exchange_expansion_lines(code);
                 match temp {
                     Some(temp) => {
                         copy_locals_from_store(code, facades, &stored, temp, depth, end)?;
                         code.load(&stored, temp);
                     }
                     None => unwind_finally(code, facades, depth, end)?,
+                }
+                if exchanged {
+                    swap_expansion_lines(code);
+                }
+                // The jump out of the expansion writes the return's line again after the copies of the `finally`
+                // blocks (derived from kotlinc output, probe `wrapt` of row 15h243b2: `line 18` at the `goto` after
+                // `return f()`'s copy inside `wrap`'s expansion).
+                if *line != 0 {
+                    code.line_again(*line);
                 }
             }
             code.insn(Insn::Jump(op::GOTO, label));
@@ -6705,7 +6715,22 @@ pub(super) fn expression_inner<'a>(
                         {
                             code.drop_line_at_end(last);
                         }
+                        let exchanged = exchange_expansion_lines(code);
+                        if exchanged {
+                            code.copy_split_base = code.frames.first().map(|frame| frame.open_base);
+                            // The value is stored on the first line of the innermost `finally` copied (derived from
+                            // kotlinc output, probe `userinline` of row 15h243b2: `line 21` at the `astore` of `"user"`).
+                            if let Some(finally) = code.try_frames.iter().rev().find_map(|frame| frame.finally.clone()) {
+                                code.line_mark_again(finally_line(&finally));
+                                // The copy writes its first line again after the store.
+                                code.line_reset_at = Some(code.line_count());
+                            }
+                        }
                         copy_locals_from_store(code, facades, &descriptor, temp, 0, end)?;
+                        code.copy_split_base = None;
+                        if exchanged {
+                            swap_expansion_lines(code);
+                        }
                         code.load(&descriptor, temp);
                     }
                     code.free_temporaries(saved_temporaries);
@@ -6768,7 +6793,15 @@ pub(super) fn expression_inner<'a>(
                 None => {
                     let return_end = code.finally_above(0).then(|| code.new_label());
                     if let Some(end) = return_end {
+                        let exchanged = exchange_expansion_lines(code);
+                        if exchanged {
+                            code.copy_split_base = code.frames.first().map(|frame| frame.open_base);
+                        }
                         unwind_finally(code, facades, 0, end)?;
+                        code.copy_split_base = None;
+                        if exchanged {
+                            swap_expansion_lines(code);
+                        }
                         // The `return` marks its line after the copies (`visitReturn`, `markLineNumber`), except
                         // a return out of an inlined body, whose line kotlinc does not write (row 15u22f1).
                         if *line != 0 {
