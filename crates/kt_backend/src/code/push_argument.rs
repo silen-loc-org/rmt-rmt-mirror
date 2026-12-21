@@ -148,6 +148,31 @@ pub fn setter_visibility(
     }
 }
 
+/// The line of a default setter (no body) that is written with a visibility modifier other than `private`
+/// (`public set`, `internal set`, `protected set`): kotlinc maps its store to the setter's own line, not the
+/// property's. A setter without a modifier, or a `private` one (no method), keeps `line`. Derived from kotlinc
+/// output (probes `p1`, `p2`: `public set` on line 8 of `B2` gives `line 8: 0` in `setX`, `internal set` gives
+/// the setter's line 3 in `B1`, `protected set` of `Base` gives line 6 in `setProt`).
+pub fn default_setter_line(property: &kt_front::symbols::PropertySymbol<'_>, line: u32) -> u32 {
+    if !property.is_var {
+        return line;
+    }
+    match property
+        .declaration
+        .and_then(|declaration| declaration.setter.as_ref())
+    {
+        Some(setter)
+            if setter.body.is_none()
+                && ["public", "internal", "protected"]
+                    .iter()
+                    .any(|keyword| setter.modifiers.has(keyword)) =>
+        {
+            setter.line
+        }
+        _ => line,
+    }
+}
+
 /// Whether a property's setter is `private`: kotlinc writes no setter method for it, and the property's
 /// reference is read-only (fixture `cvar15r19f`).
 pub fn private_setter(property: &kt_front::symbols::PropertySymbol<'_>) -> bool {

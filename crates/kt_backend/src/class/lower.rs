@@ -1226,7 +1226,13 @@ pub fn class<'a>(
                         None,
                     )
                 }
-                None => setter_method(&name, line, property, &descriptor, facades),
+                None => setter_method(
+                    &name,
+                    code::default_setter_line(property, line),
+                    property,
+                    &descriptor,
+                    facades,
+                ),
             },
         };
         method.signature = generic_property_signature(&property.ty, &class_scope, facades)?

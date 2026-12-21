@@ -1045,13 +1045,6 @@ fn facade_property_message(
     if property.setter_flags != 0 || (property.jvm_field && property.mutable) {
         message.int32(FIELD_PROPERTY_SETTER_FLAGS, property.setter_flags);
     }
-    // The `@JvmField` annotation of the field is written after the flags, before the JVM signature (field 34).
-    if property.jvm_field {
-        message.message(
-            FIELD_PROPERTY_BACKING_FIELD_ANNOTATION,
-            annotation_message(strings, &MetaAnnotation::new("kotlin/jvm/JvmField")),
-        );
-    }
     // The getter's names are numbered before the delegate field's, as kotlinc numbers them.
     let getter = property
         .getter
@@ -1094,6 +1087,15 @@ fn facade_property_message(
             );
         }
         jvm.message(FIELD_PROPERTY_JVM_FIELD, field);
+    }
+    // The `@JvmField` annotation of the field (field 34) is numbered after the field's descriptor, as kotlinc numbers
+    // it (derived from kotlinc output, probes `d` of row 15r44a5g1b1b2: `t`, `""`, `Ljava/lang/Integer;`,
+    // `Lkotlin/jvm/JvmField;`; upstream not fetched, no network). A `@JvmField` property has no getter or setter names.
+    if property.jvm_field {
+        message.message(
+            FIELD_PROPERTY_BACKING_FIELD_ANNOTATION,
+            annotation_message(strings, &MetaAnnotation::new("kotlin/jvm/JvmField")),
+        );
     }
     if let Some(getter) = getter {
         jvm.message(FIELD_PROPERTY_JVM_GETTER, getter);

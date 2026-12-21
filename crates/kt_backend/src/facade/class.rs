@@ -997,8 +997,9 @@ pub(super) fn property_setter<'a>(
             false,
         ));
     }
-    // The store's line follows the check, as kotlinc numbers it.
-    code.line(property.line);
+    // The store's line follows the check, as kotlinc numbers it; a setter written with its own visibility
+    // is on its own line (`code::default_setter_line`).
+    code.line(code::default_setter_line(&property.symbol, property.line));
     code.load(descriptor, slot);
     code.insn(Insn::Field(
         op::PUTSTATIC,

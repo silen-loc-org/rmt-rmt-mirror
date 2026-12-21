@@ -1372,15 +1372,13 @@ pub(super) fn enum_class<'a>(
             .iter()
             .any(|nested| Some(nested) != companion_simple_name(symbol).as_ref())
         || symbol.is_inner
-        // A constructor `var` with `@JvmField` is not lowered yet (its field's finality is not derived from kotlinc),
-        // so the enum is refused (child row 15r44a5g1b1b1). A constructor `val` and a body property are lowered.
-        || symbol.properties.iter().any(|property| {
-            property.constructor_parameter.is_some() && property.is_var && code::is_jvm_field(property)
-        })
+        // A constructor `var` is lowered only with `@JvmField` (a field, no accessors, not final; probes `b1a`, `b1b`
+        // of row 15r44a5g1b1b1, derived from kotlinc output). Without it the accessors are not derived yet, so the enum
+        // is refused.
         || symbol.properties.iter().any(|property| {
             property.name != "entries"
                 && match property.constructor_parameter {
-                    Some(_) => property.is_var,
+                    Some(_) => property.is_var && !code::is_jvm_field(property),
                     None => !enum_body_property_lowered(checked, property),
                 }
         })
@@ -1463,8 +1461,9 @@ pub(super) fn enum_class<'a>(
         } else {
             op::ACC_PUBLIC
         };
+        // A `@JvmField` constructor `var` is not final (derived from kotlinc output, probe `b1a`: `public int code`).
         fields.push(FieldNode {
-            access: access | op::ACC_FINAL,
+            access: access | if property.is_var { 0 } else { op::ACC_FINAL },
             name: property.name.clone(),
             descriptor,
             signature: generic_property_signature(&property.ty, &[], facades)?,
@@ -1642,7 +1641,13 @@ pub(super) fn enum_class<'a>(
             .map(|signature| format!("(){signature}"));
         let mut accessors = vec![getter];
         if property.is_var {
-            let mut setter = setter_method(&name, line, property, &descriptor, facades);
+            let mut setter = setter_method(
+                &name,
+                code::default_setter_line(property, line),
+                property,
+                &descriptor,
+                facades,
+            );
             setter.signature = generic_property_signature(&property.ty, &[], facades)?
                 .map(|signature| format!("({signature})V"));
             accessors.push(setter);
@@ -1771,7 +1776,13 @@ pub(super) fn enum_class<'a>(
             // A `@JvmField` property has no getter: it writes its accessor flags (its visibility) and `hasAnnotations`
             // in its flags (derived from kotlinc output, probe `p2`).
             explicit_accessor_flags: jvm_field,
-            setter_flags: 0,
+            // A `@JvmField` var has no setter method, but its setter flags carry the visibility (probe `b1a`, as a
+            // body `var`: `enum_body_property_signature`).
+            setter_flags: if jvm_field && property.is_var {
+                visibility_bits(property.visibility) << 1
+            } else {
+                0
+            },
             setter_parameter: None,
             getter_flags: if jvm_field {
                 visibility_bits(property.visibility) << 1
@@ -1780,11 +1791,21 @@ pub(super) fn enum_class<'a>(
             },
             arguments: code::type_argument_refs(&[], &[], &property.ty)?,
             type_parameter: None,
-            field_descriptor: None,
+            // The field's descriptor is written when the class id does not map to it, as for a class's property
+            // (`lower.rs`; a nullable `Int` is `Ljava/lang/Integer;`; derived from kotlinc output, probe `e` of
+            // row 15r44a5g1b1b2).
+            field_descriptor: field_descriptor_written(&property.ty, &descriptor)
+                .then(|| descriptor.clone()),
             // The visibility of a `@JvmField` property is in its flags (`512`, `visibility_bits << 1`, `hasAnnotations`):
             // public `519`, protected `517` (derived from kotlinc output, probes `p2`, `p3`).
+            // A `@JvmField` var adds the var and setter bits (`1799` public, probe `b1a`).
             flags: if jvm_field {
-                512 | (visibility_bits(property.visibility) << 1) | 1
+                let base = 512 | (visibility_bits(property.visibility) << 1) | 1;
+                if property.is_var {
+                    base | IS_VAR_BIT | HAS_SETTER_BIT
+                } else {
+                    base
+                }
             } else if private_prop {
                 514
             } else {
@@ -1993,7 +2014,15 @@ pub(super) fn enum_body_property_lowered(
         .property_initializers
         .iter()
         .find(|initialized| initialized.symbol.name == property.name);
-    property.visibility == Visibility::Public
+    // A `@JvmField` property may be `protected` or `internal` too: its field has that visibility (`protected`) or is
+    // public (`internal`), with no accessor (derived from kotlinc output, probe `b3`, row 15r44a5g1b1b3).
+    let visible = property.visibility == Visibility::Public
+        || (code::is_jvm_field(property)
+            && matches!(
+                property.visibility,
+                Visibility::Protected | Visibility::Internal
+            ));
+    visible
         && property.modality == Modality::Final
         && !property.is_lateinit
         && !code::is_const_property(property)
@@ -2074,7 +2103,9 @@ pub(super) fn enum_body_property_signature(
         },
         arguments: code::type_argument_refs(&[], &[], &property.ty)?,
         type_parameter: None,
-        field_descriptor: None,
+        // A body property's field descriptor is written when the class id does not map to it (`lower.rs`).
+        field_descriptor: (has_field && field_descriptor_written(&property.ty, &descriptor))
+            .then(|| descriptor.clone()),
         flags: if jvm_field { flags | 1 } else { flags },
         enhanced: property.ty.is_enhanced(),
         name: property.name.clone(),

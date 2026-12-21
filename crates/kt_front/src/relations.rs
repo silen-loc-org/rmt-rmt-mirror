@@ -219,7 +219,18 @@ impl Session<'_> {
         // An intersection of interfaces only (`Comparable<*> & Serializable` of `if (c) 1 else "a"`) has no
         // class to be typed as: kotlinc keeps the value as `Object` (no cast after a branch; derived from
         // kotlinc output, `if (c) 1 else "a"` as a local is `Ljava/lang/Object;`, fixture 15u43m1).
-        if self.is_interface_only_intersection(types)? {
+        // A Java result is a flexible type (`StringBuilder!`, the return of `append`): its lower bound
+        // joins, so `if (c) sb.append("a") else x.toLong()` is the intersection of `Serializable` and
+        // `Comparable<*>` too, typed `Any` (no cast after a branch, `Object` join). Derived from kotlinc
+        // output (probe 15u35d2ebab `w1`, `w3`); the upstream source is not fetchable at the pinned commit.
+        let lower: Vec<Type> = types
+            .iter()
+            .map(|ty| match ty {
+                Type::Flexible(lower, _) => (**lower).clone(),
+                other => other.clone(),
+            })
+            .collect();
+        if self.is_interface_only_intersection(&lower)? {
             let nullable = types.iter().any(|ty| ty.is_marked_nullable());
             return Ok(Type::simple(kotlin("Any")).with_nullable(nullable));
         }

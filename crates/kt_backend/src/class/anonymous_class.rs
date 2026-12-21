@@ -1408,12 +1408,17 @@ pub(super) fn anonymous_class<'a>(
             continue;
         }
         let property = &initialized.symbol;
-        // A `@JvmField` property of an anonymous object is lowered when it is public (derived from kotlinc output,
-        // probe `q1`: a public field and no getter); other visibilities are refused (child row 15r44a5g1b1c1).
+        // A `@JvmField` property of an anonymous object is a field with no accessors: `protected` stays protected,
+        // `internal` is public (derived from kotlinc output, probes `q1`, `c1`). Other visibilities are refused.
         let jvm_field = code::is_jvm_field(property);
-        if jvm_field && property.visibility != Visibility::Public {
+        if jvm_field
+            && !matches!(
+                property.visibility,
+                Visibility::Public | Visibility::Protected | Visibility::Internal
+            )
+        {
             return Err(format!(
-                "{}: a `@JvmField` property of an anonymous object that is not public is not lowered yet (row 15r44a5g1b1c1)",
+                "{}: a `@JvmField` property of an anonymous object that is private is not lowered yet",
                 property.name
             ));
         }
@@ -1427,7 +1432,13 @@ pub(super) fn anonymous_class<'a>(
         if !computed {
             property_fields.push(FieldNode {
                 access: match (jvm_field, property.is_var) {
+                    (true, true) if property.visibility == Visibility::Protected => {
+                        op::ACC_PROTECTED
+                    }
                     (true, true) => op::ACC_PUBLIC,
+                    (true, false) if property.visibility == Visibility::Protected => {
+                        op::ACC_PROTECTED | op::ACC_FINAL
+                    }
                     (true, false) => op::ACC_PUBLIC | op::ACC_FINAL,
                     (false, true) => op::ACC_PRIVATE,
                     (false, false) => op::ACC_PRIVATE | op::ACC_FINAL,
@@ -1575,11 +1586,9 @@ pub(super) fn anonymous_class<'a>(
             if property.is_var {
                 signature.setter_flags = visibility_bits(property.visibility) << 1;
             }
-            signature.flags = (if signature.flags == 0 {
-                518
-            } else {
-                signature.flags
-            }) | 1;
+            // The visibility bits of the flags are `6` public, `4` protected, `0` internal, over `512` (probe `c1`).
+            signature.flags =
+                ((signature.flags | 512) & !6) | (visibility_bits(property.visibility) << 1) | 1;
             signature.backing_field_annotations =
                 vec![kt_metadata::MetaAnnotation::new("kotlin/jvm/JvmField")];
             signature.getter_name = String::new();
@@ -1699,7 +1708,13 @@ pub(super) fn anonymous_class<'a>(
         methods.push(method);
         // A non-private `var` has its `setX` after its getter, as a named class's (`class.rs:setter_method`).
         if property.is_var {
-            let mut setter = setter_method(&name, line, property, &descriptor, facades);
+            let mut setter = setter_method(
+                &name,
+                code::default_setter_line(property, line),
+                property,
+                &descriptor,
+                facades,
+            );
             setter.signature = generic_property_signature(&property.ty, &enclosing_scope, facades)?
                 .map(|signature| format!("({signature})V"));
             methods.push(setter);

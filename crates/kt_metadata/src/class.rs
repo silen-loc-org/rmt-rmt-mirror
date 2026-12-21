@@ -278,12 +278,6 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
     if property.flags != 0 {
         message.int32(FIELD_PROPERTY_FLAGS, property.flags);
     }
-    for annotation in &property.backing_field_annotations {
-        message.message(
-            FIELD_PROPERTY_BACKING_FIELD_ANNOTATION,
-            annotation_message(strings, annotation),
-        );
-    }
     // The getter's names are numbered before the field's, as kotlinc numbers them.
     // A private property has no getter, which its metadata does not name.
     // The synthetic method of the annotations is numbered before the getter, as kotlinc numbers it.
@@ -312,6 +306,15 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
         }
         None => Message::new(),
     };
+    // The backing-field annotations (field 34) are numbered after the field's name and descriptor, before the
+    // property's annotations. Derived from kotlinc output (probes `a`-`e` of row 15r44a5g1b1b2: `x`, `""`,
+    // `Ljava/lang/Integer;`, `Lkotlin/jvm/JvmField;`; upstream `JvmSerializerExtension` not fetched, no network).
+    for annotation in &property.backing_field_annotations {
+        message.message(
+            FIELD_PROPERTY_BACKING_FIELD_ANNOTATION,
+            annotation_message(strings, annotation),
+        );
+    }
     // The annotations are numbered after the setter and the field, and written in field 14 (sorted by the field number).
     for annotation in &property.annotations {
         message.message(

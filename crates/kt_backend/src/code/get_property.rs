@@ -664,9 +664,16 @@ pub(super) fn increment_member<'a>(
         );
     }
     // The own code of an object reads and writes its static field (`increment_object`).
+    // An object's `@JvmField` var incremented in an expansion of a user inline function is not lowered yet: kotlinc
+    // drops the postfix temporary there and reads the inlined `this` with no `INSTANCE` pop (derived from kotlinc
+    // output, probe `a1`: `use()` calling `bump()`; `main` calling `O.bump()`). Row 15r44a5g1b1a1.
+    if code.user_inline_depth > 0 && is_object_class(&owner_name) && is_jvm_field(symbol) {
+        return Err(refused("15r44a5g1b1a1"));
+    }
+    // A public inline function's own method is the same as the object's other methods (derived from kotlinc output,
+    // probe `a1`: `n++; --n` in `inline fun bump()` is `getstatic n; ...; putstatic n` with no `INSTANCE` read).
     if is_object_class(&owner_name)
         && code.this_class.as_deref() == Some(owner_name.as_str())
-        && !code.public_inline
         && !code.foreign_this
     {
         return increment_object(
@@ -711,7 +718,11 @@ pub(super) fn increment_member<'a>(
         Expr::Object {
             companion_of: None, ..
         } => false,
-        Expr::Call { safe: false, .. } | Expr::GetProperty { safe: false, .. } => true,
+        // An enum entry is a static field read; kotlinc copies it to a temporary too (derived from kotlinc output,
+        // probe `b1a`: `E.A.code++` is `getstatic A; astore_0; aload_0; getfield code; ...`).
+        Expr::Call { safe: false, .. }
+        | Expr::GetProperty { safe: false, .. }
+        | Expr::EnumEntry { .. } => true,
         _ => return Err(refused("15r44a2")),
     };
     // Inside the class, only a final property is read and written through its field; a custom getter
