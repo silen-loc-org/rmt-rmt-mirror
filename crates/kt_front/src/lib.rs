@@ -7,6 +7,7 @@ pub mod classpath;
 pub mod deprecation;
 pub mod fir;
 pub mod java;
+pub mod meta_annotation;
 pub mod module;
 pub mod names;
 pub mod predefined;

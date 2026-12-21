@@ -160,10 +160,14 @@ pub struct CheckedClass<'a> {
     /// `RuntimeInvisibleAnnotations` and to its metadata.
     pub binary_annotations: Vec<String>,
     /// The internal names of the class's argument-less annotations that are source annotation classes with the
-    /// default `RUNTIME` retention, in source order: kotlinc writes them to the class's `RuntimeVisibleAnnotations`
-    /// and to its metadata (derived from kotlinc output, probe `pd2`, fixture `annot15h254c`). An annotation class
-    /// with an explicit `@Retention` is not listed (row 15h254c1).
+    /// `RUNTIME` retention (the default, or an explicit `@Retention(RUNTIME)`), in source order: kotlinc writes them
+    /// to the class's `RuntimeVisibleAnnotations` and to its metadata (derived from kotlinc output, probe `pd2`,
+    /// fixture `annot15h254c`, `annot15h254c2b`).
     pub runtime_annotations: Vec<String>,
+    /// The class's annotations in source order (`ClassAnnotation`): a `Meta` for an annotation class's own
+    /// `@Target` and `@Retention`, which kotlinc writes in this order before the Java `Retention` and `Target`
+    /// (probe `o1`, fixture `annot15h254c2b`).
+    pub class_annotations: Vec<crate::meta_annotation::ClassAnnotation>,
     /// The line of the first enum entry (the class's line for a class without entries), which an
     /// enum's static initializer is at.
     pub entry_line: u32,
@@ -1325,14 +1329,38 @@ impl<'s, 'a> Checker<'s, 'a> {
         Ok(elements)
     }
 
-    /// The internal names of a class's argument-less annotations that are source annotation classes without an
-    /// explicit `@Retention`, which is `RUNTIME` (`runtime_annotations`). An annotation that does not resolve, or
-    /// is a library class, is not listed. Derived from kotlinc output (probe `pd2`, fixture `annot15h254c`).
-    fn runtime_class_annotations(&self, modifiers: &kt_parse::ast::Modifiers) -> Vec<String> {
-        let mut names = Vec::new();
+    /// The class's annotations in source order (`ClassAnnotation`). An annotation that does not resolve, or
+    /// is a library class other than `ExposedCopyVisibility` and `DslMarker`, is not listed. A source annotation
+    /// class is listed by its retention: `RUNTIME` (the default) visible, `BINARY` invisible, `SOURCE` not at all
+    /// (derived from kotlinc output, probes `pd2`, `o1`; fixtures `annot15h254c`, `annot15h254c2b`). The
+    /// standard library's `ExposedCopyVisibility` is `BINARY` (`// Kotlin: libraries/stdlib/src/kotlin/annotations/
+    /// ExposedCopyVisibility.kt`, `@Retention(BINARY)`); `DslMarker` is `BINARY` by kotlinc output (probe `pd1`).
+    fn class_annotations(
+        &self,
+        modifiers: &kt_parse::ast::Modifiers,
+    ) -> Result<Vec<crate::meta_annotation::ClassAnnotation>, String> {
+        use crate::meta_annotation::{ClassAnnotation, declared_retention, kotlin_meta};
+        let mut list = Vec::new();
         for annotation in &modifiers.annotations {
+            if let Some(meta) = kotlin_meta(annotation)? {
+                list.push(ClassAnnotation::Meta(meta));
+                continue;
+            }
             if annotation.target.is_some() || !annotation.arguments.is_empty() {
                 continue;
+            }
+            match annotation.simple_name() {
+                Some("ExposedCopyVisibility") => {
+                    list.push(ClassAnnotation::Binary(
+                        "kotlin/ExposedCopyVisibility".to_owned(),
+                    ));
+                    continue;
+                }
+                Some("DslMarker") => {
+                    list.push(ClassAnnotation::Binary("kotlin/DslMarker".to_owned()));
+                    continue;
+                }
+                _ => {}
             }
             let Ok(Type::Class { id, .. }) = self.session.type_of(&annotation.ty, &self.context)
             else {
@@ -1342,17 +1370,16 @@ impl<'s, 'a> Checker<'s, 'a> {
                 continue;
             };
             let declared = &source.declaration.modifiers;
-            if !declared.has("annotation")
-                || declared
-                    .annotations
-                    .iter()
-                    .any(|annotation| annotation.simple_name() == Some("Retention"))
-            {
+            if !declared.has("annotation") {
                 continue;
             }
-            names.push(id.internal_name());
+            match declared_retention(declared)?.as_str() {
+                "SOURCE" => {}
+                "BINARY" => list.push(ClassAnnotation::Binary(id.internal_name())),
+                _ => list.push(ClassAnnotation::Runtime(id.internal_name())),
+            }
         }
-        names
+        Ok(list)
     }
 
     fn check_class(&mut self, id: &ClassId) -> Result<usize, String> {
@@ -1361,20 +1388,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         };
         self.check_class_jvm_fields(id, &class)?;
         let declaration: &'a ClassDeclaration = self.session.module.classes[id].declaration;
-        // An annotation class's own `@Target` and `@Retention` are written as meta-annotations with enum
-        // arguments, which are not lowered yet (row 15h254c2): refused rather than written as the default.
-        if declaration.modifiers.has("annotation")
-            && declaration
-                .modifiers
-                .annotations
-                .iter()
-                .any(|annotation| matches!(annotation.simple_name(), Some("Target" | "Retention")))
-        {
-            return Err(format!(
-                "class {}: an annotation class with `@Target` or `@Retention` is not lowered yet (row 15h254c2)",
-                id.internal_name()
-            ));
-        }
+        let class_annotations = self.class_annotations(&declaration.modifiers)?;
         let saved_tower = self.tower.clone();
         let saved_context = self.context.clone();
         let saved_member_delegates = std::mem::take(&mut self.member_local_delegates);
@@ -1638,8 +1652,21 @@ impl<'s, 'a> Checker<'s, 'a> {
                 .as_ref()
                 .map_or(declaration.line, |primary| primary.line),
             deprecated: crate::deprecation::deprecated(&declaration.modifiers),
-            binary_annotations: binary_class_annotations(&declaration.modifiers),
-            runtime_annotations: self.runtime_class_annotations(&declaration.modifiers),
+            binary_annotations: class_annotations
+                .iter()
+                .filter_map(|annotation| match annotation {
+                    crate::meta_annotation::ClassAnnotation::Binary(name) => Some(name.clone()),
+                    _ => None,
+                })
+                .collect(),
+            runtime_annotations: class_annotations
+                .iter()
+                .filter_map(|annotation| match annotation {
+                    crate::meta_annotation::ClassAnnotation::Runtime(name) => Some(name.clone()),
+                    _ => None,
+                })
+                .collect(),
+            class_annotations,
             enclosing: if self.session.module.local_simple_names.contains_key(id) {
                 self.enclosing.clone()
             } else {
@@ -2122,19 +2149,25 @@ impl<'s, 'a> Checker<'s, 'a> {
         let initializer_bodies: Vec<(u32, Body<'a>)> = property_initializers
             .iter()
             .filter_map(|initialized: &CheckedProperty<'a>| {
-                initialized.initializer.as_ref().map(|initializer| {
-                    (
-                        initialized.line,
-                        Body {
-                            locals: Vec::new(),
-                            parameters: Vec::new(),
-                            defaults: Vec::new(),
-                            body: Some(initializer.clone()),
-                            receiver_key: None,
-                            return_key: None,
-                        },
-                    )
-                })
+                // A delegated property's delegate is read by the constructor as its initializer is (`by lazy { base }`
+                // captures `base` as the constructor's parameter, derived from kotlinc output, probe `pa5`).
+                initialized
+                    .initializer
+                    .as_ref()
+                    .or(initialized.delegate.as_ref())
+                    .map(|initializer| {
+                        (
+                            initialized.line,
+                            Body {
+                                locals: Vec::new(),
+                                parameters: Vec::new(),
+                                defaults: Vec::new(),
+                                body: Some(initializer.clone()),
+                                receiver_key: None,
+                                return_key: None,
+                            },
+                        )
+                    })
             })
             .collect();
         let function_bodies: Vec<&Body<'a>> = checked_functions.iter().map(|f| &f.body).collect();
@@ -2282,6 +2315,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             constructor_line: line,
             constructor_end_line: line,
             runtime_annotations: Vec::new(),
+            class_annotations: Vec::new(),
             deprecated: Ok(None),
             binary_annotations: Vec::new(),
             enclosing: self.enclosing.clone(),
@@ -3867,25 +3901,6 @@ fn approximate_flexible(ty: Type) -> Type {
         Type::Flexible(lower, _) => *lower,
         other => other,
     }
-}
-
-/// The class annotations without arguments whose retention is `BINARY`, as internal names. Only the
-/// standard library's `ExposedCopyVisibility` and `DslMarker` are known; both retentions are `BINARY`.
-// Kotlin: libraries/stdlib/src/kotlin/annotations/ExposedCopyVisibility.kt (`@Retention(BINARY)`),
-// derived from kotlinc output too (http4k `UriTemplate`: `RuntimeInvisibleAnnotations`).
-// `DslMarker` is derived from kotlinc output only: `@DslMarker annotation class Mark` writes
-// `RuntimeInvisibleAnnotations` `kotlin.DslMarker` on `Mark` (probe `pd1`, row 15h254c).
-fn binary_class_annotations(modifiers: &kt_parse::ast::Modifiers) -> Vec<String> {
-    modifiers
-        .annotations
-        .iter()
-        .filter(|annotation| annotation.arguments.is_empty() && annotation.target.is_none())
-        .filter_map(|annotation| match annotation.simple_name() {
-            Some("ExposedCopyVisibility") => Some("kotlin/ExposedCopyVisibility".to_owned()),
-            Some("DslMarker") => Some("kotlin/DslMarker".to_owned()),
-            _ => None,
-        })
-        .collect()
 }
 
 /// A loop being checked. `depth` is the number of flow levels below the loop: a flow in a lower level comes from before

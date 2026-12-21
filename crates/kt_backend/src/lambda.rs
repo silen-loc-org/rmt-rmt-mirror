@@ -1809,8 +1809,24 @@ fn lambda_with<'a>(
             Type::Flexible(lower, _) => lower.as_ref(),
             other => other,
         };
+        // A value class over a reference with a nullable underlying value (`kotlin.Result`, over `Any?`) is the box too:
+        // `LambdaMetafactory` adapts it (no CONFLICT), so the method takes `Lkotlin/Result;` and unboxes at each use
+        // (`main$lambda$0(Lkotlin/Result;)I`, `unbox-impl; astore_1`; derived from kotlinc output, probe
+        // `target/probe-15h254b1/p3`). Upstream: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/indy/LambdaMetafactoryArguments.kt:computeParameterTypeAdaptationConstraint
+        let reference_box = match ty {
+            Type::Class {
+                id,
+                nullable: false,
+                ..
+            } if code::value_class_underlying(id).is_some_and(|u| u.starts_with('L'))
+                && !code::value_class_underlying_non_null(id) =>
+            {
+                Some(format!("L{};", id.internal_name()))
+            }
+            _ => None,
+        };
         if let Type::Class { id: class_id, .. } = ty
-            && let Some(boxed_class) = code::primitive_value_class_box(ty)
+            && let Some(boxed_class) = code::primitive_value_class_box(ty).or(reference_box)
             && let Some(underlying) = code::value_class_underlying(class_id)
         {
             descriptor = boxed_class;
@@ -2676,7 +2692,19 @@ pub fn invoke<'a>(
                 moved = true;
             }
         }
-        let mut pushed = match expression(code, facades, value) {
+        // An inline call whose value class result is boxed for the function value's argument (`f(Result.success(4))`)
+        // writes no line entry at its expansion end: the box follows it, and the invoke takes the call's line again
+        // (derived from kotlinc output, probe `target/probe-15h254b1/p3`: `line 3: 21`, the `invoke`, not `18`, the `box-impl`).
+        let defer_box = call_line != 0
+            && matches!(value, Expr::Call { function, .. } if function.flags.inline)
+            && code::is_value_class_type(&value.ty())
+            && !code::is_primitive_value_class(&value.ty());
+        if defer_box {
+            code.defer_call_line = true;
+        }
+        let pushed_result = expression(code, facades, value);
+        code.defer_call_line = false;
+        let mut pushed = match pushed_result {
             Ok(pushed) => pushed,
             Err(error) => {
                 code.operands.truncate(operands_before);
@@ -2718,6 +2746,9 @@ pub fn invoke<'a>(
             code::box_for(code, &pushed, &value.ty())
         };
         code.operands.push(boxed);
+        if defer_box {
+            code.line_again(call_line);
+        }
     }
     code.operands.truncate(operands_before);
     if moved && call_line != 0 {

@@ -117,7 +117,7 @@ pub fn class<'a>(
     });
     if delegated
         && (symbol.is_value
-            || symbol.visibility == Visibility::Local
+            || (symbol.visibility == Visibility::Local && facades.is_declared_local(&name))
             || !matches!(
                 symbol.kind,
                 ClassKind::Class | ClassKind::Object | ClassKind::Companion

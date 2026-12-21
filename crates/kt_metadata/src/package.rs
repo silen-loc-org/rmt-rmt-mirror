@@ -78,9 +78,12 @@ const FIELD_ARGUMENT_NAME: u32 = 1;
 const FIELD_ARGUMENT_VALUE: u32 = 2;
 const FIELD_VALUE_TYPE: u32 = 1;
 const FIELD_VALUE_STRING: u32 = 5;
+const FIELD_VALUE_CLASS_ID: u32 = 6;
+const FIELD_VALUE_ENUM_VALUE_ID: u32 = 7;
 const FIELD_VALUE_ANNOTATION: u32 = 8;
 const FIELD_VALUE_ARRAY_ELEMENT: u32 = 9;
 const VALUE_TYPE_STRING: i32 = 8;
+const VALUE_TYPE_ENUM: i32 = 10;
 const VALUE_TYPE_ANNOTATION: i32 = 11;
 const VALUE_TYPE_ARRAY: i32 = 12;
 const FIELD_FUNCTION_VERSION_REQUIREMENT: u32 = 31;
@@ -1202,6 +1205,11 @@ impl MetaAnnotation {
 pub enum MetaValue {
     String(String),
     Annotation(MetaAnnotation),
+    /// An enum entry: its enum class (`kotlin/annotation/AnnotationTarget`) and its name (`CLASS`).
+    Enum {
+        class: String,
+        entry: String,
+    },
     Array(Vec<MetaValue>),
 }
 
@@ -1236,6 +1244,13 @@ fn value_message(strings: &mut StringTable, value: &MetaValue) -> Message {
         MetaValue::Annotation(nested) => {
             message.int32(FIELD_VALUE_TYPE, VALUE_TYPE_ANNOTATION);
             message.message(FIELD_VALUE_ANNOTATION, annotation_message(strings, nested));
+        }
+        // The class is a class name and the entry a name, numbered in that order (fixture `annot15h254c2`:
+        // `d2` has the enum class before the entry).
+        MetaValue::Enum { class, entry } => {
+            message.int32(FIELD_VALUE_TYPE, VALUE_TYPE_ENUM);
+            message.int32(FIELD_VALUE_CLASS_ID, strings.class_name_index(class));
+            message.int32(FIELD_VALUE_ENUM_VALUE_ID, strings.string_index(entry));
         }
         MetaValue::Array(elements) => {
             message.int32(FIELD_VALUE_TYPE, VALUE_TYPE_ARRAY);

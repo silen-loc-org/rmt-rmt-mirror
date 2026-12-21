@@ -1429,15 +1429,36 @@ pub(super) fn anonymous_class<'a>(
     let mut property_fields = Vec::new();
     let mut property_signatures = Vec::new();
     for initialized in &checked.property_initializers {
-        if initialized.delegate.is_some() {
+        // A delegate is lowered as a class's: a `name$delegate` field, read by the getter. A `lazy` one has a `Lazy`
+        // field; a user class's `val` has its own type, and the object's `$$delegatedProperties` lists it. A `var`
+        // of a user class, and `Map` and `Delegates` delegates, are not lowered yet.
+        let delegated = initialized.delegate.is_some();
+        let lazy_delegate = initialized.delegate.as_ref().is_some_and(
+            |delegate| matches!(delegate, Expr::Call { function, .. } if function.name == "lazy"),
+        );
+        let user_delegate = initialized
+            .delegate_accessors
+            .as_ref()
+            .is_some_and(|accessors| !accessors.interface && !accessors.map);
+        if delegated && !lazy_delegate && !(user_delegate && !initialized.symbol.is_var) {
             return Err(format!(
-                "{}: a delegated property of an anonymous object is not lowered yet",
+                "{}: a delegated property of an anonymous object is not lowered yet (only `lazy` and a user class's `val`)",
                 initialized.symbol.name
             ));
         }
+        // The field of the delegate: `Lazy` for `lazy`, else the delegate's own type (`delegate_field_descriptor`).
+        let delegate_field = match initialized.delegate.as_ref() {
+            Some(delegate) if user_delegate => Some(delegate_field_descriptor(
+                &checked.property_initializers,
+                &initialized.symbol.name,
+                delegate,
+            )?),
+            Some(_) => Some(LAZY.to_owned()),
+            None => None,
+        };
         // A property without an initializer is a computed one: it has no field, and its getter is written.
-        // Without a getter it is not written (not lowered).
-        let computed = initialized.initializer.is_none();
+        // Without a getter it is not written (not lowered). A delegated property has its field, the delegate.
+        let computed = initialized.initializer.is_none() && !delegated;
         if computed && initialized.getter.is_none() {
             // Without an initializer and a getter the property has a backing field, which an init block sets
             // (`private var cur: Int` then `init { cur = 4 }`, probe p8). Writing no field there makes the
@@ -1469,7 +1490,18 @@ pub(super) fn anonymous_class<'a>(
                 property.name
             ));
         }
-        if !computed {
+        if let Some(field_descriptor) = &delegate_field {
+            // Derived from kotlinc output (probe `pa1`): `private final kotlin.Lazy v$delegate`, no annotation.
+            property_fields.push(FieldNode {
+                access: op::ACC_PRIVATE | op::ACC_FINAL,
+                name: format!("{}$delegate", property.name),
+                descriptor: field_descriptor.clone(),
+                signature: None,
+                constant: None::<Constant>,
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+            });
+        } else if !computed {
             property_fields.push(FieldNode {
                 access: match (jvm_field, property.is_var) {
                     (true, true) if property.visibility == Visibility::Protected => {
@@ -1523,12 +1555,12 @@ pub(super) fn anonymous_class<'a>(
                 .map_or(0, |declaration| declaration.order),
             has_field: !computed,
             receiver: None,
-            field_name: None,
+            field_name: delegated.then(|| format!("{}$delegate", property.name)),
             explicit_accessor_flags: false,
             setter_flags: 0,
             setter_parameter: None,
             // A written getter is not the default: its flags are that and its visibility (as a named class's).
-            getter_flags: if computed {
+            getter_flags: if computed || delegated {
                 0x40 | (visibility_bits(property.visibility) << 1)
                     | if overriding { OPEN_BITS } else { 0 }
             } else {
@@ -1540,12 +1572,21 @@ pub(super) fn anonymous_class<'a>(
             // An anonymous class's type does not map back to its descriptor, which is written, and so is
             // a descriptor the class id does not map to (`field_descriptor_written`).
             // Kotlin: compiler/fir/fir2ir/jvm-backend/src/org/jetbrains/kotlin/fir/backend/jvm/FirJvmSerializerExtension.kt:requiresPropertySignature
-            field_descriptor: (!computed
-                && (anonymous_class_type(&property.ty)
-                    || field_descriptor_written(&property.ty, &descriptor)))
-            .then(|| descriptor.clone()),
+            field_descriptor: if let Some(field_descriptor) = &delegate_field {
+                Some(field_descriptor.clone())
+            } else {
+                (!computed
+                    && (anonymous_class_type(&property.ty)
+                        || field_descriptor_written(&property.ty, &descriptor)))
+                .then(|| descriptor.clone())
+            },
             // A `val` with a literal initializer sets `HAS_CONSTANT` (as a named class's does, `has_constant_initializer`).
-            flags: (if private {
+            // A delegated property sets `IS_DELEGATED` (`1 << 15`) with its visibility, as a named class's does.
+            flags: (if delegated {
+                512 | (visibility_bits(property.visibility) << 1)
+                    | (1 << 15)
+                    | if overriding { OPEN_BITS } else { 0 }
+            } else if private {
                 // A private `var` sets `IS_VAR` and `HAS_SETTER` too (no setter method is written).
                 514 | if property.is_var {
                     IS_VAR_BIT | HAS_SETTER_BIT
@@ -1592,12 +1633,13 @@ pub(super) fn anonymous_class<'a>(
             flexible: code::flexible_type_ref(&enclosing_scope, &[], &property.ty)?,
             backing_field_annotations: Vec::new(),
             jvm_flags: 0,
-            getter_name: if private {
+            // A private delegated property has its getter (it calls the delegate), which its metadata names.
+            getter_name: if private && !delegated {
                 String::new()
             } else {
                 crate::mangle::getter_name(&property.name, &property.ty)
             },
-            getter_descriptor: if private {
+            getter_descriptor: if private && !delegated {
                 String::new()
             } else {
                 format!("(){metadata_getter_type}")
@@ -1665,6 +1707,23 @@ pub(super) fn anonymous_class<'a>(
         });
         delegate_inits.push((field_name, field_desc, delegate));
     }
+    // A user class's delegate lists its property in `$$delegatedProperties`, the object's first field, built by its
+    // `<clinit>` after the other methods (as a class's, `class/lower.rs`; derived from kotlinc output, probe `pa3`).
+    let user_delegates = !user_delegate_entries(&checked.property_initializers)?.is_empty();
+    if user_delegates {
+        property_fields.insert(
+            0,
+            FieldNode {
+                access: op::ACC_STATIC | op::ACC_FINAL | 0x1000,
+                name: DELEGATED_PROPERTIES.to_owned(),
+                descriptor: DELEGATED_PROPERTIES_DESC.to_owned(),
+                signature: Some("[Lkotlin/reflect/KProperty<Ljava/lang/Object;>;".to_owned()),
+                constant: None,
+                visible_annotations: Vec::new(),
+                invisible_annotations: Vec::new(),
+            },
+        );
+    }
     property_fields.extend(field_nodes);
     let field_nodes = property_fields;
     // A constructor of an object in a public inline function is public (kotlinc writes `public`, as `make$1` of an
@@ -1707,8 +1766,10 @@ pub(super) fn anonymous_class<'a>(
     let mut methods = vec![constructor];
     for initialized in &checked.property_initializers {
         // A `@JvmField` property has no getter or setter method (derived from kotlinc output, probe `q1`).
-        if initialized.symbol.visibility == Visibility::Private
-            || (initialized.initializer.is_none() && initialized.getter.is_none())
+        // A delegated property's getter is written even when it is private (it calls the delegate's `getValue`).
+        let delegated = initialized.delegate.is_some();
+        if (initialized.symbol.visibility == Visibility::Private && !delegated)
+            || (initialized.initializer.is_none() && initialized.getter.is_none() && !delegated)
             || code::is_jvm_field(&initialized.symbol)
         {
             continue;
@@ -1718,7 +1779,7 @@ pub(super) fn anonymous_class<'a>(
         let getter = crate::mangle::getter_name(&property.name, &property.ty);
         let line = property.declaration.map_or(initialized.line, |d| d.line);
         // A computed getter is written from its expression, reading the captured values through the object's fields.
-        let computed = initialized.initializer.is_none();
+        let computed = initialized.initializer.is_none() && !delegated;
         // An override of a generic property returns the wrapper (`override val value: Int` of `MutableEntry<String, Int>`
         // is `getValue()Integer`, with a `getValue()Object` bridge), as a named class's getter does (`getter_type`
         // in `class_fields`). Derived from kotlinc output, probe `ent15u45da`: `MainKt$mk$1.getValue()Integer`.
@@ -1731,24 +1792,71 @@ pub(super) fn anonymous_class<'a>(
         } else {
             generic_getter_descriptor(checked, property, descriptor.clone())
         };
-        let mut method = getter_method(
-            &name,
-            line,
-            property,
-            &getter,
-            &getter_type,
-            if computed {
-                initialized.getter.as_ref()
-            } else {
-                None
-            },
-            None,
-            &initialized.locals,
-            None,
-            Some(&fields),
-            facades,
-        )?;
-        method.invisible_annotations.clear();
+        let mut method = if let Some(accessors) = initialized
+            .delegate_accessors
+            .as_ref()
+            .filter(|_| delegated)
+        {
+            // A user class's delegate: `this.x$delegate.getValue(this, $$delegatedProperties[index])` (as a class's getter).
+            let (get, _) = accessor_descriptors(accessors, &property.name, &descriptor)?;
+            let delegate_field = match initialized.delegate.as_ref() {
+                Some(delegate) => delegate_field_descriptor(
+                    &checked.property_initializers,
+                    &property.name,
+                    delegate,
+                )?,
+                None => return Err(format!("{}: a delegate is missing", property.name)),
+            };
+            delegated_user_getter(
+                &name,
+                line,
+                property,
+                &getter,
+                &descriptor,
+                (&delegate_field, &get),
+                &delegate_read_field(checked, &property.name),
+                user_delegate_index(checked, &property.name),
+                false,
+                None,
+            )
+        } else if delegated {
+            // The platform check of a `lazy` whose initializer's value is a Java call's result (as a class's getter).
+            let platform = initialized
+                .delegate
+                .as_ref()
+                .and_then(lazy_platform_text)
+                .filter(|_| !code::is_nullable(&property.ty));
+            delegated_getter(
+                &name,
+                line,
+                property,
+                &getter,
+                &getter_type,
+                platform.as_deref(),
+                false,
+            )?
+        } else {
+            getter_method(
+                &name,
+                line,
+                property,
+                &getter,
+                &getter_type,
+                if computed {
+                    initialized.getter.as_ref()
+                } else {
+                    None
+                },
+                None,
+                &initialized.locals,
+                None,
+                Some(&fields),
+                facades,
+            )?
+        };
+        if !delegated {
+            method.invisible_annotations.clear();
+        }
         method.signature = generic_property_signature(&property.ty, &enclosing_scope, facades)?
             .map(|signature| format!("(){signature}"));
         methods.push(method);
@@ -2021,6 +2129,12 @@ pub(super) fn anonymous_class<'a>(
             })
             .collect()
     };
+    if user_delegates {
+        methods.push(delegated_refs_initializer(
+            &name,
+            &class_delegated_refs(checked)?,
+        ));
+    }
     Ok(ClassNode {
         version: JAVA_8_MAJOR_VERSION,
         access: op::ACC_PUBLIC | op::ACC_FINAL | op::ACC_SUPER,

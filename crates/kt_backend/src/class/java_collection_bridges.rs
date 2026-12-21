@@ -329,6 +329,9 @@ pub(super) fn anonymous_constructor<'a>(
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
     let mut code = Code::default();
     code.owner = class.to_owned();
+    // The initializers' lambdas are numbered with the object's other lambdas, as its methods' are (derived from
+    // kotlinc output, probe `pa6`: `v_delegate$lambda$0` and `s_delegate$lambda$1` in one anonymous object).
+    code.anonymous_class = true;
     // The initializers' inlined lines are numbered in the object's own file.
     code.file = file;
     let start = code.new_label();
