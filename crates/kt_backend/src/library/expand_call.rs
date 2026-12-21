@@ -1542,8 +1542,25 @@ pub(super) fn expand_call<'a>(
     {
         remapped.entry(slot_of[0]).or_insert(1);
     }
-    let block = if stacked_primitive_let && crate::code::STACKED_LOCAL_LINK.with(|flag| flag.get())
+    // An inline `let` on a callable reference (`::f.let { }`): kotlinc stores the reference in a receiver temporary
+    // (`$this$let`) and then its `it`, cast to `KFunction` (derived from kotlinc output, probes `15u35g2a`, `y14`).
+    // The temporary's slot is a gap, which the body's `it` takes above it and `drop_unused_gaps` drops when nothing
+    // later uses it.
+    let reflect_let_receiver = function.name == "let"
+        && function.flags.inline
+        && matches!(
+            receiver,
+            Some(Expr::CallableReference {
+                target: CallableTarget::Function(_),
+                bound: None,
+                ..
+            })
+        );
+    let block = if (stacked_primitive_let
+        && crate::code::STACKED_LOCAL_LINK.with(|flag| flag.get()))
+        || reflect_let_receiver
     {
+        // A callable reference's `let` has no receiver slot of its own: its gap is kotlinc's `$this$let` temporary.
         0
     } else {
         (local_count(&library.code) + u32::from(wide_let_receiver))
@@ -1644,7 +1661,8 @@ pub(super) fn expand_call<'a>(
         || (chain_from_inline && !primitive_let_receiver)
         || temporary_let_receiver
         || in_place_let_receiver
-        || primitive_run_gap)
+        || primitive_run_gap
+        || reflect_let_receiver)
         && library.inline_only
         && (receiver.is_some() || temporary_let_receiver)
         && !lambda_slots.is_empty()
@@ -3466,6 +3484,9 @@ pub(super) fn expand_call<'a>(
                         && !destructured
                         && !in_try
                         && !hoists_captured
+                        // A callable reference read by `let` is stored through kotlinc's receiver temporary, cast
+                        // to `KFunction`, not read in place (`reflect_let_receiver`, probe `15u35g2a`).
+                        && !reflect_let_receiver
                         // A primitive receiver stored unboxed (`x.let { }` on an `Int`) is the
                         // lambda's parameter as it is.
                         && (!primitive_parameter
@@ -3539,6 +3560,7 @@ pub(super) fn expand_call<'a>(
             }
             code.lambda_discarded = call_discarded;
             code.lambda_also = function.flags.inline && function.name == "also";
+            code.lambda_reflect_receiver = reflect_let_receiver;
             let lambda_insns_start = code.insn_count();
             let lambda_frame_start = frame_start.unwrap_or(reserved_next);
             let marker_key = if marker_end > 0 {
@@ -4326,8 +4348,15 @@ pub(super) fn expand_call<'a>(
                     value_dropped = true;
                     discarded_receiver_load = true;
                 }
-                if discarded_jump || (discarded_return && *opcode == op::ALOAD && has_jumps) {
+                if discarded_jump {
                     code.op(op::NOP);
+                } else if discarded_return && *opcode == op::ALOAD && has_jumps {
+                    // The pure push of a discarded value whose inline body returns non-locally
+                    // (`runCatching { return 3 }`, then `return 4`) is a `nop` that kotlinc's cleanup drops unless
+                    // it is the sole instruction of a line range. Derived from kotlinc output (probe `p1` of row
+                    // 15u22b2, methods `e` and `k`: `aload_0; nop; goto; pop` leaves no `nop`).
+                    // Kotlin: compiler/backend/src/org/jetbrains/kotlin/codegen/optimization/RedundantNopsCleanupMethodTransformer.kt:recordNopsRequiredForDebugger
+                    code.optional_nop();
                 } else if ((op::ILOAD..=op::ALOAD).contains(opcode)
                     && skip_loads.remove(&(*slot as u32)))
                     || unit_result_dropped

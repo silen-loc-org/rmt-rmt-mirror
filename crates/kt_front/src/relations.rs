@@ -232,7 +232,17 @@ impl Session<'_> {
             .collect();
         if self.is_interface_only_intersection(&lower)? {
             let nullable = types.iter().any(|ty| ty.is_marked_nullable());
-            return Ok(Type::simple(kotlin("Any")).with_nullable(nullable));
+            // A join with a flexible branch is flexible too (`Any!`): a non-null sink checks it (`return v` of
+            // `val v = if (c) sb.append("a") else x.toLong()` is `checkNotNull` before `areturn`; derived from
+            // kotlinc output, probe 15u35d2ebab1 `w1`, `w2`).
+            let any = Type::simple(kotlin("Any"));
+            if types.iter().any(|ty| matches!(ty, Type::Flexible(..))) {
+                return Ok(Type::Flexible(
+                    Box::new(any.clone().with_nullable(nullable)),
+                    Box::new(any.with_nullable(true)),
+                ));
+            }
+            return Ok(any.with_nullable(nullable));
         }
         self.common_supertype_at(types, 0)
     }

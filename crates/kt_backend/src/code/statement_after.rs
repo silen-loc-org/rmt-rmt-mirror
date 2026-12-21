@@ -2347,7 +2347,17 @@ pub(super) fn statement_after<'a>(
                         code.types.get(id).and_then(|ty| descriptor(ty).ok())
                     {
                         // An elvis of a supertype declared for the local casts each branch (see `expression_returning`).
-                        expression_returning(code, facades, value, &declared)
+                        // A platform branch of an `if` stored in a non-null declared local is checked (`check_platform_branch`).
+                        code.join_sink_non_null = matches!(
+                            code.types.get(id),
+                            Some(Type::Class {
+                                nullable: false,
+                                ..
+                            })
+                        );
+                        let lowered = expression_returning(code, facades, value, &declared);
+                        code.join_sink_non_null = false;
+                        lowered
                     } else if matches!(value, Expr::GetLocal { .. })
                         && lambda_box_local(code, value).is_some()
                         && code

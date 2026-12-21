@@ -1136,7 +1136,7 @@ pub(super) fn increment_companion<'a>(
             code.insn(Insn::Method(
                 op::INVOKEVIRTUAL,
                 companion.to_owned(),
-                module_accessor(symbol, setter_name(&name), facades),
+                module_setter_accessor(symbol, setter_name(&name), facades),
                 format!("({descriptor})V"),
                 false,
             ));

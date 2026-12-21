@@ -1259,7 +1259,7 @@ pub(super) fn property_getter<'a>(
             }
         }
         _ => {
-            code.line(property.line);
+            code.line(code::default_getter_line(&property.symbol, property.line));
             code.insn(Insn::Field(
                 op::GETSTATIC,
                 facade.to_owned(),

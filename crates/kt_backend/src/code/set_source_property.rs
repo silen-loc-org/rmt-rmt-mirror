@@ -1971,7 +1971,7 @@ pub(super) fn set_source_property<'a>(
                 op::INVOKEVIRTUAL
             },
             owner_name,
-            setter_name(&symbol.name),
+            module_setter_accessor(symbol, setter_name(&symbol.name), facades),
             format!("({descriptor})V"),
             false,
         ));
@@ -2179,7 +2179,7 @@ pub(super) fn set_source_property<'a>(
     // An `internal` property of a source class has its setter mangled with the module name, as its getter is
     // (`code.rs`, the getter call; derived from kotlinc output, probe `b1`: `Outer$Companion.setQ$main`).
     let mut setter = setter_name(&symbol.name);
-    if matches!(symbol.origin, Origin::Source { .. }) && module_mangled(symbol) {
+    if matches!(symbol.origin, Origin::Source { .. }) && setter_module_mangled(symbol) {
         setter = format!("{setter}${}", facades.module_suffix());
     }
     code.insn(Insn::Method(

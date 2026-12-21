@@ -6169,7 +6169,10 @@ pub(super) fn expression_inner<'a>(
                                     }
                             ) =>
                         {
-                            expression_returning(code, facades, value, wanted)?
+                            code.join_sink_non_null = code.returns_non_null && !code.is_lambda && code.frames.is_empty();
+                            let lowered = expression_returning(code, facades, value, wanted);
+                            code.join_sink_non_null = false;
+                            lowered?
                         }
                         // A platform wrapper returned for a nullable wrapper (`fun f(s: String): Int? = Integer.getInteger(s)`) is
                         // returned as it is: kotlinc has no check and no unboxing (derived from kotlinc output, probe
@@ -6307,6 +6310,15 @@ pub(super) fn expression_inner<'a>(
                         && descriptor.starts_with('L')
                     {
                         check_platform_slot(code);
+                    }
+                    // A platform join returned for a non-null type is checked as a local is (`check_join_value`).
+                    if code.returns_non_null
+                        && !code.is_lambda
+                        && code.frames.is_empty()
+                        && is_platform_join(value)
+                        && descriptor.starts_with('L')
+                    {
+                        check_join_value(code);
                     }
                     // An erased generic call's value (`lens(v, t)` of `<R : OUT>`) is cast to the
                     // function's result, as the call's value is coerced (derived from kotlinc output).

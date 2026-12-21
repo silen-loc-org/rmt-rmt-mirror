@@ -434,7 +434,15 @@ pub(super) fn property_static_bridges<'a>(
         .map(|signature| format!("(){signature}"));
     let mut methods = vec![getter_node];
     if property.is_var {
-        let setter = format!("{}{suffix}", crate::code::setter_name(&property.name));
+        let setter_suffix = if code::setter_module_mangled(property) {
+            format!("${}", facades.module_suffix())
+        } else {
+            String::new()
+        };
+        let setter = format!(
+            "{}{setter_suffix}",
+            crate::code::setter_name(&property.name)
+        );
         let mut code = Code::default();
         let start = code.new_label();
         code.mark(start);
@@ -2086,7 +2094,7 @@ pub(super) fn companion_class<'a>(
                                     &name,
                                     &outer,
                                     property,
-                                    line,
+                                    code::default_setter_line(property, line),
                                     &descriptor,
                                     facades,
                                 );
@@ -2224,7 +2232,7 @@ pub(super) fn companion_class<'a>(
                         && !code::private_setter(property)
                     {
                         // An internal `var`'s setter carries the module suffix (`setQ$main`).
-                        if code::module_mangled(property) {
+                        if code::setter_module_mangled(property) {
                             format!(
                                 "{}${}",
                                 code::setter_name(&property.name),

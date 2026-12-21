@@ -613,7 +613,7 @@ pub(super) fn companion_setter<'a>(
     let end = code.new_label();
     code.mark(end);
     let mut setter = crate::code::setter_name(&property.name);
-    if code::module_mangled(property) {
+    if code::setter_module_mangled(property) {
         setter = format!("{setter}${}", facades.module_suffix());
     }
     MethodNode {

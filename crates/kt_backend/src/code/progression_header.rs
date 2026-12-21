@@ -157,10 +157,10 @@ pub fn setter_flags(property: &kt_front::symbols::PropertySymbol<'_>) -> i32 {
         0
     };
     if has_custom_setter(property) {
-        let visibility = setter_visibility(property).unwrap_or(property.visibility);
+        let visibility = explicit_setter_visibility(property).unwrap_or(property.visibility);
         return 0x40 | modality | (crate::class::visibility_bits(visibility) << 1);
     }
-    match setter_visibility(property) {
+    match explicit_setter_visibility(property) {
         Some(visibility) if visibility != property.visibility => {
             0x40 | modality | (crate::class::visibility_bits(visibility) << 1)
         }
@@ -179,7 +179,7 @@ pub fn setter_parameter_name(property: &kt_front::symbols::PropertySymbol<'_>) -
             .map_or_else(|| "value".to_owned(), |parameter| parameter.name.clone());
         return Some(name);
     }
-    setter_visibility(property)
+    explicit_setter_visibility(property)
         .filter(|visibility| *visibility != property.visibility)
         .map(|_| "value".to_owned())
 }

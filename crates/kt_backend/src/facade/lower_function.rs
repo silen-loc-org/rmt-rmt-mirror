@@ -1400,8 +1400,10 @@ pub fn lower_function<'a>(
                     std::ptr::from_ref::<kt_front::fir::Expr<'_>>(expression) as usize;
                 code.returned_expansion =
                     matches!(expression, Expr::Call { function, .. } if function.flags.inline);
+                code.join_sink_non_null = !code::is_nullable(&symbol.return_type);
                 let lowered =
                     code::expression_returning(&mut code, facades, expression, return_descriptor);
+                code.join_sink_non_null = false;
                 code.returned_expansion = false;
                 code.return_value_at = 0;
                 code.boxed_store = false;
@@ -1445,6 +1447,16 @@ pub fn lower_function<'a>(
             // A platform value checked at the return has no closing line after its check, as
             // kotlinc writes it (`Throwable.asString` of `BiDiMappingKt`).
             let mut platform_checked = false;
+            // A platform join (an `if` or `when` of platform branches) given to a non-null return is checked as a local
+            // is (`check_join_value`).
+            if pushed.starts_with('L')
+                && return_descriptor.starts_with('L')
+                && !checked_before_cast
+                && !code::is_nullable(&symbol.return_type)
+                && code::is_platform_join(expression)
+            {
+                code::check_join_value(&mut code);
+            }
             // A body that never returns (`= error(..)`) ends with its `athrow`: no return follows.
             if code::is_nothing(&expression.ty()) || checked_before_cast {
             } else if return_descriptor != "V"

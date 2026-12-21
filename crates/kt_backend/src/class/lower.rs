@@ -302,9 +302,12 @@ pub fn class<'a>(
             .property_initializers
             .iter()
             .any(|initialized| initialized.symbol.name == property.name);
-        let custom_getter = property
-            .declaration
-            .is_some_and(|declaration| declaration.getter.is_some());
+        let custom_getter = property.declaration.is_some_and(|declaration| {
+            declaration
+                .getter
+                .as_ref()
+                .is_some_and(|getter| getter.body.is_some())
+        });
         let getter_expression = checked.property_initializers.iter().any(|initialized| {
             initialized.symbol.name == property.name && initialized.getter.is_some()
         });
@@ -499,7 +502,7 @@ pub fn class<'a>(
         } else {
             crate::mangle::getter_name(&property.name, &property.ty)
         };
-        let setter_mangled = if mangled {
+        let setter_mangled = if code::setter_module_mangled(property) {
             format!(
                 "{}${}",
                 crate::code::setter_name(&property.name),
@@ -545,9 +548,7 @@ pub fn class<'a>(
                 code::setter_parameter_name(property)
             },
             // A written getter is not the default: its flags are that and its visibility.
-            getter_flags: if property.declaration.is_some_and(|d| d.getter.is_some())
-                || delegate.is_some()
-            {
+            getter_flags: if code::has_custom_getter(property) || delegate.is_some() {
                 0x40 | (visibility_bits(property.visibility) << 1)
                     | if overriding { OPEN_BITS } else { 0 }
             } else if code::is_jvm_field(property) {
@@ -1126,7 +1127,7 @@ pub fn class<'a>(
         } else {
             getter_method(
                 &name,
-                line,
+                code::default_getter_line(property, line),
                 property,
                 getter,
                 descriptor,

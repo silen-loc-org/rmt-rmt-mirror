@@ -525,6 +525,8 @@ pub(super) fn if_value<'a>(
     result: &str,
     if_ty: &Type,
 ) -> Result<String, String> {
+    // The sink flag belongs to this `if` only (`join_sink_non_null`).
+    let sink_non_null = std::mem::take(&mut code.join_sink_non_null);
     let else_label = code.new_label();
     jump(code, facades, condition, else_label, false)?;
     if !matches!(then, Expr::Block { .. }) {
@@ -552,6 +554,7 @@ pub(super) fn if_value<'a>(
     let pushed = nothing_branch_pushes_nothing(then, pushed?);
     let pushed = box_branch(code, pushed, result, &then.ty(), if_ty);
     check_branch(&pushed, result)?;
+    check_platform_branch(code, facades, then, &pushed, result, sink_non_null);
     cast_generic_branch(code, facades, then, &pushed, result);
     let end = code.new_label();
     // An inline expansion that ends the `then` branch leaves kotlinc's last line unknown
@@ -620,6 +623,7 @@ pub(super) fn if_value<'a>(
     let pushed = nothing_branch_pushes_nothing(otherwise, pushed?);
     let pushed = box_branch(code, pushed, result, &otherwise.ty(), if_ty);
     check_branch(&pushed, result)?;
+    check_platform_branch(code, facades, otherwise, &pushed, result, sink_non_null);
     cast_generic_branch(code, facades, otherwise, &pushed, result);
     // The line a source expansion writes again after itself is kotlinc's next mark, after the join:
     // it stays when the `else` is dead code (a folded constant condition).
@@ -647,6 +651,38 @@ pub(super) fn is_source_expansion(facades: &Module<'_>, value: &Expr<'_>) -> boo
         && !function.params.iter().any(|parameter| {
             crate::lambda::is_function_type(&parameter.ty) && !parameter.noinline
         }))
+}
+
+/// A platform branch of an `if` or `when` value (`sb.append("a")`, `StringBuilder!`) that is cast to a declared
+/// supertype is checked under its call's text before the cast: `dup; ldc "append(...)";
+/// checkNotNullExpressionValue; checkcast Serializable` (derived from kotlinc output, probe 15u35d2ebab1 `r1`:
+/// `val v: java.io.Serializable = if (c) sb.append("a") else x.toLong()`). The `Object` join keeps no check.
+pub(super) fn check_platform_branch(
+    code: &mut Code<'_>,
+    facades: &Module<'_>,
+    branch: &Expr<'_>,
+    pushed: &str,
+    wanted: &str,
+    non_null_sink: bool,
+) {
+    if non_null_sink
+        && wanted.starts_with('L')
+        && wanted != OBJECT_DESCRIPTOR
+        && pushed.starts_with('L')
+        && pushed != wanted
+        && matches!(branch.ty(), Type::Flexible(..))
+        && let Some(text) = platform_text_in(facades, branch)
+    {
+        code.op(op::DUP);
+        code.insn(Insn::Ldc(Constant::String(text)));
+        code.insn(Insn::Method(
+            op::INVOKESTATIC,
+            "kotlin/jvm/internal/Intrinsics".to_owned(),
+            "checkNotNullExpressionValue".to_owned(),
+            "(Ljava/lang/Object;Ljava/lang/String;)V".to_owned(),
+            false,
+        ));
+    }
 }
 
 /// A branch of an `if` value whose stack type differs from the `if`'s non-`Object` result class

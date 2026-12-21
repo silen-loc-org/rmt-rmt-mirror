@@ -943,6 +943,8 @@ pub(super) fn inline_lambda_body<'a>(
     // The initializer's own `Unit` inline call is this lambda's expansion when it is the first one lowered
     // (`stored_unit_call`, read here so that the body's lambdas do not take it).
     let stored_unit = std::mem::take(&mut code.stored_unit_call);
+    // An inline `let` on a callable reference: its parameter is cast to `KFunction` when stored (`lambda_reflect_receiver`).
+    let reflect_receiver = std::mem::take(&mut code.lambda_reflect_receiver);
     let platform_selector = std::mem::take(&mut code.platform_selector);
     let platform_entry = std::mem::take(&mut code.platform_entry_selector);
     let (parameters, return_type) = lambda::function_types(&lambda.ty)?;
@@ -1263,6 +1265,13 @@ pub(super) fn inline_lambda_body<'a>(
                 // is cast to the class and unboxed null-safely: `checkcast Word; dup; ifnull; unbox-impl; goto; pop;
                 // aconst_null` (derived from kotlinc output, probe `n2`, `listOf<Word?>(..).map { it }`).
                 crate::class::nullable_unbox(code, &id.internal_name(), descriptor);
+            } else if reflect_receiver && index == 0 && !known && descriptor == OBJECT {
+                // The reference's value is cast to its declared `KFunction` before the store (derived from kotlinc
+                // output, `::makeAdder.let { }`: `getstatic; checkcast KFunction; astore`, probe `15u35g2a`).
+                code.insn(Insn::Type(
+                    op::CHECKCAST,
+                    "kotlin/reflect/KFunction".to_owned(),
+                ));
             } else if descriptor != OBJECT && !known {
                 // An array is cast by its descriptor, a class by its name.
                 let class = if descriptor.starts_with('[') {

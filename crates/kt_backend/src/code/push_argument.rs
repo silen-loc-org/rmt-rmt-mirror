@@ -148,6 +148,29 @@ pub fn setter_visibility(
     }
 }
 
+/// The visibility of a `var`'s setter as written: any explicit modifier (`public set`, `internal set`, `protected set`,
+/// `private set`), None for a setter without one. Derived from kotlinc output (probes `intset15r19i1`: `internal set`
+/// on a public `var` is `setX$main` with `value` and setter flags `0x40`).
+pub fn explicit_setter_visibility(
+    property: &kt_front::symbols::PropertySymbol<'_>,
+) -> Option<kt_front::symbols::Visibility> {
+    if !property.is_var {
+        return None;
+    }
+    let modifiers = &property.declaration?.setter.as_ref()?.modifiers;
+    if modifiers.has("private") {
+        Some(kt_front::symbols::Visibility::Private)
+    } else if modifiers.has("protected") {
+        Some(kt_front::symbols::Visibility::Protected)
+    } else if modifiers.has("internal") {
+        Some(kt_front::symbols::Visibility::Internal)
+    } else if modifiers.has("public") {
+        Some(kt_front::symbols::Visibility::Public)
+    } else {
+        None
+    }
+}
+
 /// The line of a default setter (no body) that is written with a visibility modifier other than `private`
 /// (`public set`, `internal set`, `protected set`): kotlinc maps its store to the setter's own line, not the
 /// property's. A setter without a modifier, or a `private` one (no method), keeps `line`. Derived from kotlinc
@@ -168,6 +191,26 @@ pub fn default_setter_line(property: &kt_front::symbols::PropertySymbol<'_>, lin
                     .any(|keyword| setter.modifiers.has(keyword)) =>
         {
             setter.line
+        }
+        _ => line,
+    }
+}
+
+/// The line of a default getter (no body) written with its own `public`, `internal` or `protected` modifier, which
+/// is the property's visibility: kotlinc puts it on the getter's line (`protected get` on line 3 gives `line 3: 0` in
+/// `getX`; derived from kotlinc output, fixture `getvis15r19i2`). Its flags are the default's: no getter flags.
+pub fn default_getter_line(property: &kt_front::symbols::PropertySymbol<'_>, line: u32) -> u32 {
+    match property
+        .declaration
+        .and_then(|declaration| declaration.getter.as_ref())
+    {
+        Some(getter)
+            if getter.body.is_none()
+                && ["public", "internal", "protected"]
+                    .iter()
+                    .any(|keyword| getter.modifiers.has(keyword)) =>
+        {
+            getter.line
         }
         _ => line,
     }
@@ -206,6 +249,16 @@ pub fn module_mangled(property: &kt_front::symbols::PropertySymbol<'_>) -> bool 
         && !property_published_api(property)
 }
 
+/// Whether a property's setter carries the module name: the setter's own visibility decides, so `internal set` on a
+/// public `var` is mangled (`setX$main`), and the getter of that property is not (`getX`). A setter without a modifier
+/// takes the property's visibility. Derived from kotlinc output, fixture `intset15r19i1`. `@PublishedApi` as in
+/// `module_mangled`.
+pub fn setter_module_mangled(property: &kt_front::symbols::PropertySymbol<'_>) -> bool {
+    explicit_setter_visibility(property).unwrap_or(property.visibility)
+        == kt_front::symbols::Visibility::Internal
+        && !property_published_api(property)
+}
+
 /// The name of a property's accessor as a call of a source class names it: an `internal` one carries the module
 /// name (`getQ$main`), as the accessors of the companion do (derived from kotlinc output, probe `b1`).
 pub fn module_accessor(
@@ -217,6 +270,20 @@ pub fn module_accessor(
         format!("{accessor}${}", facades.module_suffix())
     } else {
         accessor
+    }
+}
+
+/// The setter's name as a call of a source class names it (`module_accessor` for the setter, see
+/// `setter_module_mangled`).
+pub fn module_setter_accessor(
+    symbol: &kt_front::symbols::PropertySymbol<'_>,
+    setter: String,
+    facades: &Module<'_>,
+) -> String {
+    if matches!(symbol.origin, Origin::Source { .. }) && setter_module_mangled(symbol) {
+        format!("{setter}${}", facades.module_suffix())
+    } else {
+        setter
     }
 }
 
@@ -1132,6 +1199,31 @@ pub(super) fn check_platform_slot(code: &mut Code<'_>) {
         false,
     ));
     code.insn(Insn::Var(op::ALOAD, slot));
+}
+
+/// Checks a platform join value (an `if` or `when` whose branches include a platform value, typed `Any!`) on
+/// the stack, given to a non-null sink: it is held in a temporary, checked with `Intrinsics.checkNotNull`, and
+/// loaded again (`return when { c -> sb.append("a"); else -> x }` as `Any` is `astore_3; aload_3; checkNotNull;
+/// aload_3; areturn`; derived from kotlinc output, probes 15u35d2ebab1 `q4`, `q5`, `d`).
+// Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/TypeOperatorLowering.kt:IMPLICIT_NOTNULL
+pub(crate) fn check_join_value(code: &mut Code<'_>) {
+    let slot = code.temporary(OBJECT_DESCRIPTOR);
+    code.insn(Insn::Var(op::ASTORE, i32::from(slot)));
+    code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        "kotlin/jvm/internal/Intrinsics".to_owned(),
+        "checkNotNull".to_owned(),
+        "(Ljava/lang/Object;)V".to_owned(),
+        false,
+    ));
+    code.insn(Insn::Var(op::ALOAD, i32::from(slot)));
+}
+
+/// Whether a value is a join of `if` or `when` branches typed as a platform type, which a non-null sink checks
+/// (`check_join_value`).
+pub(crate) fn is_platform_join(value: &Expr<'_>) -> bool {
+    matches!(value, Expr::If { .. } | Expr::When { .. }) && matches!(value.ty(), Type::Flexible(..))
 }
 
 /// A call of a Java class's `toString()`: a non-null `String`, as it overrides `Any.toString()`, which

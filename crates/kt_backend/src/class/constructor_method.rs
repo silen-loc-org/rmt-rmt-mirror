@@ -982,7 +982,7 @@ pub(super) fn custom_setter_method<'a>(
     let end = code.new_label();
     code.mark(end);
     let mut name = crate::code::setter_name(&property.name);
-    if code::module_mangled(property) {
+    if code::setter_module_mangled(property) {
         name = format!("{name}${}", facades.module_suffix());
     }
     let access = if code::private_setter(property) || property.visibility == Visibility::Private {
@@ -1067,7 +1067,7 @@ pub(super) fn setter_method(
     let end = code.new_label();
     code.mark(end);
     let mut setter = crate::code::setter_name(&property.name);
-    if code::module_mangled(property) {
+    if code::setter_module_mangled(property) {
         setter = format!("{setter}${}", facades.module_suffix());
     }
     MethodNode {

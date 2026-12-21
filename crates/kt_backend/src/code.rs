@@ -230,6 +230,10 @@ pub struct Code<'a> {
     pub(crate) returns_result: bool,
     /// Whether the lambda being lowered has a non-null class result.
     pub(crate) lambda_returns_non_null: bool,
+    /// Set just before an `if` is lowered into a non-null sink (a `return` of a non-null class type, a local declared
+    /// as one, an expression body of one): its platform branches are checked (`check_platform_branch`). Taken by the
+    /// `if` it is set for, so the `if`s inside its branches see no flag.
+    pub(crate) join_sink_non_null: bool,
     /// The file that the method is in, and the inline function being expanded (empty outside of one),
     /// with the first line of its body and the first virtual line that the body's lines map to.
     pub file: usize,
@@ -727,6 +731,10 @@ pub struct Code<'a> {
     /// Whether the inlined lambda being expanded is the block of an inline `also`, whose value is discarded by the
     /// `also` itself (its last `x++` is a discarded tail, row 15u48baab). Taken by `inline_lambda`.
     pub(crate) lambda_also: bool,
+    /// Whether the inlined lambda being expanded is the block of an inline `let` on a callable reference
+    /// (`::f.let { }`): its parameter `it` is `KFunction`, and the reference's value is cast to it before the store.
+    /// Taken by `inline_lambda_body` (row 15u35g2a).
+    pub(crate) lambda_reflect_receiver: bool,
     /// Set when an inlined lambda's value is a `Unit` loaded after a loop, which the caller checks: the value is
     /// discarded by a `pop` only (`buildString { for .. }`), not used (`run { for .. }`, not measured).
     pub(crate) loop_tail_unit: bool,
