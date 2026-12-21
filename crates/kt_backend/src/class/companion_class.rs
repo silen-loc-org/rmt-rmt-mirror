@@ -907,11 +907,15 @@ pub(super) fn companion_statics<'a>(
             });
             continue;
         }
-        let Some(initializer) = &initialized.initializer else {
+        // A `var` of a companion without an initializer is assigned in an `init` block (`var n: Num; init { n = Num(3) }`):
+        // its field is that of an initialized `var` (below, with the same access and nullability annotation), and the
+        // assignment stores it in the outer class's static initializer. Derived from kotlinc output (probes `pub`, `priv`,
+        // `intpub`, row 15r44a5i1b): `private static Num n` with `@NotNull`, `new Num; ...; putstatic n` in `<clinit>`.
+        if initialized.initializer.is_none() && !property.is_var {
             return Err(format!(
                 "companion {companion_name}: a property without an initializer is not lowered yet"
             ));
-        };
+        }
         let descriptor = code::descriptor(&property.ty)?;
         let jvm_field = code::is_jvm_field(property);
         let mut invisible = Vec::new();
@@ -932,6 +936,9 @@ pub(super) fn companion_statics<'a>(
             visible_annotations: Vec::new(),
             invisible_annotations: invisible.clone(),
         });
+        let Some(initializer) = &initialized.initializer else {
+            continue;
+        };
         // A property whose initializer is the JVM default of its type (`0`, `false`, `null`) is not
         // stored: the field already holds it (as `initialize_properties` does for the outer class).
         if matches!(initializer, Expr::Const { value, .. } if is_default_store(value, &property.ty))

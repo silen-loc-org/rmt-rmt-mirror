@@ -1814,7 +1814,16 @@ pub fn lower_function<'a>(
         meta_annotations.push(deprecation.meta.clone());
     }
     let any_override = if symbol.flags.is_override {
-        any_member_flags(&symbol.name, &descriptor)
+        let flags = any_member_flags(&symbol.name, &descriptor);
+        // A `getValue` is must-use only as an override of a library member, which `library_return_status` reads. An
+        // override of a source interface's `getValue` keeps its `operator` and has no must-use bit (derived from kotlinc
+        // output, probe `popr3`: `override operator fun getValue(Any?, KProperty<*>): Int` of `interface I` is `0x116`).
+        const MUST_USE_BIT: i32 = 1 << 16;
+        if symbol.name == "getValue" && fields.library_return_status == 0 {
+            flags & !MUST_USE_BIT
+        } else {
+            flags
+        }
     } else {
         0
     };

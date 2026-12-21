@@ -1391,9 +1391,11 @@ pub(super) fn increment_companion<'a>(
     Ok(descriptor)
 }
 
-/// `++`/`--` of a `lateinit` companion `var` of a class type whose own `inc` or `dec` member returns the class (row
-/// 15r44a5i1): the companion's accessors read and store the value, and the member is called on it
-/// (`increment_companion` with the user member). Returns `None` for other targets. Derived from kotlinc output, probe `i1`.
+/// `++`/`--` of a `lateinit` companion `var`, or of a companion `var` without an initializer that an `init` block
+/// assigns (row 15r44a5i1b), of a class type whose own `inc` or `dec` member returns the class (row 15r44a5i1): the
+/// companion's accessors read and store the value, and the member is called on it (`increment_companion` with the user
+/// member). Returns `None` for other targets. Derived from kotlinc output, probes `i1` (`lateinit`) and `privinc`,
+/// `pubinc` (init-assigned: the same shape, and no null check, since the field is not `lateinit`).
 pub(super) fn increment_lateinit_companion<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -1413,7 +1415,14 @@ pub(super) fn increment_lateinit_companion<'a>(
     else {
         return None;
     };
-    if !symbol.is_lateinit || !symbol.is_var || !matches!(symbol.origin, Origin::Source { .. }) {
+    // A companion `var` with no initializer and no accessors of its own: an `init` block assigns it.
+    let init_assigned = symbol.declaration.is_some_and(|d| {
+        d.initializer.is_none() && d.delegate.is_none() && d.getter.is_none() && d.setter.is_none()
+    });
+    if !(symbol.is_lateinit || init_assigned)
+        || !symbol.is_var
+        || !matches!(symbol.origin, Origin::Source { .. })
+    {
         return None;
     }
     let Owner::Class(owner) = &symbol.owner else {

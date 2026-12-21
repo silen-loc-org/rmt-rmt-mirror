@@ -1015,9 +1015,11 @@ pub(super) fn increment_branch(expr: &Expr<'_>) -> bool {
     match expr {
         Expr::Block { statements, .. } => matches!(
             statements.last(),
-            Some(Statement::Expr(Expr::IncDec { .. }))
+            Some(Statement::Expr(
+                Expr::IncDec { .. } | Expr::SafeIncDec { .. }
+            ))
         ),
-        other => matches!(other, Expr::IncDec { .. }),
+        other => matches!(other, Expr::IncDec { .. } | Expr::SafeIncDec { .. }),
     }
 }
 
@@ -1428,11 +1430,12 @@ pub(super) fn branch<'a>(
             code.call_discarded = true;
             // A postfix increment that is the whole branch (`while (i < n) i++`) is a statement: its value is
             // not loaded (as `statement` does for an increment statement).
-            code.statement_increment = matches!(other, Expr::IncDec { .. })
-                && !kept_value
-                && !code
-                    .value_popped_bodies
-                    .contains(&(std::ptr::from_ref(other) as usize));
+            code.statement_increment =
+                matches!(other, Expr::IncDec { .. } | Expr::SafeIncDec { .. })
+                    && !kept_value
+                    && !code
+                        .value_popped_bodies
+                        .contains(&(std::ptr::from_ref(other) as usize));
             let pushed = expression(code, facades, other);
             code.statement_increment = false;
             code.call_discarded = false;

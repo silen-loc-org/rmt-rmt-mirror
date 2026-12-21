@@ -489,7 +489,7 @@ impl<'l> Captures<'l> {
                     .collect();
                 self.nested.push(included);
             }
-            Expr::IncDec { target, .. } => self.expr(target),
+            Expr::IncDec { target, .. } | Expr::SafeIncDec { target, .. } => self.expr(target),
         }
     }
 
@@ -911,6 +911,7 @@ impl SharedWrites<'_> {
                 }
                 self.expr(target);
             }
+            Expr::SafeIncDec { target, .. } => self.expr(target),
         }
     }
 

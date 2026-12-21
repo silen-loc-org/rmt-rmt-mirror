@@ -570,6 +570,9 @@ pub struct DelegateAccessors<'a> {
     /// A `ReadWriteProperty` of `Delegates.observable` or `vetoable`: its `getValue` and `setValue`
     /// are interface calls with the erased `Any?` value (row 15r44a1a2).
     pub interface: bool,
+    /// A user interface's delegate (`val st: Rule = Store(); var top: Int by st`): its `getValue` and `setValue`
+    /// are `invokeinterface` calls on the interface, not `invokevirtual` (row 15r44a1a7a2a). A top-level property only.
+    pub owner_interface: bool,
 }
 
 /// A top-level property after checking: its symbol, its line and its initializer, which the file
@@ -3036,11 +3039,13 @@ impl<'s, 'a> Checker<'s, 'a> {
             self.assign_property_numbers(symbol, &mut checked, true);
             let delegate_type = checked.ty();
             let inline_delegate = is_delegates_inline(&checked);
+            let top_level = matches!(symbol.owner, Owner::Package { .. });
             let (value, accessors) = self.member_delegate(
                 &delegate_type,
                 symbol.is_var,
                 declaration.line,
                 inline_delegate,
+                top_level,
             )?;
             if !declared {
                 ty = value;
@@ -3321,6 +3326,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         is_var: bool,
         line: u32,
         inline_delegate: bool,
+        top_level: bool,
     ) -> Result<(Type, Option<DelegateAccessors<'a>>), String> {
         if delegate
             .class_id()
@@ -3362,6 +3368,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     set: None,
                     map: true,
                     interface: false,
+                    owner_interface: false,
                 }),
             ));
         }
@@ -3382,6 +3389,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                     set: None,
                     map: false,
                     interface: true,
+                    owner_interface: false,
                 }),
             ));
         }
@@ -3392,6 +3400,11 @@ impl<'s, 'a> Checker<'s, 'a> {
             self.session.class(&id)?,
             Some(class) if class.kind != ClassKind::Interface
         );
+        // A user interface's delegate (`val st: Rule = Store(); var top: Int by st`) of a top-level property is called
+        // through `invokeinterface`, as kotlinc does (derived from kotlinc output, probes `pif`, `pifval`, `pctor`,
+        // `pfun`: `Rule.getValue` and `Rule.setValue` are `invokeinterface` on the field or property read). A class
+        // member's is not lowered yet, and a `kotlin.properties` interface is row 15r44a1a2.
+        let user_interface = !is_class && top_level && id.package != "kotlin.properties";
         let refuse = if !is_class && id.package == "kotlin.properties" {
             "a property delegate that is a `kotlin.properties` interface (`Delegates.observable`, `vetoable`) is not lowered yet (row 15r44a1a2)"
         } else {
@@ -3409,12 +3422,13 @@ impl<'s, 'a> Checker<'s, 'a> {
                             && matches!(&function.owner, Owner::Class(owner) if *owner == id)
                     }))
             };
-        let get = if is_class {
+        let found = is_class || user_interface;
+        let get = if found {
             operator("getValue", 2)?
         } else {
             None
         };
-        let set = if is_class && is_var {
+        let set = if found && is_var {
             operator("setValue", 3)?
         } else {
             None
@@ -3434,6 +3448,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                         set,
                         map: false,
                         interface: false,
+                        owner_interface: user_interface,
                     }),
                 ))
             }

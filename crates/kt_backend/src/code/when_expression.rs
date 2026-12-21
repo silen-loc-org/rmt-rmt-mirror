@@ -947,7 +947,7 @@ fn when_fallback<'a>(
     match else_index {
         Some(index) => {
             if !matches!(branches[index].body, Expr::Block { .. }) {
-                code.line(branches[index].line);
+                else_entry_line(code, branches, index);
             }
             code.branch_last = true;
             when_branch(code, facades, &branches[index].body, result)?;
@@ -1672,6 +1672,30 @@ pub(super) fn string_switch_variable(
 /// 2 -> println(..) else -> println(..) }` on one line has an entry per entry; `val v = when (x) { 1 -> 5 else -> 6 }`
 /// has none for the `else`). The first entry of the `when` has none: its line is the `when`'s own (probe `q.kt`, `a`:
 /// `line 2: 0`, then `36` and `48`, not `24`). Fixtures `wholine15u41k1bbd`.
+/// The line entry of an `else` branch that is not a block. A `Unit` branch before it writes no code, so an `else` on
+/// the last entry's line gets none (derived from kotlinc output, probes `s1`, `v1`: `when (n) { 1 -> Unit; else ->
+/// println(n) }` on one line has no entry at the `else`).
+pub(super) fn after_unit_on_last_line(
+    code: &Code<'_>,
+    branches: &[kt_front::fir::WhenBranch<'_>],
+    index: usize,
+) -> bool {
+    index > 0
+        && super::jump::is_unit_value_branch(&branches[index - 1].body)
+        && code.last_line() == Some(branches[index].line)
+}
+
+/// The line entry of an `else` branch that is not a block (see `after_unit_on_last_line`).
+pub(super) fn else_entry_line(
+    code: &mut Code<'_>,
+    branches: &[kt_front::fir::WhenBranch<'_>],
+    index: usize,
+) {
+    if !after_unit_on_last_line(code, branches, index) {
+        code.line(branches[index].line);
+    }
+}
+
 pub(super) fn when_entry_line<'a>(
     code: &mut Code<'a>,
     result: Option<&str>,
@@ -1738,6 +1762,7 @@ pub(super) fn int_when<'a>(
     // A subject left on the stack (`slot` is `u16::MAX`) is not loaded.
     let stacked = slot == u16::MAX;
     if cases.len() > 1 {
+        code.switch_lowered += 1;
         if !stacked {
             code.load("I", slot);
         }
@@ -1818,7 +1843,9 @@ pub(super) fn int_when<'a>(
                     code.insn(Insn::Jump(op::GOTO, end));
                 }
                 code.mark(else_label);
-                if !matches!(branches[else_at].body, Expr::Block { .. }) {
+                if !matches!(branches[else_at].body, Expr::Block { .. })
+                    && !after_unit_on_last_line(code, branches, else_at)
+                {
                     when_entry_line(code, result, &branches[else_at], else_at > 0);
                 }
                 code.branch_last = true;
@@ -1918,6 +1945,7 @@ pub(super) fn string_when<'a>(
     cases: &[(String, usize)],
     result: Option<&str>,
 ) -> Result<(), String> {
+    code.switch_lowered += 1;
     const STRING: &str = "Ljava/lang/String;";
     if local {
         code.load(STRING, slot);
@@ -2203,7 +2231,7 @@ pub(super) fn instance_when<'a>(
     match else_index {
         Some(index) => {
             if !matches!(branches[index].body, Expr::Block { .. }) {
-                code.line(branches[index].line);
+                else_entry_line(code, branches, index);
             }
             // The `else` branch of a `when` statement that is `Unit` (`else -> Unit`) writes a `nop` where the branch is;
             // the jumps to the end go past it (derived from kotlinc output, probe p1 and sweep e05: `ifeq 22; ...; goto 23;

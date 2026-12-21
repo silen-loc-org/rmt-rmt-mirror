@@ -1850,6 +1850,14 @@ impl<'s, 'a> Checker<'s, 'a> {
         line: u32,
     ) -> Result<Expr<'a>, String> {
         let target = self.expr(operand, None)?;
+        if let Some(safe) = self.safe_increment(&target, operator, prefix, line)? {
+            return Ok(safe);
+        }
+        if let Expr::GetProperty { safe: true, .. } = &target {
+            return Err(format!(
+                "line {line}: increment through a safe call `c?.p++` of this receiver or property type is not lowered yet (kotlinc accepts it for an Int or Long var; a receiver known not to be null is row 15r44a2a1, row 15r44a2a)"
+            ));
+        }
         // kotlinc refuses an increment of a `val`, a parameter or a nullable value, as an error.
         let reassignable = match &target {
             Expr::GetLocal { id, .. } => self.locals[*id as usize].kind == LocalKind::Var,
@@ -1861,7 +1869,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         };
         if !reassignable || target.ty().is_marked_nullable() {
             return Err(format!(
-                "line {line}: increment of a val, a parameter or a nullable value (kotlinc refuses a val, a parameter or a nullable var; a safe call `c?.n++` is kotlinc-valid, not lowered yet, row 15r44a2a)"
+                "line {line}: increment of a val, a parameter or a nullable value (kotlinc refuses a val, a parameter or a nullable var)"
             ));
         }
         let name = if operator == "++" { "inc" } else { "dec" };
@@ -1891,6 +1899,92 @@ impl<'s, 'a> Checker<'s, 'a> {
             line,
             setter,
         })
+    }
+
+    /// `c?.n++`, `++c?.n`, `c?.n--`, `--c?.n` on a `var` of type `Int` or `Long` of a nullable receiver (row 15r44a2a).
+    /// `None` for any other safe target. The `inc` or `dec` is looked up on the not-null property type, as
+    /// `safe_compound` looks up its operator; the receiver is copied to a temporary that the member increment reads.
+    fn safe_increment(
+        &mut self,
+        target: &Expr<'a>,
+        operator: &str,
+        prefix: bool,
+        line: u32,
+    ) -> Result<Option<Expr<'a>>, String> {
+        let Expr::GetProperty {
+            property: property @ PropertyTarget::Property(symbol),
+            dispatch: Some(dispatch),
+            extension: None,
+            safe: true,
+            ty,
+            ..
+        } = target
+        else {
+            return Ok(None);
+        };
+        let member_ty = ty.clone().with_nullable(false);
+        let primitive = matches!(&member_ty, Type::Class { id, .. } if id.internal_name() == "kotlin/Int" || id.internal_name() == "kotlin/Long");
+        // The receiver's nullability is its declared one: the safe call smart casts the receiver to its not-null
+        // type inside the call (a `TypeOp` or a read typed not null), and a local's type is read from its declaration.
+        let mut inner: &Expr<'a> = dispatch;
+        while let Expr::TypeOp {
+            operator: TypeOperator::SmartCast,
+            operand,
+            ..
+        } = inner
+        {
+            inner = operand;
+        }
+        let declared = match inner {
+            Expr::GetLocal { id, .. } => self.locals[*id as usize].ty.is_marked_nullable(),
+            other => other.ty().is_marked_nullable(),
+        };
+        // A receiver that a check made not null (`if (c != null) c?.n++`) has no null test in kotlinc (a warning only),
+        // a shape not lowered (row 15r44a2a1).
+        let known_not_null = flow_key(self.session, dispatch).is_some_and(|key| {
+            self.flow
+                .iter()
+                .any(|level| level.get(&key).is_some_and(|ty| !ty.is_marked_nullable()))
+        });
+        let nullable = declared && !known_not_null;
+        if !symbol.is_var || !nullable || !primitive {
+            return Ok(None);
+        }
+        let receiver_ty = dispatch.ty().with_nullable(false);
+        let name = if operator == "++" { "inc" } else { "dec" };
+        let id = self.push_local(
+            "<receiver>",
+            receiver_ty.clone(),
+            LocalKind::Temporary,
+            line,
+        );
+        let member = Expr::GetProperty {
+            property: property.clone(),
+            dispatch: Some(Box::new(Expr::GetLocal {
+                id,
+                ty: receiver_ty,
+                line,
+            })),
+            extension: None,
+            safe: false,
+            ty: member_ty.clone(),
+            line,
+        };
+        let Expr::Call { function, .. } =
+            self.operator_call(member, name, Vec::new(), None, line)?
+        else {
+            return Err(format!(
+                "line {line}: increment through a safe call of this property type is not lowered yet (row 15r44a2a)"
+            ));
+        };
+        Ok(Some(Expr::SafeIncDec {
+            target: Box::new(target.clone()),
+            temp: id,
+            function,
+            prefix,
+            ty: member_ty.with_nullable(true),
+            line,
+        }))
     }
 
     /// The setter of the local delegated `var` whose getter call is `target` (row 15u35a1c), `None` for any other target.
@@ -3068,6 +3162,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             property.mutable,
                             property.line,
                             crate::check::is_delegates_inline(&checked),
+                            false,
                         )?;
                         let value_type = declared.clone().unwrap_or(value_type);
                         // A member function's user delegates index the class's `$$delegatedProperties` (row 15u35a2b),

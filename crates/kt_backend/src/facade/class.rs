@@ -807,6 +807,17 @@ pub fn class<'a>(
     })
 }
 
+/// The call of a user delegate's accessor: `invokeinterface` when the delegate's type is an interface, `invokevirtual`
+/// for a class or an abstract class (derived from kotlinc output, probes `pif` and `pabs`: `Rule.getValue` is
+/// `invokeinterface Rule.getValue`, `Base.getValue` is `invokevirtual Base.getValue`).
+fn user_call_opcode(accessors: &kt_front::check::DelegateAccessors<'_>) -> i32 {
+    if accessors.owner_interface {
+        op::INVOKEINTERFACE
+    } else {
+        op::INVOKEVIRTUAL
+    }
+}
+
 /// The getter (`setter` false) or the setter of a top-level property delegated to a `ReadWriteProperty` (`user` is
 /// `None`), or to a user class (`user` is its field's descriptor and accessors): the delegate's `getValue` or
 /// `setValue` with `null` as `thisRef` and `$$delegatedProperties[index]` as the property (derived from kotlinc
@@ -922,12 +933,13 @@ pub(super) fn delegated_accessor(
                     ));
                 }
             }
+            // A user interface's `setValue` is an `invokeinterface` (`owner_interface`, row 15r44a1a7a2a).
             code.insn(Insn::Method(
-                op::INVOKEVIRTUAL,
+                user_call_opcode(accessors),
                 crate::class::delegate_owner(field),
                 "setValue".to_owned(),
                 set,
-                false,
+                accessors.owner_interface,
             ));
             code.op(op::RETURN);
         }
@@ -935,11 +947,11 @@ pub(super) fn delegated_accessor(
             let (get, _) =
                 crate::class::accessor_descriptors(accessors, &property.symbol.name, descriptor)?;
             code.insn(Insn::Method(
-                op::INVOKEVIRTUAL,
+                user_call_opcode(accessors),
                 crate::class::delegate_owner(field),
                 "getValue".to_owned(),
                 get.clone(),
-                false,
+                accessors.owner_interface,
             ));
             crate::class::user_getter_result(&mut code, &get, descriptor);
             code.return_value(descriptor);

@@ -479,6 +479,17 @@ pub enum Expr<'a> {
         line: u32,
         setter: Option<Rc<FunctionSymbol<'a>>>,
     },
+    /// `c?.n++`, `++c?.n`, `c?.n--`, `--c?.n` on an `Int` or `Long` property (row 15r44a2a): `target` is the safe
+    /// property read, whose receiver is tested for `null` and copied to the temporary `temp`; the increment reads
+    /// and writes the property on `temp`. `function` is the property type's `inc` or `dec`, `ty` the nullable value.
+    SafeIncDec {
+        target: Box<Expr<'a>>,
+        temp: LocalId,
+        function: Rc<FunctionSymbol<'a>>,
+        prefix: bool,
+        ty: Type,
+        line: u32,
+    },
 }
 
 /// The `getValue` or `setValue` of a user delegate of a local delegated property, with the index of the
@@ -609,7 +620,8 @@ impl Expr<'_> {
             | Expr::CallableReference { line, .. }
             | Expr::ClassLiteral { line, .. }
             | Expr::AnonymousObject { line, .. }
-            | Expr::IncDec { line, .. } => *line,
+            | Expr::IncDec { line, .. }
+            | Expr::SafeIncDec { line, .. } => *line,
             Expr::Lambda(lambda) => lambda.line,
         }
     }
@@ -637,7 +649,8 @@ impl Expr<'_> {
             | Expr::CallableReference { ty, .. }
             | Expr::ClassLiteral { ty, .. }
             | Expr::AnonymousObject { ty, .. }
-            | Expr::IncDec { ty, .. } => ty.clone(),
+            | Expr::IncDec { ty, .. }
+            | Expr::SafeIncDec { ty, .. } => ty.clone(),
             Expr::Template { .. } => Type::string(),
             Expr::SetLocal { .. } | Expr::SetProperty { .. } | Expr::SafeCompound { .. } => {
                 Type::unit()

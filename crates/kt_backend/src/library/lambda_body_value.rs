@@ -304,11 +304,11 @@ pub(super) fn lambda_body_value<'a>(
                 }
                 _ => 0,
             };
-            // A `Unit` `if` that ends a `Unit` lambda is discarded: it writes no join line (`code.discarded_if_at`;
+            // A `Unit` `if` or `when` that ends a `Unit` lambda is discarded: it writes no join line (`code.discarded_if_at`;
             // derived from kotlinc output, probe x7: `routes.forEach { if (c) println(1) else println(2) }` has no
-            // line entry at its join).
+            // line entry at its join; a `when` tail, probe w5, is lowered as a statement with no `Unit` push).
             code.discarded_if_at = match value {
-                Expr::If { .. }
+                Expr::If { .. } | Expr::When { .. }
                     if is_unit_result(lambda)
                         && matches!(value.ty(), kt_front::types::Type::Class { id, .. } if id.internal_name() == "kotlin/Unit") =>
                 {

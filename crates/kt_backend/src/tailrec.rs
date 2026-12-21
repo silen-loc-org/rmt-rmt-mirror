@@ -314,7 +314,9 @@ impl Collector<'_, '_> {
             Expr::CallableReference { bound, .. } | Expr::ClassLiteral { bound, .. } => {
                 self.optional(bound.as_deref())
             }
-            Expr::IncDec { target, .. } => self.expr(target, false),
+            Expr::IncDec { target, .. } | Expr::SafeIncDec { target, .. } => {
+                self.expr(target, false)
+            }
         }
     }
 

@@ -3635,7 +3635,10 @@ pub(super) fn expression_inner<'a>(
             // A local or parameter of a non-null type is cast without the null check (kotlinc,
             // measured: `(s as Shape.Circle)` on a `Shape` parameter); a call's value keeps it even
             // when its type is not nullable (`thisRef.of(..) as BiDiBox<..>`, fixture `enum15g9b`).
-            let operand_nullable = !matches!(operand.as_ref(), Expr::GetLocal { .. } | Expr::This { .. })
+            // A constructor call's value is never null, so its cast has no check (derived from kotlinc output, probe
+            // `pcast`: `new Store; dup; invokespecial; checkcast Rule` for `Store() as Rule`, and `Store() as Store` has no
+            // cast at all; row 15r44a1a7a2a).
+            let operand_nullable = !matches!(operand.as_ref(), Expr::GetLocal { .. } | Expr::This { .. } | Expr::New { .. })
                 || matches!(operand.ty(), Type::Flexible(..))
                 || is_nullable(&operand.ty());
             // A `val` of a non-null type whose initializer is a call is checked too (kotlinc, probe `h1`).
@@ -5926,9 +5929,18 @@ pub(super) fn expression_inner<'a>(
             // kotlinc output): when all branches that are not `Nothing` have its type, an increment is `iinc` alone
             // (probes f1a, f3b, g1); when the types mix, an increment's value is loaded and popped, a block's last
             // increment too (probes f2 v1, v4, v6, f3 m1, f3a, g3, g6: `iload_1; iinc 1, 1; pop`). Other branches refused.
-            let statement_when = std::mem::take(&mut code.discarded_when)
-                && !is_unit(ty)
-                && !is_nothing(ty);
+            let discarded_stmt = std::mem::take(&mut code.discarded_when);
+            let statement_when = discarded_stmt && !is_unit(ty) && !is_nothing(ty);
+            // A `Unit` `when` used as a value (not a statement, not the discarded tail of an inlined lambda) lowers as
+            // a statement, and the `Unit` object is pushed once after the join. Only when no switch lowers it: a switch
+            // leaves each branch's value on the stack (`switch_lowered`). Derived from kotlinc output, probes w1, w2, w4
+            // (`val y = when (n) { 1 -> { Unit }; else -> { println(n) } }`: `iload_0; iconst_1; if_icmpeq 12; <println>;
+            // 12: getstatic kotlin/Unit.INSTANCE; astore_1`, the `when` analogue of `unit_if_branches`).
+            let unit_value = !discarded_stmt
+                && is_unit(ty)
+                && !is_nothing(ty)
+                && std::ptr::from_ref::<Expr<'_>>(expr) as usize != code.discarded_if_at;
+            let switches_before = code.switch_lowered;
             let shape_ok = |branch: &kt_front::fir::WhenBranch<'a>| {
                 matches!(branch.body, Expr::IncDec { .. } | Expr::Block { .. })
                     || is_nothing(&branch.body.ty())
@@ -6011,7 +6023,24 @@ pub(super) fn expression_inner<'a>(
             code.quiet_when = saved_quiet;
             code.when_result_type = saved_when_type;
             code.value_popped_bodies.truncate(popped_start);
-            lowered
+            let pushed = lowered?;
+            if unit_value && pushed == "V" && code.switch_lowered == switches_before {
+                // The join writes a line unless every branch writes no code (`unit_if_branches`).
+                if !branches
+                    .iter()
+                    .all(|branch| super::jump::is_unit_value_branch(&branch.body))
+                {
+                    code.line_again(*line);
+                }
+                code.insn(Insn::Field(
+                    op::GETSTATIC,
+                    "kotlin/Unit".to_owned(),
+                    "INSTANCE".to_owned(),
+                    "Lkotlin/Unit;".to_owned(),
+                ));
+                return Ok("Lkotlin/Unit;".to_owned());
+            }
+            Ok(pushed)
         }
         Expr::SetLocal { id, value, line } => {
             set_local(code, facades, *id, value, *line)?;
@@ -6640,6 +6669,29 @@ pub(super) fn expression_inner<'a>(
                 }
             }
             Ok("V".to_owned())
+        }
+        Expr::SafeIncDec {
+            target,
+            temp,
+            function,
+            prefix,
+            ty,
+            line,
+        } => {
+            let discarded = std::mem::take(&mut code.statement_increment);
+            // A postfix increment that ends a discarded inline lambda is not lowered here (row 15r44a2a).
+            std::mem::take(&mut code.inline_tail_increment);
+            safe_increment(
+                code,
+                facades,
+                target,
+                *temp,
+                &function.name,
+                *prefix,
+                discarded,
+                ty,
+                *line,
+            )
         }
         Expr::IncDec {
             target,

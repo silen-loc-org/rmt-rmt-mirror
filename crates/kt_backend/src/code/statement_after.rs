@@ -1816,10 +1816,11 @@ pub(super) fn statement_after<'a>(
             // The value of a call that is a statement is discarded, which its expansion does not load.
             code.statement_call = matches!(expr, Expr::Call { .. });
             code.discarded_java_call = std::ptr::from_ref(expr) as usize;
-            code.statement_increment = matches!(expr, Expr::IncDec { .. })
-                && !code
-                    .value_popped_bodies
-                    .contains(&(std::ptr::from_ref(expr) as usize));
+            code.statement_increment =
+                matches!(expr, Expr::IncDec { .. } | Expr::SafeIncDec { .. })
+                    && !code
+                        .value_popped_bodies
+                        .contains(&(std::ptr::from_ref(expr) as usize));
             // A safe inline call is nullable, so a wide value of its lambda is boxed (`body?.use { it.copyTo(o) }`).
             // A discarded safe inline call is not boxed: its value is popped where it is (see `safe_call_with`).
             // A discarded safe link after a `String.plus` link (`p?.plus("b")?.length`) boxes its value before the `pop`:

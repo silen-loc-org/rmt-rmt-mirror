@@ -388,6 +388,7 @@ pub fn enum_when<'a>(
     enum_class: &str,
     nullable: bool,
 ) -> Result<(), String> {
+    code.switch_lowered += 1;
     number_nested(facades, owner, branches);
     let mut cases: Vec<(i32, usize)> = Vec::new();
     let mut else_index = None;

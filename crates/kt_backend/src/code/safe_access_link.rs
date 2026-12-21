@@ -1525,6 +1525,97 @@ pub(super) fn safe_compound<'a>(
     Ok("V".to_owned())
 }
 
+/// `c?.n++`, `++c?.n`, `c?.n--`, `--c?.n` on an `Int` or `Long` property (row 15r44a2a): the receiver is tested with
+/// `dup; ifnull`, copied to the temporary `temp` (`astore`), and the member increment reads and writes the property on
+/// it. Derived from kotlinc output (probes `p1`, `p2`, `p3`, `p6` of row 15r44a2a): a statement is
+/// `aload; dup; ifnull L; astore t; <member increment, value kept>; pop; goto end; L: pop; end:` (a prefix keeps the
+/// read after the store, `aload; getN; pop`); a value boxes the increment's value on the not-null path
+/// (`Integer.valueOf`, `Long.valueOf`) and pushes `aconst_null` on the null path (`pop; aconst_null`). The temporary's
+/// slot is free after the expression. A receiver that kotlinc knows not to be null has no test; the checker refuses it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn safe_increment<'a>(
+    code: &mut Code<'a>,
+    facades: &Module<'a>,
+    target: &Expr<'a>,
+    temp: kt_front::fir::LocalId,
+    function: &str,
+    prefix: bool,
+    discarded: bool,
+    ty: &Type,
+    line: u32,
+) -> Result<String, String> {
+    let Expr::GetProperty {
+        property,
+        dispatch: Some(receiver),
+        ..
+    } = target
+    else {
+        return Err(format!(
+            "line {line}: a safe increment of this target is not lowered yet (row 15r44a2a)"
+        ));
+    };
+    let entry_slot = code.next_slot;
+    if line != 0 {
+        code.line(line);
+    }
+    let descriptor = expression(code, facades, receiver)?;
+    if !descriptor.starts_with('L') {
+        return Err(
+            "a safe increment of a primitive receiver is not lowered yet (row 15r44a2a)".to_owned(),
+        );
+    }
+    let null = code.new_label();
+    let end = code.new_label();
+    code.op(op::DUP);
+    code.insn(Insn::Jump(op::IFNULL, null));
+    let slot = code.temporary(&descriptor);
+    code.store(&descriptor, slot);
+    code.slots.insert(temp, (slot, descriptor.clone()));
+    let member = Expr::GetProperty {
+        property: property.clone(),
+        dispatch: Some(Box::new(Expr::GetLocal {
+            id: temp,
+            ty: receiver.ty().with_nullable(false),
+            line,
+        })),
+        extension: None,
+        safe: false,
+        ty: ty.clone().with_nullable(false),
+        line,
+    };
+    let value = increment_property(code, facades, &member, function, prefix, false, false, line)?;
+    if discarded {
+        code.op(if matches!(value.as_str(), "J" | "D") {
+            op::POP2
+        } else {
+            op::POP
+        });
+        code.insn(Insn::Jump(op::GOTO, end));
+        code.mark(null);
+        code.op(op::POP);
+        code.mark(end);
+        code.slots.remove(&temp);
+        code.next_slot = entry_slot;
+        return Ok("V".to_owned());
+    }
+    let boxed = crate::lambda::boxed(&value);
+    code.insn(Insn::Method(
+        op::INVOKESTATIC,
+        boxed[1..boxed.len() - 1].to_owned(),
+        "valueOf".to_owned(),
+        format!("({value}){boxed}"),
+        false,
+    ));
+    code.insn(Insn::Jump(op::GOTO, end));
+    code.mark(null);
+    code.op(op::POP);
+    code.op(op::ACONST_NULL);
+    code.mark(end);
+    code.slots.remove(&temp);
+    code.next_slot = entry_slot;
+    Ok(boxed)
+}
+
 pub(super) fn safe_property_with<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,

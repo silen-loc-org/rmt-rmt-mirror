@@ -470,6 +470,10 @@ pub struct Code<'a> {
     /// The address of the `Unit` `if` that is the discarded last statement of an inlined lambda body: it writes no
     /// line at its join (derived from kotlinc output, probe x7: `routes.forEach { if (c) println(1) else println(2) }`).
     pub(crate) discarded_if_at: usize,
+    /// How many switches (`int_when`, `string_when`, `enum_when`) have been lowered so far. A `Unit` `when` value whose
+    /// count moved is written by its switch, which leaves each branch's value on the stack; otherwise its branches are
+    /// statements and the `Unit` object is pushed once after the join (see the `When` arm of `expression_inner.rs`).
+    pub(crate) switch_lowered: u32,
     /// The address of the `!!` that initializes a local, and the local's descriptor (row 15u49aabbaaaa).
     pub(crate) not_null_store: Option<(usize, String)>,
     /// The number of line entries when a statement's inline call with a value that is discarded was popped; the
