@@ -1372,6 +1372,9 @@ pub(super) fn enum_class<'a>(
             .iter()
             .any(|nested| Some(nested) != companion_simple_name(symbol).as_ref())
         || symbol.is_inner
+        // An enum's `@JvmField` property is a field the enum path does not write yet (kotlinc, probe `p2`: a
+        // public field and no getter), so the enum is refused (row 15r44a5g1b1b).
+        || symbol.properties.iter().any(|property| code::is_jvm_field(property))
         || symbol.properties.iter().any(|property| {
             property.name != "entries"
                 && match property.constructor_parameter {

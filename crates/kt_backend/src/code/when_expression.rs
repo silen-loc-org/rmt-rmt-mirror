@@ -781,9 +781,13 @@ fn boolean_jump(code: &mut Code<'_>, value: bool, target: usize, jump_when_equal
 /// A `when` over a `Boolean` subject. kotlinc has no switch over a `Boolean`: each constant is a check
 /// (`boolean_jump`). A subject read by one check is loaded (a local in its slot, a value already on the stack)
 /// right after the `when` line, and the check's branch line follows it; two or more checks copy a local to a
-/// temporary first (`iload; istore`), and a stored value is read in its slot, at each branch line. Without
-/// `else` the last failed check falls to `NoWhenBranchMatchedException` when exhaustive. Derived from kotlinc
-/// output (probes `st`, `st2`, `q2`, `q3`, `q4`, `q6`, `vl`, `ex`, `g1`, `g2`, `g3`, row 15u22b3b).
+/// temporary first (`iload; istore`), and a stored value is read in its slot, at each branch line. A named
+/// subject (`when (val x = c)`) is stored by the caller at the `when` line and read at each check, whatever
+/// their number (`named`: the `when` line is already on the store, so no line is set here). Without `else` the
+/// last failed check falls to `NoWhenBranchMatchedException` when exhaustive. A `when` with only `else` reads
+/// no subject: an unnamed local is not read (`nop` at the `when` line), a call's value is popped, a named subject
+/// is only stored. Derived from kotlinc output (probes `st`, `st2`, `q2`, `q3`, `q4`, `q6`, `vl`, `ex`, `g1`,
+/// `g2`, `g3`, row 15u22b3b; `a1`..`a10`, `b1`..`b5`, `b7`, `b9`..`b11`, row 15u22b3ba).
 // Kotlin: no upstream path cited (rule derived from kotlinc 2.4.21 output, not from the source).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn boolean_when<'a>(
@@ -792,6 +796,7 @@ pub(super) fn boolean_when<'a>(
     temporary: LocalId,
     slot: u16,
     local: bool,
+    named: bool,
     branches: &[kt_front::fir::WhenBranch<'a>],
     result: Option<&str>,
     exhaustive: bool,
@@ -804,31 +809,56 @@ pub(super) fn boolean_when<'a>(
             checks += 1;
         }
     }
-    if checks == 0 {
-        return Err(
-            "a `when` over a `Boolean` without a constant condition is not lowered yet".to_owned(),
-        );
-    }
     let end = code.new_label();
-    code.line(line);
+    let else_index = branches
+        .iter()
+        .position(|branch| branch.conditions.is_empty());
+    // A named subject's variable is the stored slot: its reads in the branches (`println(x)`) read it there.
+    if named {
+        code.alias(temporary, slot, "Z");
+    }
+    if checks == 0 {
+        // Derived from kotlinc output (probes b1, b2, b3, b4, b7, b9, b10, row 15u22b3ba): an unnamed local is not
+        // read, so the `when` line keeps an optional `nop` (its range is otherwise empty); a call's value stays on
+        // the stack (`when_expression`) and is popped; a named subject was stored by the caller.
+        if !named {
+            if local {
+                code.line(line);
+                code.optional_nop();
+            } else if slot == u16::MAX {
+                code.op(op::POP);
+            } else {
+                return Err(
+                    "a `when` over a `Boolean` that is neither a local, a call nor named is not lowered yet"
+                        .to_owned(),
+                );
+            }
+        }
+        when_fallback(
+            code, facades, branches, else_index, result, exhaustive, line,
+        )?;
+        code.mark(end);
+        return Ok(());
+    }
+    if !named {
+        code.line(line);
+    }
     // Two or more checks read the subject at each check: a local is copied to a temporary first, a value
-    // already stored (`when (p > 1)`) is read in its slot. One check reads a local at the `when` line, a
-    // value on the stack (`slot == u16::MAX`, see `when_expression`) is not read again.
+    // already stored (`when (p > 1)`, a named subject) is read in its slot. One check reads a local at the `when`
+    // line, a value on the stack (`slot == u16::MAX`, see `when_expression`) is not read again.
     let checked = checks >= 2;
+    let stored = !local && slot != u16::MAX;
     let read_slot = if checked && local {
         code.load("Z", slot);
         let copy = code.temporary("Z");
         code.store("Z", copy);
         copy
     } else {
-        if !checked && slot != u16::MAX {
+        if !checked && local && slot != u16::MAX {
             code.load("Z", slot);
         }
         slot
     };
-    let else_index = branches
-        .iter()
-        .position(|branch| branch.conditions.is_empty());
     let last_check = branches
         .iter()
         .rposition(|branch| !branch.conditions.is_empty());
@@ -841,12 +871,12 @@ pub(super) fn boolean_when<'a>(
         let next = code.new_label();
         code.line(branch.line);
         for leaf in init {
-            if checked {
+            if checked || stored {
                 code.load("Z", read_slot);
             }
             boolean_jump(code, boolean_constant(leaf, temporary)?, body, true);
         }
-        if checked {
+        if checked || stored {
             code.load("Z", read_slot);
         }
         boolean_jump(code, boolean_constant(last, temporary)?, next, false);
@@ -1123,9 +1153,12 @@ pub(super) fn when_expression<'a>(
         // materializes it and compares it with the constant, no temporary (derived from kotlinc output, probe
         // `p4`, `g2`: `iload_0; iconst_1; if_icmple; iconst_1; goto; iconst_0; iconst_1; if_icmpne`). Two or more
         // checks store it (see `boolean_when`).
+        // A call with only `else` is evaluated and popped (`boolean_when`, probe b2, row 15u22b3bb).
         other
             if named_subject.is_none()
-                && boolean_check_count(branches) == 1
+                && (boolean_check_count(branches) == 1
+                    || (boolean_check_count(branches) == 0
+                        && matches!(other, Expr::Call { .. })))
                 && crate::code::descriptor(&other.ty()).is_ok_and(|d| d == "Z") =>
         {
             expression(code, facades, other)?;
@@ -1279,10 +1312,23 @@ pub(super) fn when_expression<'a>(
         code.temporary(&phantom);
     }
     // A `Boolean` subject is tested by `if`s (see `boolean_when`).
-    if descriptor == "Z" && named_subject.is_none() {
+    if descriptor == "Z" {
         boolean_when(
-            code, facades, *temporary, slot, local, branches, result, exhaustive, line,
+            code,
+            facades,
+            *temporary,
+            slot,
+            local,
+            named_subject.is_some(),
+            branches,
+            result,
+            exhaustive,
+            line,
         )?;
+        if let Some(scope) = subject_scope {
+            let end = code.here();
+            code.close_scope(scope, end);
+        }
         code.free_temporaries(saved);
         return Ok(result.unwrap_or("V").to_owned());
     }

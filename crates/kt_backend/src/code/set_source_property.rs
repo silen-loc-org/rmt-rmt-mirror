@@ -1754,7 +1754,8 @@ pub(super) fn package_property<'a>(
         if symbol.is_lateinit {
             lateinit_read_check(code, &symbol.name);
         }
-    } else if file == code.file && !delegated && !computed {
+    } else if (file == code.file || is_jvm_field(symbol)) && !delegated && !computed {
+        // A `@JvmField` property is read with `getstatic` from any file (derived from kotlinc output, probe `i`).
         code.insn(Insn::Field(
             op::GETSTATIC,
             facade,
@@ -2031,10 +2032,13 @@ pub(super) fn set_source_property<'a>(
     // lambdas they hold) stores it with `putstatic`, after the receiver's discarded value. An inline
     // function keeps the setter.
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmPropertiesLowering.kt:isDefaultAccessorForCompanionPropertyBackingFieldOnCurrentClass, substituteSetter
+    // A `@JvmField` var of an object is a static field that any code stores with `putstatic`, after the receiver is
+    // evaluated and popped (derived from kotlinc output, probe `d`: `getstatic INSTANCE; pop; iconst_2; putstatic n`).
     if is_object_class(&owner_name)
         && !code.public_inline
         && !code.foreign_this
         && (inside
+            || is_jvm_field(symbol)
             || code.this_class.as_deref() == Some(owner_name.as_str())
             || code.this_class.is_none() && code.owner == owner_name)
     {
@@ -2062,8 +2066,19 @@ pub(super) fn set_source_property<'a>(
         && !symbol
             .constructor_parameter
             .is_some_and(|p| p.modifiers.has("override"));
-    if direct_store {
-        load_setter_receiver(code, facades, receiver, owner)?;
+    // A `@JvmField` property of a class (not a companion or an object) is a public field with no setter: any code
+    // stores it with `putfield` after the receiver and the value (derived from kotlinc output, probe `a`:
+    // `c.limit = 5` is `aload_0; iconst_5; putfield limit`).
+    let jvm_field_member = is_jvm_field(symbol)
+        && !is_object_class(&owner_name)
+        && facades.companion_of(&owner_name).is_none();
+    if direct_store || jvm_field_member {
+        // From other code the receiver is an expression (`c`, `make()`), not the method's `this`.
+        if jvm_field_member && !inside {
+            expression(code, facades, receiver)?;
+        } else {
+            load_setter_receiver(code, facades, receiver, owner)?;
+        }
         let pushed = expression(code, facades, value)?;
         checkcast_parameter(code, value, &pushed, &symbol.ty)?;
         mark_store_line(code, value, line);

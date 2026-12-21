@@ -788,6 +788,11 @@ pub struct Code<'a> {
     /// Set by `expression_inner` for the `when` being lowered when its type is `Unit` or it has no `else`: its discarded
     /// branches are popped without the `intValue` of a wrapper result, read by the `None` arm of `when_branch`.
     pub(crate) when_unit_branches: bool,
+    /// Set by `statement_after` while it lowers an `if` statement's value as an expression, when its `then` branch is a block:
+    /// the block's value is marked again when it follows statements on its own line, read (once) by the `Block` arm of
+    /// `expression` (derived from kotlinc output, fixture `discard15u35d2eba`: `if (c) { println("q"); f(x) } else ..` has
+    /// `line 4: 13` at `f(x)`; the same block as a `val` initializer is not marked here, a row of its own).
+    pub(crate) value_statement_block: bool,
     /// Set by `when_expression` for the `else` branch, or the last check that falls into the end: a bare safe inline
     /// call there keeps its null-path `nop`, as no `goto` follows it (derived from kotlinc output, probe `p1`, row 15u41jabb).
     pub(crate) branch_last: bool,

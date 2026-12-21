@@ -132,7 +132,12 @@ pub(super) fn set_package_property<'a>(
             format!("({descriptor})V"),
             false,
         ));
-    } else if file == code.file && !has_custom_setter(symbol) && !lateinit_setter && !delegated {
+    } else if (file == code.file || is_jvm_field(symbol))
+        && !has_custom_setter(symbol)
+        && !lateinit_setter
+        && !delegated
+    {
+        // A `@JvmField` var is stored with `putstatic` from any file (derived from kotlinc output, probe `i`).
         code.insn(Insn::Field(
             op::PUTSTATIC,
             facade,
@@ -731,8 +736,19 @@ pub(super) fn increment_member<'a>(
     {
         return Err(refused("15r44a1"));
     }
-    let read_field = final_here && has_field && !has_custom_getter(symbol);
-    let write_field = final_here && has_field && !has_custom_setter(symbol);
+    // A `@JvmField` property is a public field with no accessors: any code reads and writes it with `getfield` and
+    // `putfield` on the receiver (derived from kotlinc output, probe `f`: `c.limit++` is `getfield; ... putfield`).
+    let jvm_field = is_jvm_field(symbol);
+    // A `@JvmField` var of an object is a static field: from other code the receiver is evaluated and popped before each
+    // access, and the access is `getstatic`/`putstatic` (derived from kotlinc output, probe `g`: `O.n++` is
+    // `getstatic n; istore; getstatic INSTANCE; pop; iload; iconst_1; iadd; putstatic n`, `++O.n` is `getstatic INSTANCE;
+    // pop; getstatic n; iconst_1; iadd; putstatic n; getstatic n`).
+    let object_jvm = jvm_field && is_object_class(&owner_name);
+    if object_jvm && code.this_class.as_deref() == Some(owner_name.as_str()) {
+        return Err(refused("15r44a5g1b1a"));
+    }
+    let read_field = (final_here || jvm_field) && has_field && !has_custom_getter(symbol);
+    let write_field = (final_here || jvm_field) && has_field && !has_custom_setter(symbol);
     // A private setter is called without virtual dispatch (`invokespecial`), as the assignment path does.
     let private_call = private || private_setter(symbol);
     // The accessors are called on the receiver's class, which may be a subclass of the declaring class.
@@ -752,6 +768,11 @@ pub(super) fn increment_member<'a>(
         None
     };
     let load_receiver = |code: &mut Code<'a>, facades: &Module<'a>| -> Result<(), String> {
+        if object_jvm {
+            let pushed = expression(code, facades, receiver)?;
+            discard(code, &pushed);
+            return Ok(());
+        }
         match &receiver_temp {
             Some((receiver_descriptor, slot)) => code.load(receiver_descriptor, *slot),
             None => {
@@ -761,8 +782,17 @@ pub(super) fn increment_member<'a>(
         Ok(())
     };
     let read = |code: &mut Code<'a>, facades: &Module<'a>| -> Result<(), String> {
-        load_receiver(code, facades)?;
-        if private_accessors {
+        if !object_jvm {
+            load_receiver(code, facades)?;
+        }
+        if object_jvm {
+            code.insn(Insn::Field(
+                op::GETSTATIC,
+                owner_name.clone(),
+                name.clone(),
+                descriptor.clone(),
+            ));
+        } else if private_accessors {
             facades.request_member_at(
                 &owner_name,
                 crate::access::Synthetic::Field {
@@ -814,6 +844,13 @@ pub(super) fn increment_member<'a>(
                 crate::access::field_setter_accessor(&name),
                 format!("(L{owner_name};{descriptor})V"),
                 false,
+            ));
+        } else if object_jvm {
+            code.insn(Insn::Field(
+                op::PUTSTATIC,
+                owner_name.clone(),
+                name.clone(),
+                descriptor.clone(),
             ));
         } else if write_field {
             code.insn(Insn::Field(
@@ -1348,9 +1385,12 @@ pub(super) fn increment_package<'a>(
     if prefix || tail || statement_in_lambda {
         request_setter(code, facades);
     }
+    // A `@JvmField` var is a public static field of its file's facade, read and written with `getstatic` and
+    // `putstatic` from any file (derived from kotlinc output, probe `i` of row 15r44a5g1b1: `top++` in another file).
+    let jvm_field = is_jvm_field(symbol);
     let read = |code: &mut Code<'a>, facades: &Module<'a>| {
         request_getter(code, facades);
-        if direct && !delegated {
+        if (direct || jvm_field) && !delegated {
             code.insn(Insn::Field(
                 op::GETSTATIC,
                 facade.clone(),
@@ -1375,7 +1415,7 @@ pub(super) fn increment_package<'a>(
         }
     };
     let write = |code: &mut Code<'a>| {
-        if direct && !delegated {
+        if (direct || jvm_field) && !delegated {
             code.insn(Insn::Field(
                 op::PUTSTATIC,
                 facade.clone(),

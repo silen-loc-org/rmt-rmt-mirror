@@ -267,8 +267,11 @@ fn property_message(strings: &mut StringTable, property: &PropertySignature) -> 
     if property.getter_flags != 0 || property.explicit_accessor_flags {
         message.int32(FIELD_PROPERTY_GETTER_FLAGS, property.getter_flags);
     }
+    // A `@JvmField` var has no setter method, but its setter flags are written even when they are `0` (`internal`;
+    // derived from kotlinc output, probes `p9`, `p10`). The `kotlin/jvm/JvmField` backing annotation marks it.
+    let jvm_var = !property.backing_field_annotations.is_empty() && property.flags & (1 << 8) != 0;
     if property.setter_flags != 0
-        || (property.explicit_accessor_flags && !property.setter_name.is_empty())
+        || (property.explicit_accessor_flags && (!property.setter_name.is_empty() || jvm_var))
     {
         message.int32(FIELD_PROPERTY_SETTER_FLAGS, property.setter_flags);
     }

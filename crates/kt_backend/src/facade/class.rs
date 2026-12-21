@@ -356,10 +356,15 @@ pub fn class<'a>(
             // A non-private `lateinit` field is public, with no nullability annotation (fixture `lateinit15r19m`).
             let lateinit_public =
                 property.symbol.is_lateinit && property.symbol.visibility != Visibility::Private;
+            // A `@JvmField` property's field is public, with the `kotlin/jvm/JvmField` annotation before the
+            // nullability one (derived from kotlinc output, probes `c1`, `c2`: `public static final int top`).
+            let jvm_field = code::is_jvm_field(&property.symbol);
             fields.push(FieldNode {
                 // A `var`'s field is not final.
-                access: if lateinit_public {
+                access: if lateinit_public || jvm_field && property.symbol.is_var {
                     op::ACC_PUBLIC | op::ACC_STATIC
+                } else if jvm_field {
+                    op::ACC_PUBLIC | op::ACC_STATIC | op::ACC_FINAL
                 } else if property.symbol.is_var {
                     op::ACC_PRIVATE | op::ACC_STATIC
                 } else {
@@ -373,9 +378,10 @@ pub fn class<'a>(
                 invisible_annotations: if property.symbol.is_lateinit {
                     Vec::new()
                 } else {
-                    nullability(&property.symbol.ty)
-                        .map(annotation)
+                    jvm_field
+                        .then(|| annotation("Lkotlin/jvm/JvmField;"))
                         .into_iter()
+                        .chain(nullability(&property.symbol.ty).map(annotation))
                         .collect()
                 },
             });
@@ -384,9 +390,12 @@ pub fn class<'a>(
         // (kotlinc, fixture `privset15r19k`).
         // A private property with a custom getter has the getter as well (kotlinc, derived from kotlinc output,
         // probe of `private var top = 3 get() = field * 2`).
-        if property.symbol.visibility != Visibility::Private
-            || computed
-            || code::has_custom_getter(&property.symbol)
+        // A `@JvmField` property has no accessors (derived from kotlinc output, probes `c1`, `c2`).
+        let jvm_field = code::is_jvm_field(&property.symbol);
+        if !jvm_field
+            && (property.symbol.visibility != Visibility::Private
+                || computed
+                || code::has_custom_getter(&property.symbol))
         {
             let (getter, getter_lambdas) = property_getter(facade, property, &descriptor, facades)?;
             lambda_groups.push((key, getter_lambdas));
@@ -551,6 +560,9 @@ pub fn class<'a>(
                 // (as the class's delegate setter, derived from kotlinc output, probe `d1`).
                 setter_flags: if interface_delegate(property) && property.symbol.is_var {
                     0x40 | (crate::class::visibility_bits(property.symbol.visibility) << 1)
+                } else if code::is_jvm_field(&property.symbol) && property.symbol.is_var {
+                    // A `@JvmField` `var` has no setter: its default accessor flags are its visibility.
+                    crate::class::visibility_bits(property.symbol.visibility) << 1
                 } else {
                     code::setter_flags(&property.symbol)
                 },
@@ -579,6 +591,7 @@ pub fn class<'a>(
                 mutable: property.symbol.is_var,
                 lateinit: property.symbol.is_lateinit,
                 setter: (property.symbol.is_var
+                    && !code::is_jvm_field(&property.symbol)
                     && (!hidden || code::has_custom_setter(&property.symbol))
                     && (!code::private_setter(&property.symbol)
                         || code::has_custom_setter(&property.symbol)))
@@ -591,21 +604,25 @@ pub fn class<'a>(
                 has_field: !(property.getter.is_some() && property.initializer.is_none()),
                 getter_flags: if property.getter.is_some() || property.delegate.is_some() {
                     0x40 | (crate::class::visibility_bits(property.symbol.visibility) << 1)
+                } else if code::is_jvm_field(&property.symbol) {
+                    crate::class::visibility_bits(property.symbol.visibility) << 1
                 } else {
                     0
                 },
+                jvm_field: code::is_jvm_field(&property.symbol),
                 delegated: property.delegate.is_some(),
                 delegate_descriptor: interface_delegate(property).then(|| READ_WRITE.to_owned()),
                 getter: ((!hidden
                     || code::has_custom_getter(&property.symbol)
                     || property.delegate.is_some())
-                    && !is_const)
-                    .then(|| {
-                        (
-                            crate::mangle::getter_name(&property.symbol.name, &property.symbol.ty),
-                            getter_descriptor,
-                        )
-                    }),
+                    && !is_const
+                    && !code::is_jvm_field(&property.symbol))
+                .then(|| {
+                    (
+                        crate::mangle::getter_name(&property.symbol.name, &property.symbol.ty),
+                        getter_descriptor,
+                    )
+                }),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;

@@ -1408,6 +1408,14 @@ pub(super) fn anonymous_class<'a>(
             continue;
         }
         let property = &initialized.symbol;
+        // An anonymous object's `@JvmField` property is a field the anonymous path does not write yet (kotlinc,
+        // probe `p5`: a public field and no getter), so it is refused (row 15r44a5g1b1c).
+        if code::is_jvm_field(property) {
+            return Err(format!(
+                "{}: a `@JvmField` property of an anonymous object is not lowered yet (row 15r44a5g1b1c)",
+                property.name
+            ));
+        }
         let descriptor = code::descriptor(&property.ty)?;
         if computed && property.is_var {
             return Err(format!(

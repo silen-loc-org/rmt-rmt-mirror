@@ -22,6 +22,7 @@ const FIELD_PROPERTY_SETTER_FLAGS: u32 = 8;
 const FIELD_PROPERTY_SETTER_PARAMETER: u32 = 6;
 const FIELD_PROPERTY_JVM_SIGNATURE: u32 = 100;
 const FIELD_PROPERTY_JVM_FIELD: u32 = 1;
+const FIELD_PROPERTY_BACKING_FIELD_ANNOTATION: u32 = 34;
 const FIELD_PROPERTY_JVM_GETTER: u32 = 3;
 const FIELD_PROPERTY_JVM_SETTER: u32 = 4;
 /// The flags of a public top-level `val` with a getter, which kotlinc leaves out.
@@ -861,6 +862,9 @@ pub struct PackagePropertySignature {
     /// The property's own type parameters (`<T>` of `val <T> List<T>.middle: T?`), in declaration order;
     /// they are numbered after the class's, which a file facade's property has none of (ids from 0).
     pub type_parameters: Vec<TypeParameterSignature>,
+    /// A `@JvmField` property: its field carries the `kotlin/jvm/JvmField` annotation (field 34), its flags have
+    /// `hasAnnotations`, and it has no accessors (derived from kotlinc output, probes `c1`, `c2`).
+    pub jvm_field: bool,
 }
 
 /// The `Type` message of an alias's expansion: its class and type arguments.
@@ -1027,16 +1031,26 @@ fn facade_property_message(
             0
         }
         | if property.lateinit { 1 << 12 } else { 0 }
-        | if property.delegated { 1 << 15 } else { 0 };
+        | if property.delegated { 1 << 15 } else { 0 }
+        | i32::from(property.jvm_field);
     if flags != PROPERTY_DEFAULT_FLAGS {
         message.int32(FIELD_PROPERTY_FLAGS, flags);
     }
     // A written getter is not the default: its flags are `0x40` and its visibility (`70` for a public one).
-    if property.getter_flags != 0 {
+    // A `@JvmField` property writes its accessors' flags even when they are `0` (`internal`; derived from kotlinc output,
+    // probes `p9`, `p10`).
+    if property.getter_flags != 0 || property.jvm_field {
         message.int32(FIELD_PROPERTY_GETTER_FLAGS, property.getter_flags);
     }
-    if property.setter_flags != 0 {
+    if property.setter_flags != 0 || (property.jvm_field && property.mutable) {
         message.int32(FIELD_PROPERTY_SETTER_FLAGS, property.setter_flags);
+    }
+    // The `@JvmField` annotation of the field is written after the flags, before the JVM signature (field 34).
+    if property.jvm_field {
+        message.message(
+            FIELD_PROPERTY_BACKING_FIELD_ANNOTATION,
+            annotation_message(strings, &MetaAnnotation::new("kotlin/jvm/JvmField")),
+        );
     }
     // The getter's names are numbered before the delegate field's, as kotlinc numbers them.
     let getter = property

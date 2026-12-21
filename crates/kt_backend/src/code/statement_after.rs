@@ -1611,6 +1611,35 @@ pub(super) fn observable_delegate_local(name: Option<&String>, value: &Expr<'_>)
     is_observable.then(|| property.to_owned())
 }
 
+/// Whether an `if` with `else`, written as a statement, joins its branches' values (one `pop` after the join) rather than
+/// popping each branch: its type is not `Unit` or `Nothing`, and neither branch is `Unit`, nor are two primitive branches of
+/// different types (`if (c) f(x) else l(x)`, `Int` and `Long`, is per branch), nor is a branch an inline call (`else
+/// body.use { .. }`, which kotlinc pops per branch; fixture `ifuse15s7i`), nor a postfix increment (fixture
+/// `pullsink15u41jabbaa`). Derived from kotlinc output (probes `m1`, `b1`, `p5`, `t1`, `t4`).
+fn value_statement_if(ty: &Type, then: &Expr<'_>, otherwise: &Expr<'_>) -> bool {
+    let (then_ty, otherwise_ty) = (then.ty(), otherwise.ty());
+    !is_unit(ty)
+        && !is_nothing(ty)
+        && !is_unit(&then_ty)
+        && !is_unit(&otherwise_ty)
+        && !(super::jump::primitive_result(&then_ty)
+            && super::jump::primitive_result(&otherwise_ty)
+            && descriptor(&then_ty).ok() != descriptor(&otherwise_ty).ok())
+        && ![then, otherwise]
+            .iter()
+            .any(|branch| inline_branch(branch) || super::jump::increment_branch(branch))
+}
+
+/// Whether a branch of an `if` is an inline call, or a block whose last statement is one.
+fn inline_branch(branch: &Expr<'_>) -> bool {
+    match branch {
+        Expr::Block { statements, .. } => {
+            matches!(statements.last(), Some(Statement::Expr(last)) if inline_branch(last))
+        }
+        other => matches!(other, Expr::Call { function, .. } if function.flags.inline),
+    }
+}
+
 pub(super) fn statement_after<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -1618,6 +1647,29 @@ pub(super) fn statement_after<'a>(
     after_unit: bool,
 ) -> Result<(), String> {
     match statement {
+        // An `if` with `else` whose branches are values (`Int`, `String`, `Int?`, `Any` joined from `Int` and `String`) as a
+        // statement: the branches join with their values on the stack and one `pop` follows the join, as an expression of
+        // that type is discarded. Derived from kotlinc output (probes `b1`, `b2`, `p4`, `p5`, `p6`, `p8`, `q2`, `m1`):
+        // `if (c) it.next() else it.next()` is `intValue` in each branch, `goto`, then one `pop`. The exceptions of
+        // `value_statement_if` (a `Unit` branch, two primitive branches of different types, an inline call or an increment
+        // as a branch) keep the per-branch `pop`.
+        // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/ExpressionCodegen.kt:visitWhen
+        Statement::Expr(
+            expr @ Expr::If {
+                then,
+                otherwise: Some(otherwise),
+                line,
+                ty,
+                ..
+            },
+        ) if value_statement_if(ty, then, otherwise) => {
+            code.line(*line);
+            code.value_statement_block = matches!(expr, Expr::If { then, .. } if matches!(then.as_ref(), Expr::Block { .. }));
+            let pushed = expression(code, facades, expr);
+            code.value_statement_block = false;
+            discard(code, &pushed?);
+            Ok(())
+        }
         Statement::Expr(Expr::If {
             condition,
             then,

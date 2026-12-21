@@ -41,18 +41,22 @@ pub(super) fn is_parameter_check(insns: &[Insn], index: usize) -> bool {
 }
 
 /// Whether the local of a library body at `index` is a marker of a function inlined inside an
-/// `@InlineOnly` body, which kotlinc's inliner drops (`find`'s `$i$f$firstOrNull`).
+/// `@InlineOnly` body, which kotlinc's inliner drops (`find`'s `$i$f$firstOrNull`). The marker may
+/// carry the body's own name: `Map.maxByOrNull` (`@InlineOnly`) inlines `Iterable.maxByOrNull`, whose
+/// `$i$f$maxByOrNull` is dropped too (row 15u35d2aaa, probes `a`, `b`, `q`: `iconst_0; pop`, no slot).
+/// Derived from kotlinc `-Xno-optimize` output. Upstream `MethodInliner.kt:removeFakeVariablesInitializationIfPresent`
+/// says the LVT entries of an `@InlineOnly` function are not copied into the caller.
 pub(super) fn dropped_marker(
     library: &LibraryMethod,
-    function: &FunctionSymbol<'_>,
+    _function: &FunctionSymbol<'_>,
     index: u32,
 ) -> bool {
     library.inline_only
-        && library.code.locals.iter().any(|local| {
-            local.index as u32 == index
-                && local.name.starts_with("$i$f$")
-                && local.name != format!("$i$f${}", function.name)
-        })
+        && library
+            .code
+            .locals
+            .iter()
+            .any(|local| local.index as u32 == index && local.name.starts_with("$i$f$"))
 }
 
 /// Whether a library inline function is `@InlineOnly`, which kotlinc expands without markers.

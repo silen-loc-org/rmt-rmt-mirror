@@ -4508,9 +4508,16 @@ pub(super) fn expression_inner<'a>(
             // The value of a `try` part that is discarded: a call that returns its wrapper is popped as returned
             // (`try { it.next() }`, fixture `discard15u35d2ea`), as `part_value` does for a call part.
             let discarded = std::mem::take(&mut code.discarded_block);
+            let marks_again = std::mem::take(&mut code.value_statement_block);
             let scope = code.open_scope();
             block_statements(code, facades, rest)?;
-            code.line(value.line());
+            // A value that follows statements on its own line is marked again, as its statement is (see
+            // `Code::value_statement_block`; fixture `discard15u35d2eba`).
+            if marks_again && !rest.is_empty() && code.last_line() == Some(code.map_line(value.line())) {
+                code.line_again(value.line());
+            } else {
+                code.line(value.line());
+            }
             let mut pushed = expression(code, facades, value)?;
             if discarded
                 && !pushed.starts_with(['L', '['])

@@ -2818,7 +2818,16 @@ impl<'s, 'a> Checker<'s, 'a> {
             return Ok(true);
         }
         if class_id.package == "kotlin" && class_id.relative == "Boolean" {
-            return Ok(branches.len() >= 2);
+            // Both constants covered make the `when` exhaustive, in one branch (`true, false ->`) or in two.
+            // Derived from kotlinc output (probe `nc` of fixture `s15u22b3ba`, row 15u22b3ba): a single branch with
+            // both constants gets kotlinc's `NoWhenBranchMatchedException`.
+            let mut values = Vec::new();
+            for branch in branches {
+                for condition in &branch.conditions {
+                    boolean_constants(condition, &mut values);
+                }
+            }
+            return Ok(values.contains(&true) && values.contains(&false));
         }
         Ok(false)
     }
@@ -6249,5 +6258,25 @@ fn platform_lambda_parameter(expected: Type, platform_sam: bool) -> Type {
             Box::new(expected.with_nullable(true)),
         ),
         other => other,
+    }
+}
+
+/// The Boolean constants a `when` condition compares the subject with (`true`, `false`, through `||`).
+fn boolean_constants(condition: &Expr<'_>, values: &mut Vec<bool>) {
+    match condition {
+        Expr::Or { left, right, .. } => {
+            boolean_constants(left, values);
+            boolean_constants(right, values);
+        }
+        Expr::Equality { right, .. } => {
+            if let Expr::Const {
+                value: Constant::Boolean(value),
+                ..
+            } = &**right
+            {
+                values.push(*value);
+            }
+        }
+        _ => {}
     }
 }

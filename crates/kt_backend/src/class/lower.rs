@@ -439,12 +439,30 @@ pub fn class<'a>(
             } else {
                 0
             };
-            let visibility_access = if (is_const || property.is_lateinit)
+            // A `@JvmField` property's field is public, with its `kotlin/jvm/JvmField` annotation before the
+            // nullability one (derived from kotlinc output, probes `a`, `b`, `c`: `public final int id` with
+            // `RuntimeInvisibleAnnotations: kotlin.jvm.JvmField`, `public static final String x` with `JvmField` then `NotNull`).
+            let jvm_field = code::is_jvm_field(property);
+            // A `protected` `@JvmField` field stays protected (derived from kotlinc output, probe `p1`: `protected final int p`).
+            let visibility_access = if jvm_field {
+                if property.visibility == Visibility::Protected {
+                    op::ACC_PROTECTED
+                } else {
+                    op::ACC_PUBLIC
+                }
+            } else if (is_const || property.is_lateinit)
                 && property.visibility != Visibility::Private
             {
                 op::ACC_PUBLIC
             } else {
                 op::ACC_PRIVATE
+            };
+            let annotations = if jvm_field {
+                std::iter::once(annotation("Lkotlin/jvm/JvmField;"))
+                    .chain(annotations)
+                    .collect()
+            } else {
+                annotations
             };
             fields.push(FieldNode {
                 // A `var`'s field is not final, but a delegate's field is always final (kotlinc).
@@ -508,10 +526,15 @@ pub fn class<'a>(
             // A delegate's setter is not the default: its flags are the not-default bit and its visibility, and
             // its `<set-?>` parameter is written (kotlinc, fixture `delegprop15r44a1a`).
             // A `@PublishedApi` property writes its accessors' flags as `0` (derived from kotlinc output, fixture `publishedapi15u37i9`).
-            explicit_accessor_flags: code::property_published_api(property),
+            // A `@JvmField` property writes its accessors' flags even when they are `0` (derived from kotlinc output, probes `p9`, `p10`).
+            explicit_accessor_flags: code::property_published_api(property)
+                || code::is_jvm_field(property),
             setter_flags: if user_delegate(checked, &property.name).is_some() && property.is_var {
                 0x40 | (visibility_bits(property.visibility) << 1)
                     | if overriding { OPEN_BITS } else { 0 }
+            } else if code::is_jvm_field(property) && property.is_var {
+                // A `@JvmField` property has no setter: its default accessor flags are its visibility (`6`, public).
+                visibility_bits(property.visibility) << 1
             } else {
                 code::setter_flags(property)
             },
@@ -527,6 +550,10 @@ pub fn class<'a>(
             {
                 0x40 | (visibility_bits(property.visibility) << 1)
                     | if overriding { OPEN_BITS } else { 0 }
+            } else if code::is_jvm_field(property) {
+                // A `@JvmField` property has no getter: its default accessor flags are its visibility (`6`, public),
+                // written as kotlinc does (derived from kotlinc output, probes `a`-`c`: `8\u0006` in the property).
+                visibility_bits(property.visibility) << 1
             } else {
                 0
             },
@@ -612,14 +639,22 @@ pub fn class<'a>(
             alias: code::type_alias_ref(&class_scope, &class_scope, &property.ty)?,
             extension: property.ty.is_extension_function(),
             flexible: code::flexible_type_ref(&class_scope, &class_scope, &property.ty)?,
-            backing_field_annotations: Vec::new(),
+            // A `@JvmField` property's field carries the annotation in its metadata (derived from kotlinc output,
+            // probes `a`-`c`: field 34 `kotlin/jvm/JvmField`).
+            backing_field_annotations: if code::is_jvm_field(property) {
+                vec![kt_metadata::MetaAnnotation::new("kotlin/jvm/JvmField")]
+            } else {
+                Vec::new()
+            },
             jvm_flags: 0,
             // A private property's getter is in the metadata only when it has a body (kotlinc, fixture `privget15r19k`).
+            // A `@JvmField` property has no accessors, so its metadata names none (derived from kotlinc output, probes `a`-`c`).
             getter_name: if (private
                 && !code::has_custom_getter(property)
                 && !user_delegate(checked, &property.name).is_some()
                 && delegate.is_none())
                 || is_const
+                || code::is_jvm_field(property)
             {
                 String::new()
             } else {
@@ -628,6 +663,7 @@ pub fn class<'a>(
             getter_descriptor: format!("(){getter_type}"),
             // A `var` has a setter, unless it is private (then its field is written directly).
             setter_name: if property.is_var
+                && !code::is_jvm_field(property)
                 && (!private
                     || code::has_custom_setter(property)
                     || user_delegate(checked, &property.name).is_some())
@@ -640,6 +676,7 @@ pub fn class<'a>(
                 String::new()
             },
             setter_descriptor: if property.is_var
+                && !code::is_jvm_field(property)
                 && (!private
                     || code::has_custom_setter(property)
                     || user_delegate(checked, &property.name).is_some())
@@ -682,6 +719,17 @@ pub fn class<'a>(
             };
             signature.flags = flags | MUST_USE_PROPERTY;
         }
+        // A `@JvmField` property's flags carry `hasAnnotations` (bit 0) over the default `518`, which a default flags
+        // value of `0` stands for (kotlinc, derived from probes `a`-`c`: `519`, and `1799` for a `var`).
+        if code::is_jvm_field(property)
+            && let Some(signature) = property_signatures.last_mut()
+        {
+            signature.flags = (if signature.flags == 0 {
+                518
+            } else {
+                signature.flags
+            }) | 1;
+        }
         // A private property has no getter method, unless it has a custom getter: then the getter is written,
         // private (fixture `privget15r19k`).
         // A user-delegated private property has its getter (it calls `getValue`), as kotlinc writes it.
@@ -689,6 +737,7 @@ pub fn class<'a>(
             || code::has_custom_getter(property)
             || delegate.is_some())
             && !is_const
+            && !code::is_jvm_field(property)
         {
             getters.push((property.clone(), getter, getter_type.clone()));
         }
@@ -1102,6 +1151,7 @@ pub fn class<'a>(
     for property in symbol.properties.iter().filter(|p| {
         let user = user_delegate(checked, &p.name).is_some();
         p.is_var
+            && !code::is_jvm_field(p)
             && (p.visibility != Visibility::Private || code::has_custom_setter(p) || user)
             && (!code::private_setter(p) || code::has_custom_setter(p) || user)
     }) {
@@ -2000,8 +2050,12 @@ pub fn class<'a>(
             method.invisible_annotations.clear();
             method.invisible_parameter_annotations.clear();
         }
+        // A `@JvmField` field keeps its annotation (derived from kotlinc output, probe `p6`: `RuntimeInvisibleAnnotations`
+        // `kotlin.jvm.JvmField` on both fields of a local class).
         for field in &mut fields {
-            field.invisible_annotations.clear();
+            field
+                .invisible_annotations
+                .retain(|annotation| annotation.descriptor == "Lkotlin/jvm/JvmField;");
         }
     }
     Ok(ClassNode {
