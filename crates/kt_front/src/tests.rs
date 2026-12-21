@@ -726,3 +726,39 @@ fn kotlin_only_fixtures_check_without_errors() {
     assert!(checked >= 80, "{checked} fixtures");
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+#[test]
+fn sibling_calls_on_one_line_keep_their_own_marks() {
+    let Some(classpath) = classpath() else {
+        eprintln!("skipped: no standard library or JDK found");
+        return;
+    };
+    // `listOf(n)` is a `List<Int>`, not a `List<Long>`: kotlinc refuses it (`argument type mismatch`). Its sibling
+    // `listOf(3)` (integer literals) must not make it an integer call on the same line.
+    let same_line = files(&[
+        "fun r(a: List<Long>, b: List<Long>): String = \"\" + a + b\n\
+         fun main() {\n    val n: Int = 7\n    println(r(listOf(3), listOf(n)))\n}\n",
+    ]);
+    let module = SourceModule::new(&same_line);
+    let session = crate::Session::new(&module, &classpath);
+    let result = crate::check::check_module(&session).expect("checks");
+    assert!(
+        result.errors.iter().flatten().next().is_some(),
+        "listOf(n) takes the mark of listOf(3)"
+    );
+    // `listOf("n")` beside `listOf(3)` on one line fits `List<Any>`.
+    let accepted = files(&[
+        "fun r(a: List<Long>, b: List<Any>): String = \"\" + a + b\n\
+         fun main() {\n    println(r(listOf(3), listOf(\"n\")))\n}\n",
+    ]);
+    let module = SourceModule::new(&accepted);
+    let session = crate::Session::new(&module, &classpath);
+    let result = crate::check::check_module(&session).expect("checks");
+    let messages: Vec<&str> = result
+        .errors
+        .iter()
+        .flatten()
+        .map(|e| e.message.as_str())
+        .collect();
+    assert!(messages.is_empty(), "{messages:?}");
+}

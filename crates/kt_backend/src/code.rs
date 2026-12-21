@@ -627,6 +627,11 @@ pub struct Code<'a> {
     /// Whether the increment lowered next is the last statement of an inlined lambda whose value is discarded (its
     /// postfix keeps the old value in a temporary, row 15r44c).
     pub(crate) inline_tail_increment: bool,
+    /// Whether the lambda of the `inline_tail_increment` increment returns `Unit` (`apply`, `also`). The postfix of an
+    /// object's or companion's field at such a tail takes no temporary; at a tail of another result (`run { k++ }`,
+    /// `with(this) { k++ }` on an `Int`) it keeps the old value in one, which is discarded (derived from kotlinc output,
+    /// probes `o1`, `v3`, `v5` of row 15r44c8b1).
+    pub(crate) inline_tail_unit: bool,
     /// Set by an inlined lambda whose value is discarded and that leaves no value (`run { x++ }` as a statement):
     /// the statement then has no value to pop (row 15r44c).
     pub(crate) no_value_expansion: bool,

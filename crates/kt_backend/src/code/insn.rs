@@ -1735,6 +1735,31 @@ impl<'a> Code<'a> {
         false
     }
 
+    /// Removes the unboxing that ends a discarded `!!` of a primitive read as its `Object` (`dup; checkNotNull;
+    /// checkcast Number; intValue`), leaving `dup; checkNotNull` for the `pop`; whether there was one. Derived
+    /// from kotlinc output (probe `all` of row 15r44g1a: `n!!;` is `getfield; dup; checkNotNull; pop`).
+    pub fn drop_checked_unbox(&mut self) -> bool {
+        let n = self.insns.len();
+        let unboxes = matches!(self.insns.last(), Some(Insn::Method(op::INVOKEVIRTUAL, _, name, _, _)) if name.ends_with("Value"));
+        if !unboxes || n < 3 {
+            return false;
+        }
+        // The `checkcast` of the unboxing is optional: an `Integer` already on the stack needs none.
+        let at = if matches!(self.insns[n - 2], Insn::Type(op::CHECKCAST, _)) {
+            n - 2
+        } else {
+            n - 1
+        };
+        let checked = at >= 2
+            && matches!(self.insns[at - 2], Insn::Op(op::DUP))
+            && matches!(&self.insns[at - 1], Insn::Method(op::INVOKESTATIC, owner, name, _, _)
+                if owner == "kotlin/jvm/internal/Intrinsics" && name == "checkNotNull");
+        if checked {
+            self.insns.truncate(at);
+        }
+        checked
+    }
+
     /// Removes a trailing unboxing of a call that already returns its wrapper (`invokevirtual
     /// Countdown.next()Ljava/lang/Integer;; invokevirtual java/lang/Integer.intValue()I`), leaving the boxed
     /// value; whether there was one. Derived from kotlinc output (fixture `discard15u35d2ea`): a discarded

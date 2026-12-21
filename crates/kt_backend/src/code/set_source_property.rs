@@ -1928,6 +1928,28 @@ pub(super) fn set_member_extension_property<'a>(
 /// on `objprop15r35d`: `S.b` and `b` in a lambda are a bare `getstatic`).
 // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/JvmPropertiesLowering.kt:patchReceiver
 // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/MoveCompanionObjectFieldsLowering.kt:RemapObjectFieldAccesses
+/// Whether `receiver` is the receiver of an inline lambda with a receiver (`apply { }`) whose type is the class of the
+/// code being lowered, as the object's or companion's own `this` in its method. An object's static field read or
+/// written through it needs no receiver value (derived from kotlinc output, probes `o1`, `o2` of row 15r44c8b1:
+/// `aload_2; checkcast Counter` is copied and never read, and `getstatic k` / `putstatic k` follow directly).
+pub(super) fn is_own_lambda_receiver(code: &Code<'_>, receiver: &Expr<'_>) -> bool {
+    matches!(
+        receiver,
+        Expr::This {
+            target: kt_front::fir::ThisTarget::Receiver(key),
+            ..
+        } if code.inline_receivers.contains_key(key)
+            || code.receiver_key == Some(*key)
+            || code
+                .outer_receivers
+                .iter()
+                .any(|(slot, found)| slot.is_some() && *found == Some(*key))
+    ) && matches!(
+        receiver.ty(),
+        Type::Class { id, .. } if code.this_class.as_deref() == Some(id.internal_name().as_str())
+    )
+}
+
 pub(super) fn object_field_receiver<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -1935,6 +1957,9 @@ pub(super) fn object_field_receiver<'a>(
     receiver: &Expr<'a>,
 ) -> Result<(), String> {
     if symbol.visibility == kt_front::symbols::Visibility::Private {
+        return Ok(());
+    }
+    if is_own_lambda_receiver(code, receiver) && code.this_slot.is_some() && !code.foreign_this {
         return Ok(());
     }
     let own_this = match receiver {

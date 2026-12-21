@@ -1965,6 +1965,16 @@ pub(super) fn statement_after<'a>(
             code.elvis_statement = false;
             code.safe_statement = false;
             let pushed = pushed?;
+            // A discarded `!!` of a primitive read from its `Object` cell is popped after its check, with no unboxing
+            // (`n!!;` of a captured `Int?`: `getfield; dup; checkNotNull; pop`, row 15r44g1a, probe `all`).
+            let pushed = if matches!(expr, Expr::NotNull { .. })
+                && !pushed.starts_with(['L', '['])
+                && code.drop_checked_unbox()
+            {
+                "Ljava/lang/Object;".to_owned()
+            } else {
+                pushed
+            };
             let pushed = if matches!(expr, Expr::Call { function, .. } if !function.flags.inline) {
                 // The discarded result of a function value's `invoke` is popped as its erased `Object`:
                 // kotlinc does not unbox it (`f()` with `val f = { 5 }`, `g()` with `g: () -> Int`,

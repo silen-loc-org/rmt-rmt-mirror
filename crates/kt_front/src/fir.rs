@@ -200,6 +200,9 @@ pub struct Lambda<'a> {
     /// The SAM is a Java interface whose type has an `in` projection (`Comparator<in T>`), as `sortedWith`'s
     /// (`check/call.rs`).
     pub sam_in_projection: bool,
+    /// The checker's number for this lambda's SAM conversion (`Checker::next_call_site`), keying its marks
+    /// (`check/call.rs:call_key`); 0 for a lambda that is not converted there.
+    pub site: u32,
     /// Source-order 1-based local-class number within the enclosing function (`$1`, `$2`, ...),
     /// shared with anonymous objects and callable references (`0` when nested or outside a function).
     pub local_number: u32,
@@ -285,6 +288,9 @@ pub enum Expr<'a> {
         ty: Type,
         line: u32,
         end_line: u32,
+        /// The checker's number for this call (`Checker::next_call_site`), unique among the calls of one
+        /// checker: the checker's marks of a call are keyed by it. 0 for a call the checker does not mark.
+        site: u32,
     },
     New {
         constructor: Rc<FunctionSymbol<'a>>,
@@ -293,6 +299,8 @@ pub enum Expr<'a> {
         ty: Type,
         line: u32,
         end_line: u32,
+        /// The checker's number for this constructor call (see `Call::site`).
+        site: u32,
         /// The outer instance of an inner class (`Outer(4).In()`, `In()` inside `Outer`), passed
         /// before the arguments (row 15u20).
         outer: Option<Box<Expr<'a>>>,

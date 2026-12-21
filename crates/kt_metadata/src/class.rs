@@ -267,20 +267,51 @@ fn property_type_message(strings: &mut StringTable, property: &PropertySignature
 /// Kotlin: compiler/serialization/src/org/jetbrains/kotlin/serialization/DescriptorSerializer.kt:propertyProto
 fn property_message(strings: &mut StringTable, property: &PropertySignature) -> Message {
     let mut message = Message::new();
-    if let Some(name) = &property.setter_parameter {
+    // A setter's `value` of a type parameter (`var <T> List<T>.lastT: T`) is typed by the `T` that the name and the
+    // return type number after it: kotlinc numbers `value`, `lastT`, `T` (derived from kotlinc output, probe `v1`).
+    // Any other type is numbered before the name, as before.
+    // The `value` of such a setter is written by the type parameter's id (`Class`), not by its name (`7` of the
+    // parameter, kotlinc output, probe `v1`).
+    let own_parameter = match &property.type_parameter {
+        Some(crate::package::TypeParamRef::Name(name)) => property
+            .type_parameters
+            .iter()
+            .position(|parameter| &parameter.name == name),
+        _ => None,
+    };
+    let deferred_value_type = own_parameter.is_some();
+    let mut setter_value = property.setter_parameter.as_ref().map(|name| {
         let mut value = Message::new();
         value.int32(FIELD_VALUE_PARAMETER_NAME, strings.string_index(name));
-        value.message(
-            FIELD_VALUE_PARAMETER_TYPE,
-            property_type_message(strings, property),
-        );
-        message.message(FIELD_PROPERTY_SETTER_PARAMETER, value);
-    }
+        if !deferred_value_type {
+            value.message(
+                FIELD_VALUE_PARAMETER_TYPE,
+                property_type_message(strings, property),
+            );
+        }
+        value
+    });
     message.int32(FIELD_PROPERTY_NAME, strings.string_index(&property.name));
     message.message(
         FIELD_PROPERTY_RETURN_TYPE,
         property_type_message(strings, property),
     );
+    if let Some(mut value) = setter_value.take() {
+        if let Some(index) = own_parameter {
+            let mut ty = Message::new();
+            if property.nullable {
+                ty.int32(FIELD_TYPE_NULLABLE, 1);
+            }
+            let id = property.type_parameter_offset as i32 + index as i32;
+            crate::package::type_parameter_message(
+                &mut ty,
+                strings,
+                &crate::package::TypeParamRef::Class(id),
+            );
+            value.message(FIELD_VALUE_PARAMETER_TYPE, ty);
+        }
+        message.message(FIELD_PROPERTY_SETTER_PARAMETER, value);
+    }
     // Kotlin: core/metadata/src/metadata.proto:Property.type_parameter (field 4), numbered after the return type.
     for (index, parameter) in property.type_parameters.iter().enumerate() {
         let mut type_parameter = Message::new();

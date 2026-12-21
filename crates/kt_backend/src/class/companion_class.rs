@@ -1351,12 +1351,12 @@ pub(super) fn companion_class<'a>(
     // companion, which reads the outer class's fields (`computed_property`).
     // An extension property with a getter is a computed property of the companion (row 15r44a5f); a `var` one also
     // has a custom setter, which is written as its own method (row 15r44a5f1a).
+    // A generic extension property (`val <T> List<T>.head2: T`) is computed too: its type is its own type parameter
+    // (row 15r44a5f3), which only a computed property can have, since a companion of a non-generic class has no field of it.
     let value_properties = symbol.properties.iter().all(|property| {
-        (property.receiver.is_none()
+        property.receiver.is_none()
             || (code::has_custom_getter(property)
-                && (!property.is_var || code::has_custom_setter(property))))
-            && true
-            && !matches!(&property.ty, Type::Param { .. })
+                && (!property.is_var || code::has_custom_setter(property)))
     });
     // The properties of a companion may also be private delegated ones, whose delegates are in the
     // outer class.
@@ -1553,30 +1553,12 @@ pub(super) fn companion_class<'a>(
                         .as_ref()
                         .map(code::descriptor)
                         .transpose()?;
-                    let receiver_parameter = match &property.receiver {
-                        Some(recv) => {
-                            if !property.type_params.is_empty() {
-                                return Err(format!(
-                                    "companion {name}: a generic property with a receiver is not lowered yet (row 15r44a5f3)"
-                                ));
-                            }
-                            Some(kt_metadata::ValueParameter {
-                                noinline: false,
-                                crossinline: false,
-                                name: "<this>".to_owned(),
-                                class_name: code::metadata_class(recv)?,
-                                nullable: code::is_marked_nullable(recv),
-                                type_parameter: code::type_parameter_reference(&[], &[], recv),
-                                arguments: code::type_argument_refs(&[], &[], recv)?,
-                                declares_default: false,
-                                alias: code::type_alias_ref(&[], &[], recv)?,
-                                extension: recv.is_extension_function(),
-                                vararg_element: None,
-                                flexible: None,
-                            })
-                        }
-                        None => None,
-                    };
+                    // The property's own type parameters (`T` of `val <T> List<T>.head2`) are in scope of its types, as a
+                    // member extension's are (`member_extension_scope`, row 15r44a5f3).
+                    let class_scope = TypeScope::new();
+                    let scope = member_extension_scope(property, &class_scope);
+                    let receiver_parameter =
+                        member_extension_receiver(property, &class_scope, &scope)?;
                     let mut getter = crate::mangle::getter_name(&property.name, &property.ty);
                     if code::module_mangled(property) {
                         getter = format!("{getter}${}", facades.module_suffix());
@@ -1604,21 +1586,18 @@ pub(super) fn companion_class<'a>(
                     // A receiver with type arguments is written in its generic form (`(Ljava/util/List<Ljava/lang/String;>;)`),
                     // then the value's signature or descriptor. Derived from kotlinc output (probes `h1`, `h3` of row 15r44a5f1;
                     // upstream not fetched), the same shape as `class/member_extension.rs:member_extension_getter_signature`.
+                    // A generic property (`val <T> List<T>.head2: T`) also declares its own type parameters on the getter
+                    // (`<T:Ljava/lang/Object;>(Ljava/util/List<+TT;>;)TT;`, derived from kotlinc output, probe `g2`),
+                    // as `class/member_extension.rs:member_extension_getter_signature` does for a member.
                     getter_method.signature = match &property.receiver {
-                        Some(recv) if code::has_type_arguments(recv) => Some(format!(
-                            "({}){}",
-                            code::parameter_generic_descriptor(recv, &[], facades)?,
-                            generic_property_signature(&property.ty, &[], facades)?
-                                .unwrap_or_else(|| descriptor.clone())
-                        )),
-                        _ => generic_property_signature(&property.ty, &[], facades)?.map(
-                            |signature| {
-                                format!(
-                                    "({}){signature}",
-                                    receiver_descriptor.as_deref().unwrap_or("")
-                                )
-                            },
-                        ),
+                        Some(_) => member_extension_getter_signature(
+                            property,
+                            &class_scope,
+                            &descriptor,
+                            facades,
+                        )?,
+                        None => generic_property_signature(&property.ty, &scope, facades)?
+                            .map(|signature| format!("(){signature}")),
                     };
                     // A `var` with a custom setter and no field writes its setter from the body, its receiver first
                     // (`setLastOr(List, String)`), as a member extension's setter does (`class/lower.rs`). Its
@@ -1644,21 +1623,15 @@ pub(super) fn companion_class<'a>(
                             None,
                             facades,
                         )?;
-                        let value_signature =
-                            generic_property_signature(&property.ty, &[], facades)?;
+                        // The own type parameters of a generic setter are declared as the getter's are (`member_extension.rs`).
                         method.signature = match &property.receiver {
-                            Some(recv)
-                                if code::has_type_arguments(recv) || value_signature.is_some() =>
-                            {
-                                Some(format!(
-                                    "({}{})V",
-                                    code::parameter_generic_descriptor(recv, &[], facades)?,
-                                    value_signature
-                                        .clone()
-                                        .unwrap_or_else(|| descriptor.clone())
-                                ))
-                            }
-                            _ => None,
+                            Some(_) => member_extension_setter_signature(
+                                property,
+                                &class_scope,
+                                &descriptor,
+                                facades,
+                            )?,
+                            None => None,
                         };
                         Some(method)
                     } else {
@@ -1683,7 +1656,6 @@ pub(super) fn companion_class<'a>(
                     property_signatures.push(PropertySignature {
                         delegate_method: None,
                         type_parameter_offset: 0,
-                        type_parameters: Vec::new(),
                         enum_constructor: false,
                         enhanced: false,
                         order: property
@@ -1706,8 +1678,14 @@ pub(super) fn companion_class<'a>(
                         },
                         // A written getter is not the default: its flags are that and its visibility.
                         getter_flags: 0x40 | (visibility_bits(property.visibility) << 1),
-                        arguments: code::type_argument_refs(&[], &[], &property.ty)?,
-                        type_parameter: None,
+                        arguments: code::type_argument_refs(&[], &scope, &property.ty)?,
+                        type_parameter: code::type_parameter_reference(&[], &scope, &property.ty),
+                        type_parameters: member_extension_type_parameters(
+                            property,
+                            &class_scope,
+                            &scope,
+                            facades,
+                        )?,
                         field_descriptor: None,
                         // A public property's flags are the default (518), which kotlinc leaves out (`0`).
                         // A `@JvmStatic` property has annotations (`HAS_ANNOTATIONS`, bit 0), so its public default is `519`.
@@ -1733,9 +1711,9 @@ pub(super) fn companion_class<'a>(
                         name: property.name.clone(),
                         class_name: code::metadata_class(&property.ty)?,
                         nullable: code::is_marked_nullable(&property.ty),
-                        alias: code::type_alias_ref(&[], &[], &property.ty)?,
+                        alias: code::type_alias_ref(&[], &scope, &property.ty)?,
                         extension: property.ty.is_extension_function(),
-                        flexible: code::flexible_type_ref(&[], &[], &property.ty)?,
+                        flexible: code::flexible_type_ref(&[], &scope, &property.ty)?,
                         backing_field_annotations: Vec::new(),
                         jvm_flags: 0,
                         getter_name: getter.clone(),

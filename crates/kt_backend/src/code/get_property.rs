@@ -798,20 +798,17 @@ pub(super) fn increment_member<'a>(
         return Err(refused("15r44e"));
     }
     // The receiver of an inline lambda with a receiver (`apply { k++ }`) inside an object or a companion is the object's
-    // own `this`, which kotlinc copies with a `checkcast` that rmt does not write (derived from kotlinc output, probes
-    // `o1`, `c1`: `aload_0; checkcast Counter; astore_2`, and the same gap in the assignment, probes `o2`, `c2`).
-    // Refused until that copy is lowered (row 15r44c8b1).
-    if matches!(
-        receiver,
-        Expr::This {
-            target: kt_front::fir::ThisTarget::Receiver(_),
-            ..
-        }
-    ) && code.this_class.as_deref() == Some(owner_name.as_str())
-        && (is_object_class(&owner_name) || facades.companion_of(&owner_name).is_some())
-    {
-        return Err(refused("15r44c8b1"));
-    }
+    // own `this`, copied with a `checkcast` (row 15r44c8b1, `is_own_class_this` in `expand_call.rs`): the increment
+    // itself is the same as in a class.
+    // The lambda receiver's tail of an object's field takes no temporary only when the lambda returns `Unit` (`apply
+    // { k++ }`); a `run` or a `with` on another result keeps the old value in one, which is discarded. A companion's
+    // field is an accessor call, which keeps the temporary at any tail, as a member's does (derived from kotlinc output,
+    // probes `o1`, `v3`, `v5`, `objinc15r44c8b1` of row 15r44c8b1).
+    let tail = if super::set_source_property::is_own_lambda_receiver(code, receiver) {
+        tail && code.inline_tail_unit && facades.companion_of(&owner_name).is_none()
+    } else {
+        tail
+    };
     // A companion's `var` lives in a static field of its outer class (rows 15r44a5, 15r44a5g, 15r44a5i).
     if let Some((outer, _)) = facades.companion_of(&owner_name) {
         return increment_companion(
@@ -1500,19 +1497,20 @@ pub(super) fn increment_object<'a>(
         return Err(refused("15r44a1a"));
     }
     // Only the object's own `this` (or its implicit receiver) has no code, as `object_field_receiver` needs.
-    let own = match receiver {
-        Expr::This {
-            target: kt_front::fir::ThisTarget::Class(class),
-            ..
-        }
-        | Expr::Object {
-            class,
-            implicit: true,
-            companion_of: None,
-            ..
-        } => class.internal_name() == owner_name,
-        _ => false,
-    };
+    let own = super::set_source_property::is_own_lambda_receiver(code, receiver)
+        || match receiver {
+            Expr::This {
+                target: kt_front::fir::ThisTarget::Class(class),
+                ..
+            }
+            | Expr::Object {
+                class,
+                implicit: true,
+                companion_of: None,
+                ..
+            } => class.internal_name() == owner_name,
+            _ => false,
+        };
     if !own || code.this_slot.is_none() || code.foreign_this {
         return Err(refused("15r44a2"));
     }

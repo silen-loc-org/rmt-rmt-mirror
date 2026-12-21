@@ -232,13 +232,16 @@ pub(super) fn lambda_body_value<'a>(
             if wide_tail {
                 code.line(value.line());
                 code.inline_tail_increment = true;
+                code.inline_tail_unit = is_unit_result(lambda);
                 let pushed = expression(code, facades, value);
                 code.inline_tail_increment = false;
+                code.inline_tail_unit = false;
                 return pushed;
             }
             if discarded_tail || also_tail {
                 code.statement_increment = true;
                 code.inline_tail_increment = true;
+                code.inline_tail_unit = is_unit_result(lambda);
                 block_statements(
                     code,
                     facades,
@@ -249,6 +252,7 @@ pub(super) fn lambda_body_value<'a>(
                 )?;
                 code.statement_increment = false;
                 code.inline_tail_increment = false;
+                code.inline_tail_unit = false;
                 return Ok("V".to_owned());
             }
             // A constant tail of a `Unit` lambda (`observable { _, o, n -> println(o); 1 }`, `forEach { println(it); 7 }`)

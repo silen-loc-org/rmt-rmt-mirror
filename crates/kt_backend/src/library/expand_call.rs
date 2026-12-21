@@ -472,6 +472,26 @@ fn lambda_takes_non_null_result(passed: Option<&Passed<'_, '_>>) -> bool {
             .is_some_and(|ty| code::is_non_null_result(&ty)))
 }
 
+/// Whether `value` is the class's own `this` in the code being lowered: a `this` of a class, or the implicit singleton
+/// of the object or companion whose method this is (`apply { }` in `object O`, `run { }` in a companion). Derived from
+/// kotlinc output (probes `o1`, `o2`, `c1`, `c2` of row 15r44c8b1): an object's `this` is stored erased and cast
+/// into the lambda's receiver copy (`aload_0; astore_1; aload_1; checkcast O; astore_2`), and a `run` reads it
+/// once, cast where it is stored (`aload_0; checkcast O$Companion; astore_1`), as a class's `this` is.
+fn is_own_class_this(code: &Code<'_>, value: &Expr<'_>) -> bool {
+    match value {
+        Expr::This {
+            target: kt_front::fir::ThisTarget::Class(_),
+            ..
+        } => true,
+        Expr::Object {
+            class,
+            implicit: true,
+            ..
+        } => code.this_class.as_deref() == Some(class.internal_name().as_str()),
+        _ => false,
+    }
+}
+
 pub(super) fn expand_call<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -2189,10 +2209,8 @@ pub(super) fn expand_call<'a>(
                 let pushed = match value {
                     // The class's `this` given for a type parameter is cast to its class where it is stored
                     // (`with(this) { }`, derived from kotlinc output).
-                    Expr::This {
-                        target: kt_front::fir::ThisTarget::Class(_),
-                        ..
-                    } if pushed.starts_with('L')
+                    _ if is_own_class_this(code, value)
+                        && pushed.starts_with('L')
                         && pushed != OBJECT
                         && erasure == OBJECT
                         && function.receiver.is_none()
@@ -2209,10 +2227,8 @@ pub(super) fn expand_call<'a>(
                     // stored into the lambda's receiver. A body that returns its receiver (`apply`, `also`)
                     // stores it uncast and casts the copy into the lambda (the `stored_erased` path).
                     // Derived from kotlinc output: `aload_0; checkcast A; astore_2` for `run { f + 1 }`.
-                    Expr::This {
-                        target: kt_front::fir::ThisTarget::Class(_),
-                        ..
-                    } if pushed.starts_with('L')
+                    _ if is_own_class_this(code, value)
+                        && pushed.starts_with('L')
                         && pushed != OBJECT
                         && erasure == OBJECT
                         && function.receiver.is_some()
@@ -2267,13 +2283,7 @@ pub(super) fn expand_call<'a>(
                 // (`Object`); its lambda's receiver copy is cast to the class (derived from kotlinc output).
                 let stored_erased = function.receiver.is_some()
                     && erasure == OBJECT
-                    && matches!(
-                        value,
-                        Expr::This {
-                            target: kt_front::fir::ThisTarget::Class(_),
-                            ..
-                        }
-                    );
+                    && is_own_class_this(code, value);
                 // The receiver of a generic inline call that is a non-null `kotlin.Result` is stored boxed
                 // (row 15u39c8a): its slot holds a `Result`, not an erased `Object`.
                 // The box is kept only where the body returns the receiver (`takeIf`, `also`); a `let` or `run` whose

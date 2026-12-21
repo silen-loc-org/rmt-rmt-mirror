@@ -1886,6 +1886,7 @@ pub(super) fn safe_call_with<'a>(
             ty: inner_ty,
             line: *line,
             end_line: *line,
+            site: 0,
         };
         match compare {
             Some((right, line)) => Expr::Equality {
@@ -1986,6 +1987,7 @@ pub(super) fn null_when_as_safe_call<'a>(
         ty: second.body.ty().with_nullable(true),
         line: *call_line,
         end_line: *end_line,
+        site: 0,
     })
 }
 

@@ -1256,6 +1256,7 @@ pub(super) fn compare_call<'a>(
         ty: Type::int(),
         line,
         end_line: line,
+        site: 0,
     }
 }
 

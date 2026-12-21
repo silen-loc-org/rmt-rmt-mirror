@@ -204,6 +204,13 @@ impl<'s, 'a> Checker<'s, 'a> {
         })
     }
 
+    /// A number for a call the checker builds: the marks of a call are keyed by it (`call_key`), so a call never
+    /// shares a mark with a sibling call of the same function on the same line (`r(listOf(3), listOf(n))`).
+    pub fn next_call_site(&mut self) -> u32 {
+        self.call_sites += 1;
+        self.call_sites
+    }
+
     /// Records a call whose type variables were fixed without constraints.
     fn mark_unconstrained(&mut self, call: &Expr<'a>) {
         if let Some(key) = call_key(call) {
@@ -3143,6 +3150,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         };
         if candidate.constructor_class.is_some() {
             let captured = self.local_class_captured(&candidate.function.owner, line)?;
+            let site = self.next_call_site();
             let call = Expr::New {
                 constructor: candidate.function,
                 type_args,
@@ -3152,6 +3160,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 end_line: line,
                 outer,
                 captured,
+                site,
             };
             if fell_back {
                 self.mark_unconstrained(&call);
@@ -3177,6 +3186,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             };
             if let Expr::Lambda(lambda) = &value {
                 let mut converted = (**lambda).clone();
+                converted.site = self.next_call_site();
                 converted.sam = self
                     .sam_method(&return_type)?
                     .and_then(|method| return_type.class_id().cloned().map(|id| (id, method)));
@@ -3200,6 +3210,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             return Ok(converted);
         }
+        let site = self.next_call_site();
         let call = Expr::Call {
             function: candidate.function,
             dispatch: dispatch_receiver.map(Box::new),
@@ -3211,6 +3222,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             ty: return_type,
             line,
             end_line: line,
+            site,
         };
         if fell_back {
             self.mark_unconstrained(&call);
@@ -3409,7 +3421,6 @@ const CHECKED_MAPPED_RECEIVERS: &[&str] = &[
     "java/util/concurrent/ConcurrentHashMap",
 ];
 
-/// The key under which a call is recorded as unconstrained: the callee's address and the line.
 /// Whether a type is nullable: a class or a type variable marked `?`.
 fn nullable_type(ty: &Type) -> bool {
     matches!(
@@ -3418,23 +3429,25 @@ fn nullable_type(ty: &Type) -> bool {
     )
 }
 
+/// The key under which a call's marks are kept: the callee's address and the call's number (`Call::site`).
+/// The number is unique to the call, so two calls of one function on one line have different keys.
 fn call_key(expr: &Expr<'_>) -> Option<(usize, u32)> {
     match expr {
-        Expr::Call { function, line, .. } => Some((Rc::as_ptr(function) as usize, *line)),
+        Expr::Call { function, site, .. } => Some((Rc::as_ptr(function) as usize, *site)),
         Expr::New {
-            constructor, line, ..
-        } => Some((Rc::as_ptr(constructor) as usize, *line)),
-        // A SAM constructor (`Listener { .. }`) is its lambda, converted to the interface's method.
+            constructor, site, ..
+        } => Some((Rc::as_ptr(constructor) as usize, *site)),
+        // A SAM constructor (`Listener { .. }`) is its lambda, converted to the interface's method, keyed by the
+        // lambda's number for the conversion (`Lambda::site`).
         Expr::TypeOp {
             operator: crate::fir::TypeOperator::SmartCast,
             operand,
-            line,
             ..
         } => match operand.as_ref() {
             Expr::Lambda(lambda) => lambda
                 .sam
                 .as_ref()
-                .map(|(_, method)| (Rc::as_ptr(method) as usize, *line)),
+                .map(|(_, method)| (Rc::as_ptr(method) as usize, lambda.site)),
             _ => None,
         },
         _ => None,
@@ -3769,6 +3782,7 @@ pub fn make_safe(call: Expr<'_>) -> Expr<'_> {
             ty,
             line,
             end_line,
+            site,
             ..
         } => Expr::Call {
             function,
@@ -3785,6 +3799,7 @@ pub fn make_safe(call: Expr<'_>) -> Expr<'_> {
             },
             line,
             end_line,
+            site,
         },
         other => other,
     }

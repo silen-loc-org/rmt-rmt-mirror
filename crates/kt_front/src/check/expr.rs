@@ -117,6 +117,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 ty: declared.clone(),
                 line,
                 end_line: line,
+                site: 0,
             },
             None => Expr::GetLocal {
                 id,
@@ -2370,6 +2371,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             ty: Type::boolean(),
             line,
             end_line: line,
+            site: 0,
         }))
     }
 
@@ -2390,6 +2392,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                 ty: Type::boolean(),
                 line,
                 end_line: line,
+                site: 0,
             },
             None => value,
         })
@@ -4295,6 +4298,7 @@ impl<'s, 'a> Checker<'s, 'a> {
                             ty: Type::unit(),
                             line: *line,
                             end_line: *line,
+                            site: 0,
                         });
                     }
                     return Ok(Expr::SetLocal {
@@ -4655,6 +4659,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             from_reference: false,
             sam_via_function: false,
             sam_in_projection: false,
+            site: 0,
             sam,
             local_number: 0,
             lambda_ordinal: None,
@@ -4708,6 +4713,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             from_reference: false,
             sam_via_function: false,
             sam_in_projection: false,
+            site: 0,
             sam: None,
             local_number: 0,
             lambda_ordinal: None,
@@ -4820,6 +4826,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             end_line,
             outer,
             captured,
+            site,
         } = call
         else {
             return Ok(call);
@@ -4846,6 +4853,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             end_line,
             outer,
             captured,
+            site,
         })
     }
 
@@ -6319,8 +6327,10 @@ fn replace_local<'a>(expr: Expr<'a>, id: LocalId, value: Expr<'a>) -> Expr<'a> {
             ty,
             line,
             end_line,
+            site,
         } => Expr::Call {
             in_operator,
+            site,
             function,
             dispatch: dispatch.map(|d| Box::new(replace_local(*d, id, value.clone()))),
             extension: extension.map(|e| Box::new(replace_local(*e, id, value.clone()))),

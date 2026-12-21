@@ -27,6 +27,58 @@ pub(super) fn load_captured_cell<'a>(
     Ok(Some(cell))
 }
 
+/// The local of a `!!` of a primitive whose operand is a `Ref.ObjectRef` cell (a captured or shared `Int?`, `Long?`,
+/// ...): the local itself, or the local smart cast by a `TypeOp`. `None` for any other operand.
+pub(super) fn object_cell_operand(code: &Code<'_>, operand: &Expr<'_>) -> Option<LocalId> {
+    let id = match operand {
+        Expr::GetLocal { id, .. } => *id,
+        Expr::TypeOp {
+            operator: kt_front::fir::TypeOperator::SmartCast,
+            operand,
+            ..
+        } => match operand.as_ref() {
+            Expr::GetLocal { id, .. } => *id,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if code.lateinit_locals.contains(&id)
+        || code
+            .backing_field
+            .as_ref()
+            .is_some_and(|field| field.local == id)
+    {
+        return None;
+    }
+    let object_cell = |cell: &str| cell == "Lkotlin/jvm/internal/Ref$ObjectRef;";
+    let shared = code.shared_locals.contains(&id)
+        && code
+            .slots
+            .get(&id)
+            .is_some_and(|(_, cell)| object_cell(cell));
+    let captured = !code.slots.contains_key(&id)
+        && code
+            .captured_fields
+            .get(&id)
+            .is_some_and(|(_, cell)| object_cell(cell));
+    (shared || captured).then_some(id)
+}
+
+/// Reads the `element` of the `ObjectRef` cell of a local found by `object_cell_operand`, with no cast to the
+/// local's type: the `Object` is checked by the `!!`, then read as the primitive (row 15r44g1a).
+// Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/JvmSharedVariablesManager.kt:getSharedValue
+pub(super) fn read_object_cell<'a>(code: &mut Code<'a>, id: LocalId) -> Result<String, String> {
+    if code.shared_locals.contains(&id)
+        && let Some((slot, cell)) = code.slots.get(&id).cloned()
+    {
+        code.load(&cell, slot);
+        return read_cell_element(code, &cell, None);
+    }
+    let cell = load_captured_cell(code, id)?
+        .ok_or_else(|| "a captured nullable primitive outside its object".to_owned())?;
+    read_cell_element(code, &cell, None)
+}
+
 /// Stores into a shared local: `aload` of its cell, the value, then `putfield element`.
 // Kotlin: compiler/ir/backend.jvm/src/org/jetbrains/kotlin/backend/jvm/JvmSharedVariablesManager.kt:setSharedValue
 pub(super) fn store_shared<'a>(
@@ -911,6 +963,7 @@ pub(super) fn array_constructor<'a>(
                 ty: function.return_type.clone(),
                 line,
                 end_line: line,
+                site: 0,
             };
             // Kotlin: compiler/ir/backend.jvm/codegen/src/org/jetbrains/kotlin/backend/jvm/codegen/LineNumberMapper.kt:markLineNumberAfterInlineIfNeeded
             let library_call = function.flags.inline;
@@ -956,6 +1009,7 @@ pub(super) fn array_constructor<'a>(
                 ty: function.return_type.clone(),
                 line,
                 end_line: line,
+                site: 0,
             };
             expression(code, facades, &call)?
         }

@@ -1666,6 +1666,7 @@ pub(super) fn destructure_element<'a>(
                 ty,
                 line,
                 end_line,
+                site: _,
             },
         ),
     ] = destructured
@@ -1710,6 +1711,7 @@ pub(super) fn destructure_element<'a>(
                 ty: ty.clone(),
                 line: *line,
                 end_line: *end_line,
+                site: 0,
             };
             let pushed = expression(code, facades, &on_stack)?;
             checkcast_parameter(code, &on_stack, &pushed, &on_stack.ty())?;

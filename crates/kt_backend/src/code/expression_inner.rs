@@ -5080,8 +5080,17 @@ pub(super) fn expression_inner<'a>(
             let boxed_call = matches!(operand.as_ref(), Expr::Call { .. })
                 && is_non_null_result(&expr.ty())
                 && is_boxed_nullable_result(code, operand);
+            // A `!!` of a primitive read from a `Ref.ObjectRef` cell (`var n: Int? = 1; { n!! + 3 }`) reads the `Object`
+            // element with no cast, so the check is on the `Object` and the read is `checkcast Number; intValue` (kotlinc,
+            // row 15r44g1a; derived from kotlinc output, probe `all`).
+            let cell_operand = object_cell_operand(code, operand).filter(|_| {
+                descriptor(&expr.ty()).is_ok_and(|wanted| !wanted.starts_with(['L', '[']))
+            });
             code.boxed_store = java_wrapper;
-            let pushed = expression(code, facades, operand);
+            let pushed = match cell_operand {
+                Some(id) => read_object_cell(code, id),
+                None => expression(code, facades, operand),
+            };
             code.boxed_store = false;
             code.keep_platform_wrapper = false;
             let pushed = pushed?;
@@ -5218,8 +5227,13 @@ pub(super) fn expression_inner<'a>(
             if let Ok(wanted) = descriptor(&expr.ty())
                 && !wanted.starts_with('L')
             {
+                // A wrapper already on the stack needs no cast: a captured `Int?` val is a parameter of `Integer`, read
+                // as `dup; checkNotNull; intValue` (derived from kotlinc output, probe `all`, `valCap`).
                 if pushed == crate::lambda::boxed(&wanted) {
-                    return Ok(unbox_wrapper(code, &wanted));
+                    let at = code.insns.len();
+                    unbox_wrapper(code, &wanted);
+                    code.insns.remove(at);
+                    return Ok(wanted);
                 }
                 if pushed == OBJECT_DESCRIPTOR {
                     return crate::lambda::unbox_result(code, &wanted);

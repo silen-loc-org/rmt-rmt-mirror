@@ -485,6 +485,7 @@ pub(crate) fn bound_property_lambda<'a>(
         from_reference: true,
         sam_via_function: false,
         sam_in_projection: false,
+        site: 0,
         sam: None,
         local_number: 0,
         lambda_ordinal: None,
@@ -645,6 +646,7 @@ pub(crate) fn reference_lambda<'a>(
             ty: ret.clone(),
             line,
             end_line: line,
+            site: 0,
             outer: None,
             captured: Vec::new(),
         }
@@ -666,6 +668,7 @@ pub(crate) fn reference_lambda<'a>(
             ty: ret.clone(),
             line,
             end_line: line,
+            site: 0,
         }
     };
     Ok(Lambda {
@@ -682,6 +685,7 @@ pub(crate) fn reference_lambda<'a>(
         from_reference: true,
         sam_via_function: false,
         sam_in_projection: false,
+        site: 0,
         sam: None,
         local_number: 0,
         lambda_ordinal: None,
@@ -744,6 +748,7 @@ pub(crate) fn property_lambda<'a>(
         from_reference: true,
         sam_via_function: false,
         sam_in_projection: false,
+        site: 0,
         sam: None,
         local_number: 0,
         lambda_ordinal: None,

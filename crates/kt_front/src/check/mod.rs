@@ -253,6 +253,7 @@ fn without_lifted<'a>(call: &Expr<'a>, lifted: &[(LocalId, Type)]) -> Expr<'a> {
             end_line,
             outer,
             captured,
+            site,
         } => Expr::New {
             constructor: constructor.clone(),
             type_args: type_args.clone(),
@@ -268,6 +269,7 @@ fn without_lifted<'a>(call: &Expr<'a>, lifted: &[(LocalId, Type)]) -> Expr<'a> {
             end_line: *end_line,
             outer: outer.as_ref().map(|outer| Box::new(value(outer, lifted))),
             captured: captured.iter().map(|expr| value(expr, lifted)).collect(),
+            site: *site,
         },
         other => other.clone(),
     }
@@ -460,6 +462,8 @@ pub struct Checker<'s, 'a> {
     /// Constructor calls of generic classes (`W(x)` for `class W<T>`): their type arguments come from the
     /// arguments, so an argument that is one is checked again against the parameter's type (see `Checker::complete`).
     pub generic_constructor_calls: std::collections::HashSet<(usize, u32)>,
+    /// The last number given to a call (`Checker::next_call_site`).
+    pub call_sites: u32,
     /// How deep inference of implicit types has nested, to stop cycles.
     depth: usize,
 }
@@ -792,6 +796,7 @@ impl<'s, 'a> Checker<'s, 'a> {
             argument_call: false,
             integer_calls: std::collections::HashSet::new(),
             generic_constructor_calls: std::collections::HashSet::new(),
+            call_sites: 0,
             depth: 0,
         }
     }
