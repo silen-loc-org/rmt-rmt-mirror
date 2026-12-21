@@ -1907,6 +1907,21 @@ impl<'s, 'a> Checker<'s, 'a> {
                 best = index;
             }
         }
+        // Two members of one class that take the same types once the class's type arguments are substituted
+        // (`f(x: T)` and `f(x: Int)` of `G<T>` called on a `G<Int>`) are ambiguous for kotlinc, which refuses the
+        // call; the first one would be taken silently. Refused until a row decides it (derived from kotlinc output,
+        // probe o2, row 15u40j4a2a).
+        let chosen = &applicable[best];
+        if applicable
+            .iter()
+            .enumerate()
+            .any(|(index, other)| index != best && same_class_member_signature(chosen, other))
+        {
+            return Err(format!(
+                "overload resolution ambiguity of `{}` (kotlinc refuses it too; row 15u40j4a2a)",
+                applicable[best].candidate.function.name
+            ));
+        }
         Ok(applicable.swap_remove(best))
     }
 
@@ -1971,7 +1986,9 @@ impl<'s, 'a> Checker<'s, 'a> {
         // `a` is at least as specific as `b` when `b`'s parameters accept `a`'s, with `b`'s type
         // parameters free (ConeOverloadConflictResolver's `isMoreSpecific`).
         let mut inference = super::infer::Inference::new(self.session);
-        let free = inference.fresh(&b.candidate.function.type_params);
+        let mut free_params = b.candidate.function.type_params.clone();
+        free_params.extend(constructor_class_params(&b.candidate));
+        let free = inference.fresh(&free_params);
         let mut all = true;
         let mut strict = false;
         for ((ta, tb), element) in a_types.iter().zip(&b_types).zip(&element_pairs) {
@@ -3374,6 +3391,47 @@ fn original_param_type(applicable: &Applicable<'_, '_>, index: usize) -> Type {
         .get(index)
         .map(|p| substitute(&p.ty, &applicable.candidate.substitution))
         .unwrap_or(Type::Error)
+}
+
+/// The type parameters of the class a constructor candidate builds (`T` of `G<T>` for `constructor(t: T)`). In the
+/// specificity check they are free, as the constructor's own type parameters are for kotlinc: `constructor(i: Int)`
+/// is more specific than `G(t: T)` of `G<T>` for `G<Int>(3)` (derived from kotlinc output, probe `o1`, row 15u40j4a2).
+fn constructor_class_params(candidate: &Candidate<'_>) -> Vec<TypeParamId> {
+    match &candidate.constructor_class {
+        Some(Type::Class { args, .. }) => args
+            .iter()
+            .filter_map(|arg| match arg {
+                TypeArg::Type(_, Type::Param { id, .. }) => Some(*id),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether two candidates are members of one class (not constructors, not extensions, not generic) with the same
+/// parameter types once the class's type arguments are substituted, and at least one of them declares a parameter
+/// with a class type parameter (`f(x: T)` and `f(x: Int)` of `G<T>` for `G<Int>`).
+fn same_class_member_signature(a: &Applicable<'_, '_>, b: &Applicable<'_, '_>) -> bool {
+    let (fa, fb) = (&a.candidate.function, &b.candidate.function);
+    matches!(fa.owner, Owner::Class(_))
+        && !Rc::ptr_eq(&a.candidate.function, &b.candidate.function)
+        && fa.owner == fb.owner
+        && fa.name == fb.name
+        && a.candidate.constructor_class.is_none()
+        && b.candidate.constructor_class.is_none()
+        && fa.type_params.is_empty()
+        && fb.type_params.is_empty()
+        && fa.receiver.is_none()
+        && fb.receiver.is_none()
+        && fa.params.len() == fb.params.len()
+        && fa
+            .params
+            .iter()
+            .chain(&fb.params)
+            .any(|p| mentions_type_param(&p.ty))
+        && (0..fa.params.len())
+            .all(|index| original_param_type(a, index) == original_param_type(b, index))
 }
 
 /// The arguments a mapped parameter takes.

@@ -3159,6 +3159,20 @@ pub(super) fn expression_inner<'a>(
             if pushed == wanted {
                 return Ok(wanted);
             }
+            // A primitive local read through a smart cast to a reference type (`i as T` or `i as Any` twice: the
+            // flow fact makes the second read a reference, but the slot is still an `int`) is boxed, then cast to
+            // the type unless the wrapper is that type already, as the first read is. Derived from kotlinc output,
+            // probes w9 (`iload_1; Integer.valueOf; checkcast Object` for both reads), w7 and w8 (`checkcast Number`,
+            // `checkcast Comparable`, none for `Int?`), row 15u40j4a1.
+            if wanted.starts_with('L')
+                && matches!(pushed.as_str(), "I" | "Z" | "C" | "J" | "D" | "F" | "B" | "S")
+            {
+                let boxed_as = crate::lambda::box_value(code, &pushed);
+                if boxed_as != wanted {
+                    code.insn(Insn::Type(op::CHECKCAST, class_internal_name(target)?));
+                }
+                return Ok(wanted);
+            }
             if !wanted.starts_with('L') {
                 // A boxed value class (`Duration?`) smart cast to its non-null type is unboxed with the
                 // class's `unbox-impl`, not with its underlying wrapper (derived from kotlinc output:
@@ -6475,7 +6489,7 @@ pub(super) fn expression_inner<'a>(
                     // An erased value of a type parameter returned for a primitive result (`return w.v` of a
                     // `W<Int>`) is read as that primitive: `checkcast Number; intValue; ireturn` (the same as
                     // `val x: Int = w.v`, derived from kotlinc output, row 15u38u5f).
-                    if descriptor == OBJECT_DESCRIPTOR
+                    if descriptor.starts_with('L')
                         && !code.is_lambda
                         && code.frames.is_empty()
                         && let Some(wanted) = wanted_result.as_deref()

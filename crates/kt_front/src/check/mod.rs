@@ -1774,6 +1774,11 @@ impl<'s, 'a> Checker<'s, 'a> {
     ) -> Result<CheckedConstructor<'a>, String> {
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_scopes = std::mem::take(&mut self.scopes);
+        // The smart casts of this constructor (`v.x as T` in its delegation or body) are its own:
+        // flow facts are keyed by local ids, which restart here, so they must not outlive it
+        // (`H`'s `v.x` read `as T` from `G`'s delegation otherwise; derived from kotlinc output,
+        // probe 15u40j4a).
+        let saved_flow = std::mem::replace(&mut self.flow, vec![HashMap::new()]);
         self.scopes.push(LocalScope::default());
         // Constructors are stored primary first, then the secondary ones in source order.
         let symbol = class.constructors.get(index).cloned().ok_or_else(|| {
@@ -1846,6 +1851,7 @@ impl<'s, 'a> Checker<'s, 'a> {
         }
         let locals = std::mem::replace(&mut self.locals, saved_locals);
         self.scopes = saved_scopes;
+        self.flow = saved_flow;
         Ok(CheckedConstructor {
             symbol,
             parameters,

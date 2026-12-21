@@ -1033,7 +1033,7 @@ fn sort_inner_classes(class: &mut kt_asm::tree::ClassNode, shared: &module::Modu
     // functions (an inline overload expanded by an earlier file is generated first), then the order in
     // which the code of the class first uses them (`innerorder15u14a9a`: `Int::inc`'s class before an
     // anonymous object created later in the same function).
-    let first_use = first_use_positions(class);
+    let first_use = first_use_positions(class, shared);
     class.inner_classes.sort_by_key(|entry| {
         (
             inner_class_sort_key(entry, &class.name, self_outer.as_ref(), shared),
@@ -1041,17 +1041,22 @@ fn sort_inner_classes(class: &mut kt_asm::tree::ClassNode, shared: &module::Modu
             // the enclosing body, so kotlinc's insertion order lists it last
             // (`ClassCodegen.kt:generateInnerAndOuterClasses`, `innerClasses` set).
             shared.is_inlined_created(&entry.name),
-            if entry.inner.is_some() {
+            // The classes of a lambda body (local classes and objects) share one rank, so first use orders them
+            // (probe `nc`, row 15u37d4e1c).
+            if shared.lambda_local_outer(&entry.name).is_some()
+                || shared.lambda_outer_of(&entry.name).is_some()
+            {
                 // A lambda's local class is listed before the anonymous objects of its function (probe `mix`:
                 // `lamorder15u37d4e1`, the object `MainKt$main$2` after `MainKt$main$g$1$G`).
-                if shared.lambda_local_outer(&entry.name).is_some() {
-                    0
-                } else {
-                    usize::MAX
-                }
+                0
+            } else if entry.inner.is_some() {
+                usize::MAX
             } else {
                 shared.generation_rank(&entry.name).saturating_add(1)
             },
+            // A class's own entry is listed first among its group (probe `nc`: the object `MainKt$main$h$1$o$1`
+            // lists itself before its superclass `MainKt$main$h$1$C`, as `openobj15u37d4d1c` does).
+            usize::from(entry.name != class.name),
             first_use.get(&entry.name).copied().unwrap_or(usize::MAX),
             shared.creation_rank(&entry.name),
         )
@@ -1062,14 +1067,25 @@ fn sort_inner_classes(class: &mut kt_asm::tree::ClassNode, shared: &module::Modu
 /// each class: `new`, `checkcast`, `getstatic`/`invokestatic` owners, `invokedynamic` handles. Derived from
 /// kotlinc output (`innerorder15u14a9a`: `getstatic MainKt$main$1.INSTANCE` comes before `new MainKt$main$d$1`,
 /// and `InnerClasses` lists `MainKt$main$1` first).
+///
+/// A local superclass of a named anonymous object is noted right after it: kotlinc registers the superclass
+/// when it registers the object (probe `cap2`: `MainKt$main$f$1$d$1$C` follows `o$1`, which the code names,
+/// while `C` is named nowhere in the facade's code).
 fn first_use_positions(
     class: &kt_asm::tree::ClassNode,
+    shared: &module::Module<'_>,
 ) -> std::collections::HashMap<String, usize> {
     let mut positions = std::collections::HashMap::new();
     let mut position = 0usize;
     let mut note = |name: &str| {
         positions.entry(name.to_owned()).or_insert(position);
         position += 1;
+        let mut superclass = shared.local_superclass(name);
+        while let Some(local) = superclass {
+            positions.entry(local.to_owned()).or_insert(position);
+            position += 1;
+            superclass = shared.local_superclass(local);
+        }
     };
     for method in &class.methods {
         let Some(code) = &method.code else { continue };
@@ -1127,8 +1143,12 @@ fn inner_class_sort_key(
     };
     if let Some((owner, method)) = outer {
         if let Some(lambda) = shared.lambda_outer_of(&entry.name) {
+            // An object in a lambda body shares the group of the lambda's local classes, the function's
+            // `<no name provided>` (kotlinc lists the classes of the lambdas of a function in first-use order,
+            // probe `nc`: `f$1$C`, `h$1$o$1`, `h$1$C`; row 15u37d4e1c).
+            let group = method.as_deref().unwrap_or(&lambda);
             return format!(
-                "{}.{lambda}.<no name provided>",
+                "{}.{group}.<no name provided>",
                 owner_fq_sort_key(&owner, shared)
             );
         }

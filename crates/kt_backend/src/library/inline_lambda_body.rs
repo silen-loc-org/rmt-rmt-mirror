@@ -341,7 +341,22 @@ pub(super) fn inlined_local(
 /// Whether a `Unit` lambda's body ends with an assignment (`run { d = 5 }`): kotlinc writes one `nop` after the
 /// body and none more before the return of the expansion (experiment, probe `c1m`).
 pub(super) fn lambda_ends_with_assignment(lambda: &Lambda<'_>) -> bool {
-    matches!(&*lambda.body, Expr::Block { statements, .. } if matches!(statements.last(), Some(Statement::Expr(Expr::SetLocal { .. }))))
+    matches!(&*lambda.body, Expr::Block { statements, .. }
+        if matches!(statements.last(), Some(Statement::Expr(Expr::SetLocal { .. } | Expr::SetProperty { .. })))
+            || matches!(statements.last(), Some(Statement::Expr(value)) if is_array_set(value)))
+}
+
+/// An array store (`a[i] = v`), or the explicit `a.set(i, v)` of a primitive or object array: the same call to the
+/// array's `set`, which kotlinc ends a `Unit` lambda with as an assignment (derived from kotlinc output, probes
+/// `qe` and `qj`: `run { a[0] = 3 }` and `run { a.set(0, 3) }` both have one `nop`).
+fn is_array_set(value: &Expr<'_>) -> bool {
+    matches!(value, Expr::Call { function, dispatch: Some(receiver), .. }
+        if function.name == "set"
+            && matches!(receiver.ty(), Type::Class { id, .. }
+                if matches!(id.internal_name().as_str(),
+                    "kotlin/Array" | "kotlin/IntArray" | "kotlin/LongArray" | "kotlin/ShortArray"
+                    | "kotlin/ByteArray" | "kotlin/CharArray" | "kotlin/DoubleArray" | "kotlin/FloatArray"
+                    | "kotlin/BooleanArray")))
 }
 
 pub(super) fn lambda_unit_end(lambda: &Lambda<'_>) -> Option<u32> {
@@ -1801,9 +1816,8 @@ pub(super) fn inline_lambda_body<'a>(
         // A reference of another type (a generic getter's `Object`) is cast to the result. A primitive
         // result read from an `Object` (`let`'s `R` is `Int`, `it.second`) is unboxed through `Number`, as
         // kotlinc has it (derived from kotlinc output, `pairsafe15s1k`: `getSecond; checkcast Number; intValue`).
-        if pushed == "Ljava/lang/Object;"
-            && matches!(result.as_str(), "I" | "Z" | "C" | "J" | "D" | "F")
-        {
+        // The erasure may be a bound (`Comparable` of `T : Comparable<T>`, row 15u37l2m, probe `pr`).
+        if pushed.starts_with('L') && matches!(result.as_str(), "I" | "Z" | "C" | "J" | "D" | "F") {
             crate::lambda::unbox_result(code, &result)?;
         } else if declared_result.as_deref() != Some(pushed.as_str()) {
             crate::lambda::checkcast_result(code, &pushed, &result)?;

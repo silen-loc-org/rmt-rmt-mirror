@@ -1647,13 +1647,15 @@ pub fn lower_function<'a>(
                 )?;
                 code::closing_line_of(&mut code, expression);
                 code.return_value(return_descriptor);
-            } else if pushed == "Ljava/lang/Object;"
+            } else if pushed.starts_with('L')
                 && matches!(return_descriptor, "I" | "J" | "F" | "D")
                 && (code::is_erased_property(expression) || code::is_erased_call(expression))
             {
                 // An erased value of a type parameter read as a primitive result (`= W(3).v` of a `W<Int>`):
                 // `checkcast Number; intValue; ireturn`, as a `val` of that type is read (row 15u38u5f, the
-                // inner class of row 15u38u5 too).
+                // inner class of row 15u38u5 too). The erasure is the bound's when the parameter has one
+                // (`T : Comparable<T>` erases to `Comparable`, row 15u37l2m: `getBest(..)Ljava/lang/Comparable;`
+                // then `checkcast Number; intValue; ireturn`, derived from kotlinc output, probe `pt`).
                 let read = code::erased_number_read_checked(
                     &mut code,
                     facades,

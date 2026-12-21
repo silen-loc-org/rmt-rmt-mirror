@@ -455,7 +455,8 @@ pub(crate) fn erased_number_read<'a>(
         "D" => ("doubleValue", "()D"),
         _ => return pushed.to_owned(),
     };
-    if pushed != OBJECT_DESCRIPTOR || (!is_erased_property(expr) && !is_erased_call(expr)) {
+    // The erasure is `Object` or the parameter's bound (`Comparable` of `T : Comparable<T>`, row 15u37l2m).
+    if !pushed.starts_with('L') || (!is_erased_property(expr) && !is_erased_call(expr)) {
         return pushed.to_owned();
     }
     code.insn(Insn::Type(op::CHECKCAST, "java/lang/Number".to_owned()));
@@ -952,7 +953,11 @@ pub(super) fn int_operation<'a>(
     // operator: through `Number` from an `Object`, as kotlinc has it (derived from kotlinc output,
     // `pairsafe15s1k`: `getSecond; checkcast Number; intValue; iconst_1; iadd`).
     if left != "I" && descriptor(&receiver.ty()).is_ok_and(|d| d == "I") {
-        left = if left == OBJECT_DESCRIPTOR {
+        // The erasure may be a bound (`Comparable` of `T : Comparable<T>`, row 15u37l2m, probe `rg`).
+        let erased = left == OBJECT_DESCRIPTOR
+            || (left.starts_with('L')
+                && (is_erased_call(receiver) || is_erased_property(receiver)));
+        left = if erased {
             crate::lambda::unbox_result(code, "I")?
         } else if left == crate::lambda::boxed("I") {
             unbox_wrapper(code, "I")

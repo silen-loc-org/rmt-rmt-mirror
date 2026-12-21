@@ -1335,7 +1335,10 @@ pub(super) fn unbox_erased_operand<'a>(
     if !matches!(wanted.as_str(), "I" | "Z" | "C" | "J" | "F" | "D") {
         return Ok(operand);
     }
-    if operand == OBJECT_DESCRIPTOR {
+    // The erasure may be a bound (`Comparable` of `T : Comparable<T>`, row 15u37l2m, probe `ex`).
+    let erased = operand == OBJECT_DESCRIPTOR
+        || (operand.starts_with('L') && (is_erased_call(expr) || is_erased_property(expr)));
+    if erased {
         crate::lambda::unbox_result(code, &wanted)
     } else if operand == crate::lambda::boxed(&wanted) {
         Ok(unbox_wrapper(code, &wanted))
@@ -1406,7 +1409,10 @@ pub(super) fn unbox_erased_checked<'a>(
     wanted: &str,
     check: bool,
 ) -> Result<String, String> {
-    if pushed != OBJECT_DESCRIPTOR
+    // The erasure of a type parameter is `Object` or its bound (`Comparable` of `T : Comparable<T>`, row 15u37l2m).
+    let erased = pushed == OBJECT_DESCRIPTOR
+        || (pushed.starts_with('L') && (is_erased_call(expr) || is_erased_property(expr)));
+    if !erased
         || !matches!(expr, Expr::Call { .. } | Expr::GetProperty { .. })
         || !matches!(wanted, "I" | "Z" | "C" | "J" | "D" | "F")
         || self::descriptor(&expr.ty()).as_deref() != Ok(wanted)

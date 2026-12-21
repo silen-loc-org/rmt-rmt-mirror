@@ -294,9 +294,16 @@ impl<'a> LambdaNumbering<'a> {
         }
     }
 
+    /// A lambda takes its number, then its body is walked with the key as the name path, so a lambda in
+    /// it is numbered in its scope (`f$1$g$1` for `val g = { }` in `val f = { }`), as the checker does
+    /// (`name_path` in `check/expr.rs`, row 15u37d4e1b). The sites stay in source order.
     fn site(&mut self, lambda: &'a Lambda) {
         let key = self.number();
+        let path = key.split('$').map(str::to_owned).collect();
         self.sites.push(LambdaSite { key, lambda });
+        let saved = std::mem::replace(&mut self.path, path);
+        self.block(&lambda.body);
+        self.path = saved;
     }
 
     fn expr(&mut self, expr: &'a Expr) {

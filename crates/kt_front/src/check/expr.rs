@@ -4655,19 +4655,6 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             types.push(ty);
         }
-        // An object of a capturing local class in a lambda body: `InnerClasses` lists the object and the lambda's
-        // local classes in an order rmt does not reproduce (row 15u37d4e1c; the same order differs with no captures).
-        if self.lambda_depth > 0
-            && types.iter().any(|ty| {
-                matches!(ty, Type::Class { id, .. }
-                    if self.local_class_captures.get(id).is_some_and(|known| !known.captures.is_empty()))
-            })
-        {
-            return Err(format!(
-                "{}: an anonymous object of a local class that captures a local, in a lambda body, is not lowered yet (row 15u37d4e1c)",
-                id.internal_name()
-            ));
-        }
         let empty = ast::ClassBody::default();
         let body: &'a ast::ClassBody = match body {
             Some(body) => body,

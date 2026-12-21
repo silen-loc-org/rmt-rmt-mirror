@@ -1384,6 +1384,12 @@ pub(super) fn getter_method<'a>(
                     property.name
                 ));
             }
+            // A reference value of an erased type parameter is cast to the getter's return, as a function body's
+            // return is (`get() = this.sorted()[0]` of `T : Comparable<T>`: `List.get; checkcast Comparable; areturn`,
+            // derived from kotlinc output, probe `pn`, row 15u37l2m).
+            if pushed != descriptor && pushed.starts_with('L') && descriptor.starts_with('L') {
+                code::checkcast_parameter(&mut code, expr, &pushed, &property.ty)?;
+            }
             code::closing_line_of(&mut code, expr);
             code.return_value(descriptor);
         }
