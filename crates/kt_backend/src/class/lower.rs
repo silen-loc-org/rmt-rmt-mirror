@@ -891,9 +891,12 @@ pub fn class<'a>(
         Origin::Source { file } => file,
         _ => 0,
     };
-    // A primary constructor with a value class parameter is private, with a synthetic public constructor
-    // that takes a `DefaultConstructorMarker` (see `mangle::constructor_marked`).
+    // A public primary constructor with a value class parameter is private, with a synthetic public constructor
+    // that takes a `DefaultConstructorMarker` (see `mangle::constructor_marked`). A constructor declared private
+    // keeps its plain descriptor, with no marker constructor (derived from kotlinc output, probe row 15u40j1:
+    // `E(V, int)` private has `d2` `<init>(II)V` and its `$default` calls it).
     let mangled_constructor = symbol.kind == ClassKind::Class
+        && symbol.constructors[0].visibility != Visibility::Private
         && crate::mangle::constructor_marked(parameters.iter().map(|parameter| &parameter.ty));
     let metadata_constructor_descriptor = if mangled_constructor {
         let close = constructor_descriptor.rfind(')').unwrap_or(0);
@@ -1027,6 +1030,7 @@ pub fn class<'a>(
             &checked.constructor_defaults,
             facades,
             outer_name.as_deref(),
+            symbol.constructors[0].visibility == Visibility::Private,
         )?;
         methods.push(method);
         default_lambdas.extend(produced);
@@ -1335,6 +1339,7 @@ pub fn class<'a>(
                 &secondary.defaults,
                 facades,
                 outer_name.as_deref(),
+                secondary.symbol.visibility == Visibility::Private,
             )?;
             group.push(method);
             default_lambdas.extend(produced);
@@ -1968,6 +1973,7 @@ pub fn class<'a>(
         &superclass_arguments,
         superclass_alias.as_ref(),
         superclass_outer.as_deref(),
+        false,
         &interface_metadata,
         interfaces_before_superclass,
         Some(&ConstructorSignature {

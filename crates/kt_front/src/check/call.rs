@@ -186,7 +186,11 @@ impl<'s, 'a> Checker<'s, 'a> {
                 let checked = self.expr(other, None);
                 self.argument_call = outer_argument;
                 let checked = checked?;
-                if self.is_unconstrained(&checked) || self.is_integer_call(&checked) {
+                if self.is_unconstrained(&checked)
+                    || self.is_integer_call(&checked)
+                    || (matches!(other, ast::Expr::Binary { .. })
+                        && integer_literal_operand_call(other))
+                {
                     // It is checked again with the parameter's type; the errors of this first,
                     // context-free check do not count.
                     self.errors.truncate(before);
@@ -2096,121 +2100,157 @@ impl<'s, 'a> Checker<'s, 'a> {
         // Integer literals and deferred arguments first, then lambdas, after fixing the variables
         // their parameter types mention.
         let mut checked: Vec<Option<Expr<'a>>> = vec![None; args.len()];
-        for (param, mapped) in params.iter().zip(&mapping) {
-            let indices: Vec<usize> = match mapped {
-                Mapped::Single(index) => vec![*index],
-                Mapped::Vararg(indices) => indices.clone(),
-                Mapped::Default => Vec::new(),
-            };
-            for index in indices {
-                let target = match (mapped, &param.vararg_element) {
-                    (Mapped::Vararg(_), Some(element))
-                        if !args[index].spread && !named_array_argument(&args[index]) =>
-                    {
-                        element.clone()
-                    }
-                    _ => param.ty.clone(),
-                };
-                match &args[index].value {
-                    PreValue::Checked(value) => checked[index] = Some(value.clone()),
-                    PreValue::Integer(value) | PreValue::Generic(value, _) => {
-                        // An integer literal against a variable that another argument bounds to a type the
-                        // literal does not fit adds its `Int` as a lower bound too (`listOf("a", 1)`).
-                        // A variable that only an expected `out` projection bounds (`Array<out Number>` for
-                        // `arrayOf(1)`) takes the literal's `Int` too, when the bound admits `Int`: the
-                        // literal is then the element (`Integer[]`), not the bound (`Number[]`). Derived from
-                        // kotlinc output (probe `arrayof15u35m2c`); upstream path not fetched.
-                        if matches!(args[index].value, PreValue::Integer(_))
-                            && let Some(variable) = inference.is_variable(&target)
-                            && (inference
-                                .lower_bounds(variable)
-                                .iter()
-                                .any(|ty| !integer_fits(ty))
-                                || inference.proper_upper_bound(variable).is_some_and(|upper| {
-                                    self.session
-                                        .is_subtype(&Type::simple(kotlin("Int")), &upper)
-                                        .unwrap_or(false)
-                                }))
-                        {
-                            inference.add_subtype(&Type::simple(kotlin("Int")), &target)?;
-                        }
-                        // The variables of the parameter's type that the call already constrains
-                        // (by other arguments or the expected type) are fixed first.
-                        let mut variables = Vec::new();
-                        inference.variables_in(&inference.apply(&target), &mut variables);
-                        // A nested call's variable that an earlier argument bounds from below stays open: the nested call
-                        // adds its own lower bound (`mapOf("a" to 1, "b" to "x")`). A variable the receiver or the
-                        // expected type bounds is fixed as before (its lambdas read it: `ranks.sortedWith(compareBy { it.level })`).
-                        // A nested call that reads the outer variables (see `needs_outer_variables`) keeps the fixing.
-                        let nested = matches!(
-                            args[index].value,
-                            PreValue::Generic(written, _) if !needs_outer_variables(written)
-                        );
-                        for variable in variables {
-                            if nested && !bounded_before.contains(&variable) {
-                                inference.fix_if_bounded(variable)?;
-                            } else {
-                                inference.fix_if_constrained(variable)?;
-                            }
-                        }
-                        let target = inference.apply(&target);
-                        // A generic call is completed against the parameter's type even when that
-                        // still has open variables: they act as plain types there, which gives the
-                        // inner call's variables their bounds (FIR infers both calls in one
-                        // constraint system).
-                        let generic = matches!(args[index].value, PreValue::Generic(..));
-                        // FIR infers a nested call in the outer call's constraint system: a
-                        // variable of the outer call that nothing bounds yet is inferred from the
-                        // nested call (`csv(d, BiDiMapping({ it }, { it }))` makes `T` a
-                        // `String` from the lambdas). The nested call is checked first with those
-                        // variables open; only when that leaves its own variables unconstrained
-                        // are the outer variables taken as plain types.
-                        // Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/inference/FirCallCompleter.kt:completeCall
-                        let open = generic && inference.mentions_unfixed(&target);
-                        let mut checked_value = None;
-                        if open {
-                            let before = self.errors.len();
-                            // The context-free check marked the call unconstrained.
-                            let key = match &args[index].value {
-                                PreValue::Generic(_, first) => call_key(first),
-                                _ => None,
-                            };
-                            let was_marked = key.is_some_and(|key| self.unconstrained.remove(&key));
-                            let saved = std::mem::replace(&mut self.lambda_mismatch, false);
-                            let loose = inference.without_unfixed(&target);
-                            self.argument_call = generic;
-                            let attempt = self.expr(value_ast(&args[index].value), Some(&loose));
-                            self.argument_call = false;
-                            let attempt = attempt?;
-                            let mismatch = std::mem::replace(&mut self.lambda_mismatch, saved);
-                            if self.errors.len() == before
-                                && !self.is_unconstrained(&attempt)
-                                && !mismatch
-                            {
-                                checked_value = Some(attempt);
-                            } else {
-                                self.errors.truncate(before);
-                                if was_marked && let Some(key) = key {
-                                    self.unconstrained.insert(key);
-                                }
-                            }
-                        }
-                        let expected = (generic || !inference.mentions_unfixed(&target))
-                            .then_some(target.clone());
-                        let value = match checked_value {
-                            Some(checked_value) => checked_value,
-                            None => {
-                                self.argument_call = generic;
-                                let checked_arg = self.expr(value, expected.as_ref());
-                                self.argument_call = false;
-                                checked_arg?
-                            }
-                        };
-                        inference.add_subtype(&value.ty(), &target)?;
-                        checked[index] = Some(value);
-                    }
-                    PreValue::Deferred(_) | PreValue::Lambda(..) => {}
+        let mut steps: Vec<(usize, usize)> = Vec::new();
+        for (param_index, mapped) in mapping.iter().enumerate() {
+            match mapped {
+                Mapped::Single(index) => steps.push((param_index, *index)),
+                Mapped::Vararg(indices) => {
+                    steps.extend(indices.iter().map(|&index| (param_index, index)))
                 }
+                Mapped::Default => {}
+            }
+        }
+        // A nested call with an integer literal (`"a" to 1`) is checked after the siblings that have a `Long`, `Short`
+        // or `Byte` type: kotlinc's integer literal type joins with them (`mapOf("a" to 1, "b" to 2L)` is a
+        // `Map<String, Long>`), so the literal takes that type. The arguments keep their order in the call.
+        // Derived from kotlinc output, probe `pr`; the upstream integer literal type (`ConeIntegerLiteralType`) is not read.
+        // The deferred arguments fix their variables once the siblings have bounded them (`fix_if_constrained`).
+        let mut late: Vec<usize> = Vec::new();
+        // Only a nested call of the parameter's own class joins its literal with the siblings (`Pair<K, V>` for `to`
+        // pairs: `V` takes the literal's `Long`); a bare variable (`pick(T, T)`, `listOf(E)`) does not (probes `pr`, `q3`).
+        if !candidate.function.type_params.is_empty() {
+            let element = |param_index: usize| match (
+                &mapping[param_index],
+                &params[param_index].vararg_element,
+            ) {
+                (Mapped::Vararg(_), Some(element)) => element.clone(),
+                _ => params[param_index].ty.clone(),
+            };
+            let (first, deferred): (Vec<_>, Vec<_>) =
+                steps.iter().copied().partition(|&(param_index, index)| {
+                    !(match &args[index].value {
+                        PreValue::Generic(written, value) => {
+                            integer_literal_operand_call(written)
+                                && same_generic_class(&element(param_index), &value.ty())
+                        }
+                        _ => false,
+                    } && args.iter().enumerate().any(|(other, arg)| {
+                        other != index && pre_value_mentions_small_integer(&arg.value)
+                    }))
+                });
+            late = deferred.iter().map(|&(_, index)| index).collect();
+            steps = first.into_iter().chain(deferred).collect();
+        }
+        for (param_index, index) in steps {
+            let param = &params[param_index];
+            let mapped = &mapping[param_index];
+            let target = match (mapped, &param.vararg_element) {
+                (Mapped::Vararg(_), Some(element))
+                    if !args[index].spread && !named_array_argument(&args[index]) =>
+                {
+                    element.clone()
+                }
+                _ => param.ty.clone(),
+            };
+            match &args[index].value {
+                PreValue::Checked(value) => checked[index] = Some(value.clone()),
+                PreValue::Integer(value) | PreValue::Generic(value, _) => {
+                    // An integer literal against a variable that another argument bounds to a type the
+                    // literal does not fit adds its `Int` as a lower bound too (`listOf("a", 1)`).
+                    // A variable that only an expected `out` projection bounds (`Array<out Number>` for
+                    // `arrayOf(1)`) takes the literal's `Int` too, when the bound admits `Int`: the
+                    // literal is then the element (`Integer[]`), not the bound (`Number[]`). Derived from
+                    // kotlinc output (probe `arrayof15u35m2c`); upstream path not fetched.
+                    if matches!(args[index].value, PreValue::Integer(_))
+                        && let Some(variable) = inference.is_variable(&target)
+                        && (inference
+                            .lower_bounds(variable)
+                            .iter()
+                            .any(|ty| !integer_fits(ty))
+                            || inference.proper_upper_bound(variable).is_some_and(|upper| {
+                                self.session
+                                    .is_subtype(&Type::simple(kotlin("Int")), &upper)
+                                    .unwrap_or(false)
+                            }))
+                    {
+                        inference.add_subtype(&Type::simple(kotlin("Int")), &target)?;
+                    }
+                    // The variables of the parameter's type that the call already constrains
+                    // (by other arguments or the expected type) are fixed first.
+                    let mut variables = Vec::new();
+                    inference.variables_in(&inference.apply(&target), &mut variables);
+                    // A nested call's variable that an earlier argument bounds from below stays open: the nested call
+                    // adds its own lower bound (`mapOf("a" to 1, "b" to "x")`). A variable the receiver or the
+                    // expected type bounds is fixed as before (its lambdas read it: `ranks.sortedWith(compareBy { it.level })`).
+                    // A nested call that reads the outer variables (see `needs_outer_variables`) keeps the fixing.
+                    let nested = matches!(
+                        args[index].value,
+                        PreValue::Generic(written, _) if !needs_outer_variables(written)
+                    );
+                    for variable in variables {
+                        if nested && !late.contains(&index) && !bounded_before.contains(&variable) {
+                            inference.fix_if_bounded(variable)?;
+                        } else {
+                            inference.fix_if_constrained(variable)?;
+                        }
+                    }
+                    let target = inference.apply(&target);
+                    // A generic call is completed against the parameter's type even when that
+                    // still has open variables: they act as plain types there, which gives the
+                    // inner call's variables their bounds (FIR infers both calls in one
+                    // constraint system).
+                    let generic = matches!(args[index].value, PreValue::Generic(..));
+                    // FIR infers a nested call in the outer call's constraint system: a
+                    // variable of the outer call that nothing bounds yet is inferred from the
+                    // nested call (`csv(d, BiDiMapping({ it }, { it }))` makes `T` a
+                    // `String` from the lambdas). The nested call is checked first with those
+                    // variables open; only when that leaves its own variables unconstrained
+                    // are the outer variables taken as plain types.
+                    // Kotlin: compiler/fir/resolve/src/org/jetbrains/kotlin/fir/resolve/inference/FirCallCompleter.kt:completeCall
+                    let open = generic && inference.mentions_unfixed(&target);
+                    let mut checked_value = None;
+                    if open {
+                        let before = self.errors.len();
+                        // The context-free check marked the call unconstrained.
+                        let key = match &args[index].value {
+                            PreValue::Generic(_, first) => call_key(first),
+                            _ => None,
+                        };
+                        let was_marked = key.is_some_and(|key| self.unconstrained.remove(&key));
+                        let saved = std::mem::replace(&mut self.lambda_mismatch, false);
+                        let loose = inference.without_unfixed(&target);
+                        self.argument_call = generic;
+                        let attempt = self.expr(value_ast(&args[index].value), Some(&loose));
+                        self.argument_call = false;
+                        let attempt = attempt?;
+                        let mismatch = std::mem::replace(&mut self.lambda_mismatch, saved);
+                        if self.errors.len() == before
+                            && !self.is_unconstrained(&attempt)
+                            && !mismatch
+                        {
+                            checked_value = Some(attempt);
+                        } else {
+                            self.errors.truncate(before);
+                            if was_marked && let Some(key) = key {
+                                self.unconstrained.insert(key);
+                            }
+                        }
+                    }
+                    let expected =
+                        (generic || !inference.mentions_unfixed(&target)).then_some(target.clone());
+                    let value = match checked_value {
+                        Some(checked_value) => checked_value,
+                        None => {
+                            self.argument_call = generic;
+                            let checked_arg = self.expr(value, expected.as_ref());
+                            self.argument_call = false;
+                            checked_arg?
+                        }
+                    };
+                    inference.add_subtype(&value.ty(), &target)?;
+                    checked[index] = Some(value);
+                }
+                PreValue::Deferred(_) | PreValue::Lambda(..) => {}
             }
         }
         // Callable references before lambdas: a reference's signature can fix a lambda's
@@ -3608,6 +3648,62 @@ fn value_ast<'a>(value: &PreValue<'a>) -> &'a ast::Expr {
         PreValue::Integer(value) | PreValue::Generic(value, _) | PreValue::Deferred(value) => value,
         // Not reached from user input: only a generic argument (`PreValue::Generic`) is re-checked, and the caller (`open` above) passes only those.
         PreValue::Lambda(..) | PreValue::Checked(_) => unreachable!("not a re-checked argument"),
+    }
+}
+
+/// Whether a call or an infix call (`"a" to 1`) has an unsuffixed integer literal as a direct argument. Such a
+/// literal is an integer literal type in kotlinc, which takes the `Long` a sibling argument gives its variable
+/// (`mapOf("a" to 1, "b" to 2L)`). Derived from kotlinc output, probe `pr`.
+fn integer_literal_operand_call(value: &ast::Expr) -> bool {
+    let literal = |expr: &ast::Expr| matches!(expr, ast::Expr::Integer { text, .. } if !text.ends_with(['L', 'u', 'U']));
+    match value {
+        ast::Expr::Binary {
+            operator,
+            left,
+            right,
+            ..
+        } => {
+            operator.chars().all(char::is_alphabetic)
+                && operator != "in"
+                && (literal(left) || literal(right))
+        }
+        ast::Expr::Call { arguments, .. } => arguments.iter().any(|arg| literal(&arg.value)),
+        _ => false,
+    }
+}
+
+/// Whether a parameter type and an argument's type are the same generic class (`Pair<K, V>` and `Pair<String, Int>`).
+fn same_generic_class(target: &Type, ty: &Type) -> bool {
+    matches!(
+        (target, ty),
+        (Type::Class { id: left, args, .. }, Type::Class { id: right, .. })
+            if left == right && !args.is_empty()
+    )
+}
+
+/// Whether an argument's type is, or has as a type argument, a `Long`, `Short` or `Byte`.
+fn pre_value_mentions_small_integer(value: &PreValue<'_>) -> bool {
+    match value {
+        PreValue::Checked(expr) | PreValue::Generic(_, expr) => {
+            fn mentions(ty: &Type) -> bool {
+                match ty {
+                    Type::Class { id, .. } if id.package == "kotlin" => {
+                        matches!(id.relative.as_str(), "Long" | "Short" | "Byte")
+                            || ty.args().iter().any(|arg| match arg {
+                                TypeArg::Type(_, inner) => mentions(inner),
+                                TypeArg::Star => false,
+                            })
+                    }
+                    Type::Class { .. } => ty.args().iter().any(|arg| match arg {
+                        TypeArg::Type(_, inner) => mentions(inner),
+                        TypeArg::Star => false,
+                    }),
+                    _ => false,
+                }
+            }
+            mentions(&expr.ty())
+        }
+        PreValue::Integer(_) | PreValue::Lambda(..) | PreValue::Deferred(_) => false,
     }
 }
 

@@ -11,6 +11,7 @@ pub(super) fn constructor_default_method<'a>(
     defaults: &[Option<kt_front::fir::Expr<'a>>],
     facades: &Module<'a>,
     outer: Option<&str>,
+    private: bool,
 ) -> Result<(MethodNode, Vec<MethodNode>), String> {
     // The synthetic constructor has no local variable table: its slots are plain temporaries. Its
     // lambdas are methods of the class named after the constructor (`_init_$lambda$0`).
@@ -92,8 +93,9 @@ pub(super) fn constructor_default_method<'a>(
     // the marker) calls that marked constructor with `null`, not the private one (derived from kotlinc output,
     // probe row 15u42b `Box(Email, Int = 0)`: `Box(String, int, int, DefaultConstructorMarker)` calls
     // `<init>(String, int, DefaultConstructorMarker)`).
-    let marked =
-        crate::mangle::constructor_marked(parameters.iter().map(|parameter| &parameter.ty));
+    // A private constructor is not marked (row 15u40j1), so its `$default` calls it with its plain descriptor.
+    let marked = !private
+        && crate::mangle::constructor_marked(parameters.iter().map(|parameter| &parameter.ty));
     let called_descriptor = if marked {
         code.op(op::ACONST_NULL);
         format!(
@@ -123,9 +125,16 @@ pub(super) fn constructor_default_method<'a>(
         "Lkotlin/jvm/internal/DefaultConstructorMarker;"
     );
     let lambdas = std::mem::take(&mut code.lambdas);
+    // A `$default` of a private constructor is package-private and synthetic, not public (derived from kotlinc output,
+    // probe row 15u40j2: `E(int, int, int, DefaultConstructorMarker)` has flags `0x1000`, and the companion calls it).
+    let access = if private {
+        op::ACC_SYNTHETIC
+    } else {
+        op::ACC_PUBLIC | op::ACC_SYNTHETIC
+    };
     Ok((
         MethodNode {
-            access: op::ACC_PUBLIC | op::ACC_SYNTHETIC,
+            access,
             name: "<init>".to_owned(),
             descriptor,
             signature: None,

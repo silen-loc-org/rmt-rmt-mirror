@@ -792,6 +792,17 @@ fn referenced_nested(
             owners.extend(referenced_names(insn));
         }
     }
+    // The local superclass of a referenced anonymous object is listed too (`object : O(2)` lists `MainKt$main$O`,
+    // derived from kotlinc output, probe `openobj`); a nested superclass is not (probe `nestobj`).
+    let mut superclasses = Vec::new();
+    for owner in &owners {
+        let mut name = owner.clone();
+        while let Some(superclass) = shared.local_superclass(&name) {
+            superclasses.push(superclass.to_owned());
+            name = superclass.to_owned();
+        }
+    }
+    owners.extend(superclasses);
     // A library nested class that only inlined library bytecode refers to has no entry.
     let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for owner in &owners {

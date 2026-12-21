@@ -4651,6 +4651,22 @@ impl<'s, 'a> Checker<'s, 'a> {
             }
             types.push(ty);
         }
+        // The superclass constructor of an anonymous object takes the captured values of a local class that
+        // captures a local (`<init>(Function0, I)`), which is not lowered: the object would call `<init>(I)`
+        // and fail at run time (probe `shadowe`: `NoSuchMethodError`). Refused (row 15u37d4d1d).
+        for ty in &types {
+            if let Type::Class { id, .. } = ty
+                && self
+                    .local_class_captures
+                    .get(id)
+                    .is_some_and(|known| !known.captures.is_empty())
+            {
+                return Err(format!(
+                    "{}: an anonymous object of a local class that captures a local is not lowered yet (row 15u37d4d1d)",
+                    id.internal_name()
+                ));
+            }
+        }
         let empty = ast::ClassBody::default();
         let body: &'a ast::ClassBody = match body {
             Some(body) => body,

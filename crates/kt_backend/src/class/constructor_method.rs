@@ -198,10 +198,13 @@ pub(super) fn secondary_constructor<'a>(
     // (kotlinc's delegating call, derived from kotlinc output).
     let mask =
         code::arguments_with_lines(&mut code, facades, constructor, args, *line, true, true)?;
+    // A delegation with omitted arguments calls the target's `$default` constructor: the mask and a `null` marker
+    // follow the arguments, and the descriptor takes `int, DefaultConstructorMarker` after the parameters
+    // (derived from kotlinc output, probe row 15u40j6 `constructor(s: String) : this(s.length, 1)`:
+    // `aload_0; s.length; iconst_1; aconst_null; iconst_4; aconst_null; invokespecial <init>(IILjava/lang/String;ILDefaultConstructorMarker;)V`).
     if mask != 0 {
-        return Err(format!(
-            "{class}: default arguments of a delegation are not lowered yet"
-        ));
+        code.push_int(mask as i32);
+        code.op(op::ACONST_NULL);
     }
     // A delegating call whose last argument is an inline call (`this(HashMap<Int, Long>().also { .. })`) writes the call's
     // line again at the `invokespecial`, after the argument's expansion (derived from kotlinc output, row 15u48baaaaa).
@@ -211,7 +214,14 @@ pub(super) fn secondary_constructor<'a>(
     }
     let target_descriptor = {
         let descriptor = code::function_descriptor(constructor)?;
-        let rest = format!("{}V", &descriptor[..=descriptor.rfind(')').unwrap_or(0)]);
+        let rest = if mask == 0 {
+            format!("{}V", &descriptor[..=descriptor.rfind(')').unwrap_or(0)])
+        } else {
+            format!(
+                "{}I{MARKER_DESCRIPTOR})V",
+                &descriptor[..descriptor.rfind(')').unwrap_or(0)]
+            )
+        };
         match outer {
             Some(outer) => format!("(L{outer};{}", &rest[1..]),
             None => rest,

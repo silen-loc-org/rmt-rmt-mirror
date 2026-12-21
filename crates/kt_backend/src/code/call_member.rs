@@ -1608,6 +1608,7 @@ pub(super) fn new_instance<'a>(
     // A constructor with a value class parameter of a source class is private in the class file, and the class
     // holds its synthetic constructor with the `DefaultConstructorMarker`, so it is called with no accessor.
     let marked = matches!(constructor.origin, Origin::Source { .. })
+        && constructor.visibility != kt_front::symbols::Visibility::Private
         && crate::mangle::constructor_marked(constructor.params.iter().map(|param| &param.ty));
     let private_access =
         (constructor.visibility == kt_front::symbols::Visibility::Private || marked) && !same_class;
@@ -1615,7 +1616,14 @@ pub(super) fn new_instance<'a>(
     // kotlinc's `SyntheticAccessorLowering` creates it before it visits the call's arguments
     // (`MimeTypes(standardTypes.map + overrides)`: the constructor, then `access$getMap$p`).
     // Kotlin: compiler/ir/backend.jvm/lower/src/org/jetbrains/kotlin/backend/jvm/lower/SyntheticAccessorLowering.kt:visitFunctionAccess
-    if private_access && !marked {
+    // A call with omitted arguments goes to the owner's `$default` constructor instead, which is package-private
+    // and synthetic, so no accessor is made for it (derived from kotlinc output, probe row 15u40j2: the companion's
+    // `E(1)` is `new E; dup; iconst_1; iconst_0; iconst_2; aconst_null; invokespecial E.<init>(IIILDefaultConstructorMarker;)V`,
+    // and `E` holds only that synthetic `<init>` besides its private `<init>(II)V`).
+    let has_defaults = args
+        .iter()
+        .any(|argument| matches!(argument, Argument::Default));
+    if private_access && !marked && !has_defaults {
         facades.request_member_at(
             &owner,
             crate::access::Synthetic::Constructor {
@@ -1771,13 +1779,8 @@ pub(super) fn new_instance<'a>(
         // A constructor marked by a value class parameter with defaults is called through its public `$default`
         // constructor, `(params, int mask, DefaultConstructorMarker)`, as the public path below does (derived from
         // kotlinc output, probe row 15u42b `Box(Email, Int = 0)`: `Box(String, int, int, DefaultConstructorMarker)`
-        // with the default value, the mask and `null`). A private constructor without a marker is not lowered yet.
-        if mask != 0 && !marked {
-            return Err(format!(
-                "{}: a private constructor with default arguments is not lowered yet",
-                constructor.name
-            ));
-        }
+        // with the default value, the mask and `null`). A private constructor without a marker with defaults is called
+        // through its `$default` too, which the owner holds package-private (row 15u40j2).
         let target = format!("{parameters}V");
         // Kotlin: derived from kotlinc output (`y05`, `Account$Companion.open`: `line 30: 18`, then `line 30: 31` at
         // the `invokespecial` after `aconst_null`, where the constructor is the synthetic one with the marker). After

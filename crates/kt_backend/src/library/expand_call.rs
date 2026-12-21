@@ -462,6 +462,16 @@ fn is_result_member(function: &FunctionSymbol<'_>) -> bool {
             || matches!(&function.receiver, Some(Type::Class { id, .. }) if id.internal_name() == "kotlin/Result"))
 }
 
+/// Whether the last argument is an inline lambda whose first parameter (its `it`, or the receiver of `run`) is a
+/// non-null `kotlin.Result` (row 15u39c1a1).
+fn lambda_takes_non_null_result(passed: Option<&Passed<'_, '_>>) -> bool {
+    matches!(passed, Some(Passed::Lambda(lambda))
+        if lambda::function_types(&lambda.ty)
+            .ok()
+            .and_then(|(params, _)| params.first().cloned())
+            .is_some_and(|ty| code::is_non_null_result(&ty)))
+}
+
 pub(super) fn expand_call<'a>(
     code: &mut Code<'a>,
     facades: &Module<'a>,
@@ -2262,17 +2272,43 @@ pub(super) fn expand_call<'a>(
                     );
                 // The receiver of a generic inline call that is a non-null `kotlin.Result` is stored boxed
                 // (row 15u39c8a): its slot holds a `Result`, not an erased `Object`.
+                // The box is kept only where the body returns the receiver (`takeIf`, `also`); a `let` or `run` whose
+                // lambda reads its `it` takes the underlying value, as kotlinc does (`aload; astore`, derived from
+                // kotlinc output, probe r4 of row 15u39c1a1).
                 let boxed_result_receiver = index == 0
                     && receiver.is_some()
                     && erasure == OBJECT
                     && pushed == OBJECT
-                    && code::is_non_null_result(&value.ty());
+                    && code::is_non_null_result(&value.ty())
+                    && returns_receiver(&library.code, Some(slot_of[index]));
+                // `also` and `apply` of a non-null `Result` return the receiver's box, which the call's `Result` value
+                // then reads as an `Object` (`println(r.also { })` prints `Success(Success(x))`, probe s2 of row
+                // 15u39c1a1a). Refused until the call's value is unboxed; `takeIf` returns a nullable box and is kept.
+                if boxed_result_receiver && matches!(function.name.as_str(), "also" | "apply") {
+                    return Err(format!(
+                        "a non-null `kotlin.Result` receiver of `{}` that returns it is not lowered yet (row 15u39c1a1a)",
+                        function.name
+                    ));
+                }
+                // A nullable `kotlin.Result` receiver (its box) given to an inline lambda whose parameter is a non-null
+                // `Result` that the body does not return (`n?.let { it.getOrNull() }`, `r?.run { getOrNull() }`): the
+                // lambda's parameter is the unboxed value, `checkcast kotlin/Result; unbox-impl` at the binding
+                // (kotlinc: `astore; aload; checkcast Result; invokevirtual unbox-impl; astore`, derived from kotlinc
+                // output, probes r3, r6 of row 15u39c1a1). A nullable box that the body returns keeps its box.
+                let unboxed_result_receiver = index == 0
+                    && receiver.is_some()
+                    && erasure == OBJECT
+                    && pushed == "Lkotlin/Result;"
+                    && lambda_takes_non_null_result(passed.last())
+                    && !returns_receiver(&library.code, Some(slot_of[index]));
                 source_of.insert(
                     slot_of[index],
                     if stored_erased {
                         ERASED_THIS.to_owned()
                     } else if boxed_result_receiver {
                         "Lkotlin/Result;".to_owned()
+                    } else if unboxed_result_receiver {
+                        OBJECT.to_owned()
                     } else {
                         pushed.clone()
                     },
@@ -2304,6 +2340,16 @@ pub(super) fn expand_call<'a>(
                     // A module value class given for an erased local is boxed by its `box-impl` (`fold(Qty(0))`:
                     // `constructor-impl; box-impl; astore`, derived from kotlinc output, probe `e10a`).
                     code::box_for(code, &pushed, &value.ty());
+                    OBJECT.to_owned()
+                } else if unboxed_result_receiver {
+                    code.insn(Insn::Type(op::CHECKCAST, "kotlin/Result".to_owned()));
+                    code.insn(Insn::Method(
+                        op::INVOKEVIRTUAL,
+                        "kotlin/Result".to_owned(),
+                        "unbox-impl".to_owned(),
+                        "()Ljava/lang/Object;".to_owned(),
+                        false,
+                    ));
                     OBJECT.to_owned()
                 } else if boxed_result_receiver {
                     // The receiver of a generic inline call that is a non-null `kotlin.Result` is boxed by its

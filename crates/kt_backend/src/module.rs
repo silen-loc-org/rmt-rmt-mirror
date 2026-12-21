@@ -247,6 +247,9 @@ pub struct Module<'a> {
     anonymous: std::collections::HashSet<String>,
     /// The internal names of the local classes declared in function bodies.
     declared_local: std::collections::HashSet<String>,
+    /// The local class of a function that an anonymous object or a local class of the module extends
+    /// (`MainKt$main$x$1` -> `MainKt$main$O`): the facade lists it in its `InnerClasses` (probe `openobj`).
+    local_superclasses: HashMap<String, String>,
     /// The local classes declared in a lambda body, with the class and function that enclose their lambda
     /// (row 15u37d4e1).
     lambda_local_outers: std::collections::HashMap<String, (String, String)>,
@@ -910,6 +913,23 @@ impl<'a> Module<'a> {
             boxed_getters,
             anonymous,
             declared_local: check.local_classes.clone(),
+            local_superclasses: check
+                .classes
+                .iter()
+                .flatten()
+                .filter(|class| class.symbol.visibility == kt_front::symbols::Visibility::Local)
+                .filter_map(|class| {
+                    let superclass = class.symbol.supertypes.iter().find_map(|ty| match ty {
+                        Type::Class { id, .. }
+                            if check.local_classes.contains(&id.internal_name()) =>
+                        {
+                            Some(id.internal_name())
+                        }
+                        _ => None,
+                    })?;
+                    Some((class.symbol.id.internal_name(), superclass))
+                })
+                .collect(),
             lambda_local_outers: check.lambda_local_outers.clone(),
             enum_entry_bodies,
             synthetic: RefCell::new(Vec::new()),
@@ -1342,6 +1362,11 @@ impl<'a> Module<'a> {
     /// Whether a class is a local class declared in a function body (not an anonymous object).
     pub fn is_declared_local(&self, internal: &str) -> bool {
         self.declared_local.contains(internal)
+    }
+
+    /// The local class of a function that an anonymous object or local class extends, if any.
+    pub fn local_superclass(&self, internal: &str) -> Option<&str> {
+        self.local_superclasses.get(internal).map(String::as_str)
     }
 
     /// Records a local class of a lambda body that an inline expansion creates (`inlined_created`).

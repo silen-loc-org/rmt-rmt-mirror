@@ -1864,6 +1864,8 @@ pub(super) fn anonymous_class<'a>(
         &superclass_arguments,
         superclass_alias.as_ref(),
         superclass_outer.as_deref(),
+        // A superclass that is a local class of a function is written as a plain local name (probe `openobj`).
+        facades.is_declared_local(&superclass),
         &interface_metadata,
         0,
         None,

@@ -142,7 +142,7 @@ fn plain_local_class(class: &ClassDeclaration) -> bool {
             .modifiers
             .keywords
             .iter()
-            .all(|keyword| matches!(keyword.as_str(), "data" | "open"))
+            .all(|keyword| matches!(keyword.as_str(), "data" | "open" | "abstract"))
         && class.modifiers.annotations.is_empty()
         && class.type_parameters.is_empty()
         && class.constraints.is_empty()

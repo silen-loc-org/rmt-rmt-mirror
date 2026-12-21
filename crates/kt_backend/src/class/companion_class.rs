@@ -2529,6 +2529,7 @@ pub(super) fn companion_class<'a>(
         &superclass_arguments,
         None,
         None,
+        false,
         &interface_metadata,
         interfaces_before_superclass,
         Some(&ConstructorSignature {

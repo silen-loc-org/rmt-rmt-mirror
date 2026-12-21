@@ -1268,6 +1268,7 @@ pub(super) fn interface_class<'a>(
         &[],
         None,
         None,
+        false,
         &interface_metadata,
         0,
         None,
@@ -1918,6 +1919,7 @@ pub(super) fn enum_class<'a>(
         std::slice::from_ref(&enum_super_arg),
         None,
         None,
+        false,
         &[],
         0,
         Some(&ConstructorSignature {

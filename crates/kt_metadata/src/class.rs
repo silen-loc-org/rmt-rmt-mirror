@@ -492,6 +492,9 @@ pub fn encode_class(
     superclass_alias: Option<&AliasRef>,
     // The outer class of an inner superclass, written as the supertype's outer type (`open inner class A` of `Outer`).
     superclass_outer: Option<&str>,
+    // The superclass is a local class of a function (the superclass of an anonymous object of a local class):
+    // its name is a plain local name (`StringTable::local_superclass_name_index`).
+    superclass_local: bool,
     interfaces: &[(String, Vec<TypeArgRef>, Option<AliasRef>)],
     // How many of the interfaces are declared before the superclass: the supertypes are written in
     // declaration order (`class A : I1, Base(), I2` lists `I1`, `Base`, `I2`).
@@ -576,7 +579,11 @@ pub fn encode_class(
     }
     if superclass != "kotlin/Any" || interfaces.is_empty() {
         let mut supertype = Message::new();
-        let superclass_index = strings.class_name_index(superclass);
+        let superclass_index = if superclass_local {
+            strings.local_superclass_name_index(superclass)
+        } else {
+            strings.class_name_index(superclass)
+        };
         for argument in superclass_arguments {
             let type_argument = type_argument_message(&mut strings, argument);
             supertype.message(FIELD_TYPE_ARGUMENT, type_argument);

@@ -983,6 +983,7 @@ pub fn value_class<'a>(
         &[],
         None,
         None,
+        false,
         &interface_metadata,
         0,
         Some(&constructor),

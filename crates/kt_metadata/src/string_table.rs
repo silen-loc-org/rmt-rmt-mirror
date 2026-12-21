@@ -176,6 +176,17 @@ impl StringTable {
         index
     }
 
+    /// Index of the superclass of an anonymous object that is a local class (`MainKt$main$O`): the plain
+    /// name, which is also a local name, as kotlinc writes it (derived from kotlinc output, probe
+    /// `openobj`: `local_name` is `[0, 1]`, the anonymous object's name and `O`; rmt wrote `LMainKt$main$O;`).
+    pub fn local_superclass_name_index(&mut self, class_name: &str) -> i32 {
+        let index = self.local_class_name_index(class_name);
+        if !self.local_names.contains(&index) {
+            self.local_names.push(index);
+        }
+        index
+    }
+
     /// Index of a class name in JVM internal form, such as `kotlin/Unit`.
     pub fn class_name_index(&mut self, class_name: &str) -> i32 {
         if let Some(&index) = self.indices.get(class_name) {
